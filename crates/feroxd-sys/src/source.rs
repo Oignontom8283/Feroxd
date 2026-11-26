@@ -71,13 +71,13 @@ impl Source for RealFs {
 }
 
 /// An in-memory tree for tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Default, Clone)]
 pub struct FakeFs {
     files: std::collections::BTreeMap<String, String>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl FakeFs {
     /// Creates an empty tree.
     pub fn new() -> Self {
@@ -91,7 +91,7 @@ impl FakeFs {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl Source for FakeFs {
     fn read(&self, path: &str) -> io::Result<String> {
         self.files
