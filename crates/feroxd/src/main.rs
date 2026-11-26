@@ -19,6 +19,7 @@ Usage: feroxd [--config FILE] COMMAND
 
 Commands:
   run            Start the web interface
+  status         Print what Feroxd sees of this machine as JSON (no server, no login)
   set-password   Set the administrator password (reads one line on the standard input)
   check-config   Read the configuration, report what it means and exit
   --version      Print the version
@@ -36,6 +37,7 @@ enum Command {
     CheckConfig(PathBuf),
     SetPassword(PathBuf),
     Run(PathBuf),
+    Status,
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
@@ -49,7 +51,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             "--config" | "-c" => {
                 config = PathBuf::from(it.next().ok_or("--config needs a file name")?);
             }
-            w @ ("run" | "set-password" | "check-config") => {
+            w @ ("run" | "status" | "set-password" | "check-config") => {
                 if word.is_some() {
                     return Err("only one command can be given".to_owned());
                 }
@@ -60,6 +62,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     }
     Ok(match word {
         Some("run") => Command::Run(config),
+        Some("status") => Command::Status,
         Some("set-password") => Command::SetPassword(config),
         Some("check-config") => Command::CheckConfig(config),
         _ => Command::Help,
@@ -244,6 +247,10 @@ fn main() -> ExitCode {
             }
             Err(err) => fail(&err.to_string()),
         },
+        Ok(Command::Status) => {
+            println!("{}", api::status_json(&RealFs::new()));
+            ExitCode::SUCCESS
+        }
         Ok(Command::SetPassword(path)) => set_password(&path),
         Ok(Command::Run(path)) => run(&path),
         Err(message) => {
@@ -292,6 +299,11 @@ mod tests {
             parse_args(&args(&["run", "--config", "/tmp/y.toml"])),
             Ok(Command::Run(PathBuf::from("/tmp/y.toml")))
         );
+    }
+
+    #[test]
+    fn status_needs_no_configuration() {
+        assert_eq!(parse_args(&args(&["status"])), Ok(Command::Status));
     }
 
     #[test]

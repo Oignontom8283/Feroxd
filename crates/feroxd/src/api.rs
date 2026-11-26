@@ -443,6 +443,12 @@ fn collect_summary(src: &(dyn Source + Send + Sync), daemon_uptime: Duration) ->
     }
 }
 
+/// The summary of the machine as indented JSON, for the `status` command (no login, no server).
+pub fn status_json(src: &(dyn Source + Send + Sync)) -> String {
+    serde_json::to_string_pretty(&collect_summary(src, Duration::ZERO))
+        .unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
+}
+
 async fn summary(State(state): State<Shared>, _auth: Authed) -> Json<Summary> {
     let result = collect_summary(state.source.as_ref(), state.started.elapsed());
     // Say it in the journal once per change, not at every refresh of the page.
