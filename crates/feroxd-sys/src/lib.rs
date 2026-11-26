@@ -5,6 +5,8 @@
 //! can be tested with recorded fixtures on any host.
 
 pub mod blockdev;
+pub mod ext4;
+pub mod mbr;
 pub mod mounts;
 pub mod procfs;
 pub mod source;
