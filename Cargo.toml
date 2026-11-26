@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/feroxd-core", "crates/feroxd-sys", "crates/feroxd"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/Oignontom8283/Feroxd"
+authors = ["Oignontom8283"]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
