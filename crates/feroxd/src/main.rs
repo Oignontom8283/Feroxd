@@ -1,23 +1,32 @@
 //! The Feroxd daemon.
 
-#[allow(dead_code)]
+mod api;
 mod auth;
 mod config;
 
+use auth::{PasswordStore, write_private_file};
 use config::{Config, DEFAULT_CONFIG_PATH};
-use std::path::PathBuf;
+use feroxd_core::journal::{Journal, Retention};
+use feroxd_sys::source::RealFs;
+use std::io::{BufRead, IsTerminal};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 const USAGE: &str = "\
-Usage: feroxd [--config FILE] [COMMAND]
+Usage: feroxd [--config FILE] COMMAND
 
 Commands:
+  run            Start the web interface
+  set-password   Set the administrator password (reads one line on the standard input)
   check-config   Read the configuration, report what it means and exit
   --version      Print the version
   --help         Print this help
 
-Without a command nothing is started yet.
-The configuration file defaults to /etc/feroxd/feroxd.toml; a missing file means the defaults.";
+The configuration file defaults to /etc/feroxd/feroxd.toml; a missing file means the defaults.
+On the first start a random administrator password is created and written to
+<data_dir>/initial-password.txt (readable by root only).";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -25,11 +34,13 @@ enum Command {
     Version,
     Help,
     CheckConfig(PathBuf),
+    SetPassword(PathBuf),
+    Run(PathBuf),
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut config = PathBuf::from(DEFAULT_CONFIG_PATH);
-    let mut command: Option<Command> = None;
+    let mut word: Option<&str> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -38,13 +49,180 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             "--config" | "-c" => {
                 config = PathBuf::from(it.next().ok_or("--config needs a file name")?);
             }
-            "check-config" => command = Some(Command::CheckConfig(PathBuf::new())),
+            w @ ("run" | "set-password" | "check-config") => {
+                if word.is_some() {
+                    return Err("only one command can be given".to_owned());
+                }
+                word = Some(w);
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
-    match command {
-        Some(Command::CheckConfig(_)) => Ok(Command::CheckConfig(config)),
-        _ => Ok(Command::Help),
+    Ok(match word {
+        Some("run") => Command::Run(config),
+        Some("set-password") => Command::SetPassword(config),
+        Some("check-config") => Command::CheckConfig(config),
+        _ => Command::Help,
+    })
+}
+
+fn fail(message: &str) -> ExitCode {
+    eprintln!("feroxd: {message}");
+    ExitCode::FAILURE
+}
+
+fn load_config(path: &Path) -> Result<Config, ExitCode> {
+    Config::load(path).map_err(|e| fail(&e.to_string()))
+}
+
+fn open_journal(config: &Config) -> Journal {
+    let retention = Retention {
+        max_age_days: config.log_retention_days,
+        max_total_bytes: config.log_max_megabytes.saturating_mul(1024 * 1024),
+    };
+    match Journal::open(&config.log_dir, retention) {
+        Ok(journal) => journal,
+        Err(e) => {
+            // Never refuse to start only because logs cannot be written: say so and keep them in memory.
+            eprintln!(
+                "feroxd: cannot use the log directory {}: {e} (keeping the journal in memory only)",
+                config.log_dir.display()
+            );
+            Journal::memory_only()
+        }
+    }
+}
+
+fn set_password(config_path: &Path) -> ExitCode {
+    let config = match load_config(config_path) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let store = PasswordStore::new(config.data_dir.join("admin.hash"));
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprint!(
+            "New administrator password (at least {} characters): ",
+            auth::MIN_PASSWORD_LEN
+        );
+    }
+    let mut line = String::new();
+    if stdin.lock().read_line(&mut line).is_err() {
+        return fail("cannot read the password");
+    }
+    let password = line.trim_end_matches(['\r', '\n']);
+    if let Err(e) = store.set_password(password) {
+        return fail(&e.to_string());
+    }
+    // The generated first-start password is obsolete now.
+    let initial = config.data_dir.join("initial-password.txt");
+    if initial.exists() && std::fs::remove_file(&initial).is_err() {
+        eprintln!(
+            "feroxd: could not delete {}; please delete it",
+            initial.display()
+        );
+    }
+    println!(
+        "administrator password updated ({})",
+        store.path().display()
+    );
+    ExitCode::SUCCESS
+}
+
+fn run(config_path: &Path) -> ExitCode {
+    let config = match load_config(config_path) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let addr = match config.listen_addr() {
+        Ok(a) => a,
+        Err(e) => return fail(&e.to_string()),
+    };
+    let journal = open_journal(&config);
+    journal.info(
+        "feroxd",
+        &format!("starting version {}", env!("CARGO_PKG_VERSION")),
+    );
+
+    let store = PasswordStore::new(config.data_dir.join("admin.hash"));
+    match store.ensure_initial() {
+        Ok(Some(password)) => {
+            let file = config.data_dir.join("initial-password.txt");
+            let note = format!(
+                "Initial administrator password of Feroxd (change it with `feroxd set-password`):\n{password}\n"
+            );
+            if let Err(e) = write_private_file(&file, &note) {
+                journal.error("feroxd", &format!("cannot write {}: {e}", file.display()));
+                return fail(
+                    "a first password was created but could not be saved; refusing to start",
+                );
+            }
+            journal.info(
+                "feroxd",
+                &format!("first start: the initial password is in {}", file.display()),
+            );
+            eprintln!(
+                "feroxd: first start: the initial password is in {}",
+                file.display()
+            );
+        }
+        Ok(None) => {}
+        Err(e) => {
+            journal.error("feroxd", &e.to_string());
+            return fail(&e.to_string());
+        }
+    }
+
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => return fail(&format!("cannot start the runtime: {e}")),
+    };
+    let state = api::AppState::new(
+        journal.clone(),
+        store,
+        Arc::new(RealFs::new()),
+        Duration::from_secs(u64::from(config.session_hours) * 3600),
+    );
+    let result = runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        journal.info("web", &format!("listening on http://{addr}"));
+        axum::serve(listener, api::router(state))
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+    });
+    match result {
+        Ok(()) => {
+            journal.info("feroxd", "stopped");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            journal.error("web", &format!("the web server stopped: {e}"));
+            fail(&format!("the web server stopped: {e}"))
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let terminate = signal(SignalKind::terminate());
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                match terminate {
+                    Ok(mut s) => { s.recv().await; }
+                    Err(_) => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -64,11 +242,10 @@ fn main() -> ExitCode {
                 println!("configuration ok ({}):\n{config:#?}", path.display());
                 ExitCode::SUCCESS
             }
-            Err(err) => {
-                eprintln!("feroxd: {err}");
-                ExitCode::FAILURE
-            }
+            Err(err) => fail(&err.to_string()),
         },
+        Ok(Command::SetPassword(path)) => set_password(&path),
+        Ok(Command::Run(path)) => run(&path),
         Err(message) => {
             eprintln!("feroxd: {message}");
             ExitCode::from(2)
@@ -93,14 +270,27 @@ mod tests {
     }
 
     #[test]
-    fn check_config_uses_the_default_or_the_given_path() {
+    fn commands_use_the_default_or_the_given_config_path() {
+        let default = PathBuf::from(DEFAULT_CONFIG_PATH);
         assert_eq!(
-            parse_args(&args(&["check-config"])),
-            Ok(Command::CheckConfig(PathBuf::from(DEFAULT_CONFIG_PATH)))
+            parse_args(&args(&["run"])),
+            Ok(Command::Run(default.clone()))
         );
         assert_eq!(
-            parse_args(&args(&["--config", "/tmp/x.toml", "check-config"])),
-            Ok(Command::CheckConfig(PathBuf::from("/tmp/x.toml")))
+            parse_args(&args(&["set-password"])),
+            Ok(Command::SetPassword(default.clone()))
+        );
+        assert_eq!(
+            parse_args(&args(&["check-config"])),
+            Ok(Command::CheckConfig(default))
+        );
+        assert_eq!(
+            parse_args(&args(&["--config", "/tmp/x.toml", "run"])),
+            Ok(Command::Run(PathBuf::from("/tmp/x.toml")))
+        );
+        assert_eq!(
+            parse_args(&args(&["run", "--config", "/tmp/y.toml"])),
+            Ok(Command::Run(PathBuf::from("/tmp/y.toml")))
         );
     }
 
@@ -108,5 +298,6 @@ mod tests {
     fn mistakes_are_reported() {
         assert!(parse_args(&args(&["--config"])).is_err());
         assert!(parse_args(&args(&["frobnicate"])).is_err());
+        assert!(parse_args(&args(&["run", "check-config"])).is_err());
     }
 }
