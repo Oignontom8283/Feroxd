@@ -6,6 +6,7 @@
 
 pub mod blockdev;
 pub mod ext4;
+pub mod guard;
 pub mod mbr;
 pub mod mounts;
 pub mod procfs;
