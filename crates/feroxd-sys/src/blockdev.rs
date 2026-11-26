@@ -98,15 +98,15 @@ pub fn kind_of(name: &str) -> Kind {
     }
 }
 
-fn read_u64(src: &impl Source, path: &str) -> Option<u64> {
+fn read_u64(src: &(impl Source + ?Sized), path: &str) -> Option<u64> {
     src.read(path).ok()?.trim().parse().ok()
 }
 
-fn read_dev(src: &impl Source, path: &str) -> Option<DevNum> {
+fn read_dev(src: &(impl Source + ?Sized), path: &str) -> Option<DevNum> {
     DevNum::parse(&src.read(path).ok()?)
 }
 
-fn read_trimmed(src: &impl Source, path: &str) -> Option<String> {
+fn read_trimmed(src: &(impl Source + ?Sized), path: &str) -> Option<String> {
     let text = src.read(path).ok()?;
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
@@ -114,7 +114,7 @@ fn read_trimmed(src: &impl Source, path: &str) -> Option<String> {
 
 /// Reads one device from `/sys/block/<name>`. Returns `None` when its size cannot be read:
 /// a device Feroxd cannot measure is not listed rather than listed with invented numbers.
-pub fn read_device(src: &impl Source, name: &str) -> Option<BlockDevice> {
+pub fn read_device(src: &(impl Source + ?Sized), name: &str) -> Option<BlockDevice> {
     let base = format!("/sys/block/{name}");
     let size_sectors = read_u64(src, &format!("{base}/size"))?;
     let removable = read_u64(src, &format!("{base}/removable")) == Some(1);
@@ -159,7 +159,7 @@ pub fn read_device(src: &impl Source, name: &str) -> Option<BlockDevice> {
 ///
 /// # Errors
 /// When `/sys/block` itself cannot be read.
-pub fn list_devices(src: &impl Source) -> io::Result<Vec<BlockDevice>> {
+pub fn list_devices(src: &(impl Source + ?Sized)) -> io::Result<Vec<BlockDevice>> {
     Ok(src
         .list("/sys/block")?
         .iter()
