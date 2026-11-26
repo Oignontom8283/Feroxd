@@ -1,5 +1,7 @@
 //! The Feroxd daemon.
 
+#[allow(dead_code)]
+mod auth;
 mod config;
 
 use config::{Config, DEFAULT_CONFIG_PATH};
