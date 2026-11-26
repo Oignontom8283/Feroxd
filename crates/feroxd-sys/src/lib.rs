@@ -3,3 +3,6 @@
 //! Only stable, documented interfaces are used: `/proc`, `/sys` and on-disk binary formats.
 //! Text meant for humans is never parsed. Every parser is a pure function over its input so it
 //! can be tested with recorded fixtures on any host.
+
+pub mod procfs;
+pub mod source;
