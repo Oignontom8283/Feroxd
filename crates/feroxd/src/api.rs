@@ -15,6 +15,7 @@ use axum::routing::{get, post};
 use feroxd_core::journal::Journal;
 use feroxd_core::tasks::{TaskRegistry, TaskState};
 use feroxd_sys::blockdev::{self, Kind};
+use feroxd_sys::guard::{Anchor, Guard};
 use feroxd_sys::mounts;
 use feroxd_sys::procfs;
 use feroxd_sys::source::Source;
@@ -42,6 +43,8 @@ pub struct AppState {
     pub source: Arc<dyn Source + Send + Sync>,
     /// When the daemon started.
     pub started: Instant,
+    /// The places that must never be altered: the running system and Feroxd's own files.
+    pub anchors: Vec<Anchor>,
     last_warnings: Mutex<Vec<String>>,
 }
 
@@ -56,6 +59,7 @@ impl AppState {
         store: PasswordStore,
         source: Arc<dyn Source + Send + Sync>,
         session_ttl: Duration,
+        anchors: Vec<Anchor>,
     ) -> Shared {
         Arc::new(Self {
             tasks: TaskRegistry::new(journal.clone()),
@@ -65,6 +69,7 @@ impl AppState {
             store,
             source,
             started: Instant::now(),
+            anchors,
             last_warnings: Mutex::new(Vec::new()),
         })
     }
@@ -273,6 +278,10 @@ struct PartitionDto {
     mounted_at: Vec<String>,
     /// Devices built on this partition (a RAID array...): it is in use even if it is not mounted itself.
     held_by: Vec<String>,
+    /// True when Feroxd refuses to alter this partition.
+    protected: bool,
+    /// Why it is protected (empty when it is free).
+    protected_reasons: Vec<String>,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -283,11 +292,20 @@ struct DiskDto {
     removable: bool,
     rotational: Option<bool>,
     model: Option<String>,
-    /// True when the system runs from this device, or any part of it is mounted: Feroxd never touches it.
+    /// True when Feroxd refuses to wipe or repartition this device: the system or Feroxd live on it,
+    /// something is mounted from it, or it is used by a RAID array.
     protected: bool,
+    /// Why it is protected (empty when it is free).
+    protected_reasons: Vec<String>,
     mounted_at: Vec<String>,
     held_by: Vec<String>,
     partitions: Vec<PartitionDto>,
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+struct PlaceDto {
+    path: String,
+    reason: String,
 }
 
 #[derive(Serialize, Debug, PartialEq)]
@@ -298,6 +316,8 @@ struct Summary {
     uptime_seconds: Option<u64>,
     load: Option<[f64; 3]>,
     memory: Option<MemoryDto>,
+    /// The places Feroxd will never delete, replace or share.
+    protected_places: Vec<PlaceDto>,
     disks: Vec<DiskDto>,
     warnings: Vec<String>,
 }
@@ -311,7 +331,16 @@ fn kind_name(kind: Kind) -> &'static str {
 }
 
 /// Reads the machine and builds the summary. Whatever cannot be read becomes a warning.
-fn collect_summary(src: &(dyn Source + Send + Sync), daemon_uptime: Duration) -> Summary {
+fn collect_summary(
+    src: &(dyn Source + Send + Sync),
+    daemon_uptime: Duration,
+    anchors: &[Anchor],
+) -> Summary {
+    // Protecting the running system is not optional, whatever the caller declared.
+    let mut anchors = anchors.to_vec();
+    if !anchors.iter().any(|a| a.path == "/") {
+        anchors.insert(0, Anchor::new("/", "the running system"));
+    }
     let mut warnings = Vec::new();
     let mut note = |what: &str, err: &dyn std::fmt::Display| {
         warnings.push(format!("{what}: {err}"));
@@ -375,55 +404,71 @@ fn collect_summary(src: &(dyn Source + Send + Sync), daemon_uptime: Duration) ->
     };
     let mounts_known = mount_table.is_some();
     let mount_table = mount_table.unwrap_or_default();
-    let root_dev = mounts::root_device(&mount_table);
 
     let mut disks = Vec::new();
     match blockdev::list_devices(src) {
         Ok(devices) => {
-            for d in devices.into_iter().filter(|d| d.kind != Kind::Virtual) {
-                let mounted = |dev: Option<blockdev::DevNum>| -> Vec<String> {
-                    dev.map(|n| {
-                        mounts::mounts_of(&mount_table, n)
-                            .iter()
-                            .map(|m| m.mount_point.clone())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-                };
-                let partitions: Vec<PartitionDto> = d
-                    .partitions
-                    .iter()
-                    .map(|p| PartitionDto {
+            let guard = if mounts_known {
+                Guard::new(&mount_table, &devices, &anchors)
+            } else {
+                Guard::default()
+            };
+            let mounted = |dev: Option<blockdev::DevNum>| -> Vec<String> {
+                dev.map(|n| {
+                    mounts::mounts_of(&mount_table, n)
+                        .iter()
+                        .map(|m| m.mount_point.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+            };
+            // Without a readable mount table nothing can be called free: everything stays protected.
+            let unreadable =
+                "the list of mounted file systems could not be read, so nothing can be called free";
+            for d in devices.iter().filter(|d| d.kind != Kind::Virtual) {
+                let own = mounted(d.dev);
+                let mut disk_reasons = guard.reasons_for(&d.name);
+                let mut partitions = Vec::new();
+                for p in &d.partitions {
+                    let at = mounted(p.dev);
+                    let mut reasons = guard.reasons_for(&p.name);
+                    reasons.extend(at.iter().map(|m| format!("mounted at {m}")));
+                    reasons.extend(p.holders.iter().map(|h| format!("used by {h}")));
+                    if !mounts_known {
+                        reasons.push(unreadable.to_owned());
+                    }
+                    dedup(&mut reasons);
+                    if !reasons.is_empty() {
+                        disk_reasons.push(format!("{} is in use", p.name));
+                    }
+                    partitions.push(PartitionDto {
                         name: p.name.clone(),
                         number: p.number,
                         start_sector: p.start_sector,
                         size_sectors: p.size_sectors,
-                        mounted_at: mounted(p.dev),
+                        mounted_at: at,
                         held_by: p.holders.clone(),
-                    })
-                    .collect();
-                let own = mounted(d.dev);
-                let runs_system = root_dev.is_some_and(|r| {
-                    d.dev == Some(r) || d.partitions.iter().any(|p| p.dev == Some(r))
-                });
-                // Without a readable mount table nothing can be called free: everything stays protected.
-                let protected = !mounts_known
-                    || runs_system
-                    || !own.is_empty()
-                    || !d.holders.is_empty()
-                    || partitions
-                        .iter()
-                        .any(|p| !p.mounted_at.is_empty() || !p.held_by.is_empty());
+                        protected: !reasons.is_empty(),
+                        protected_reasons: reasons,
+                    });
+                }
+                disk_reasons.extend(own.iter().map(|m| format!("mounted at {m}")));
+                disk_reasons.extend(d.holders.iter().map(|h| format!("used by {h}")));
+                if !mounts_known {
+                    disk_reasons.push(unreadable.to_owned());
+                }
+                dedup(&mut disk_reasons);
                 disks.push(DiskDto {
-                    name: d.name,
+                    name: d.name.clone(),
                     kind: kind_name(d.kind),
                     size_bytes: d.size_sectors.saturating_mul(512),
                     removable: d.removable,
                     rotational: d.rotational,
-                    model: d.model,
-                    protected,
+                    model: d.model.clone(),
+                    protected: !disk_reasons.is_empty(),
+                    protected_reasons: disk_reasons,
                     mounted_at: own,
-                    held_by: d.holders,
+                    held_by: d.holders.clone(),
                     partitions,
                 });
             }
@@ -438,19 +483,36 @@ fn collect_summary(src: &(dyn Source + Send + Sync), daemon_uptime: Duration) ->
         uptime_seconds,
         load,
         memory,
+        protected_places: anchors
+            .iter()
+            .map(|a| PlaceDto {
+                path: a.path.clone(),
+                reason: a.reason.clone(),
+            })
+            .collect(),
         disks,
         warnings,
     }
 }
 
+/// Removes repeated entries, keeping the first occurrence of each.
+fn dedup(list: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    list.retain(|item| seen.insert(item.clone()));
+}
+
 /// The summary of the machine as indented JSON, for the `status` command (no login, no server).
-pub fn status_json(src: &(dyn Source + Send + Sync)) -> String {
-    serde_json::to_string_pretty(&collect_summary(src, Duration::ZERO))
+pub fn status_json(src: &(dyn Source + Send + Sync), anchors: &[Anchor]) -> String {
+    serde_json::to_string_pretty(&collect_summary(src, Duration::ZERO, anchors))
         .unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
 }
 
 async fn summary(State(state): State<Shared>, _auth: Authed) -> Json<Summary> {
-    let result = collect_summary(state.source.as_ref(), state.started.elapsed());
+    let result = collect_summary(
+        state.source.as_ref(),
+        state.started.elapsed(),
+        &state.anchors,
+    );
     // Say it in the journal once per change, not at every refresh of the page.
     let mut last = state
         .last_warnings

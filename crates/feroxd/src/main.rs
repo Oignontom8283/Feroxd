@@ -7,7 +7,10 @@ mod config;
 use auth::{PasswordStore, write_private_file};
 use config::{Config, DEFAULT_CONFIG_PATH};
 use feroxd_core::journal::{Journal, Retention};
-use feroxd_sys::source::RealFs;
+use feroxd_sys::blockdev;
+use feroxd_sys::guard::{Anchor, Guard};
+use feroxd_sys::mounts;
+use feroxd_sys::source::{RealFs, Source};
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,6 +23,7 @@ Usage: feroxd [--config FILE] COMMAND
 Commands:
   run            Start the web interface
   status         Print what Feroxd sees of this machine as JSON (no server, no login)
+  check-path P   Say whether Feroxd would accept to delete, replace or share the place P
   set-password   Set the administrator password (reads one line on the standard input)
   check-config   Read the configuration, report what it means and exit
   --version      Print the version
@@ -37,12 +41,14 @@ enum Command {
     CheckConfig(PathBuf),
     SetPassword(PathBuf),
     Run(PathBuf),
-    Status,
+    Status(PathBuf),
+    CheckPath(PathBuf, String),
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut config = PathBuf::from(DEFAULT_CONFIG_PATH);
     let mut word: Option<&str> = None;
+    let mut target: Option<String> = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -51,18 +57,22 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             "--config" | "-c" => {
                 config = PathBuf::from(it.next().ok_or("--config needs a file name")?);
             }
-            w @ ("run" | "status" | "set-password" | "check-config") => {
+            w @ ("run" | "status" | "set-password" | "check-config" | "check-path") => {
                 if word.is_some() {
                     return Err("only one command can be given".to_owned());
                 }
                 word = Some(w);
+                if w == "check-path" {
+                    target = Some(it.next().ok_or("check-path needs a path")?.clone());
+                }
             }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
     Ok(match word {
         Some("run") => Command::Run(config),
-        Some("status") => Command::Status,
+        Some("status") => Command::Status(config),
+        Some("check-path") => Command::CheckPath(config, target.unwrap_or_default()),
         Some("set-password") => Command::SetPassword(config),
         Some("check-config") => Command::CheckConfig(config),
         _ => Command::Help,
@@ -76,6 +86,68 @@ fn fail(message: &str) -> ExitCode {
 
 fn load_config(path: &Path) -> Result<Config, ExitCode> {
     Config::load(path).map_err(|e| fail(&e.to_string()))
+}
+
+/// The places Feroxd must never delete, replace or share: the running system and its own files.
+fn anchors_for(config: &Config, config_path: &Path) -> Vec<Anchor> {
+    let resolve = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_owned())
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut anchors = vec![Anchor::new("/", "the running system")];
+    if let Ok(exe) = std::env::current_exe() {
+        anchors.push(Anchor::new(resolve(&exe), "the Feroxd program"));
+    }
+    anchors.push(Anchor::new(resolve(&config.data_dir), "the data of Feroxd"));
+    anchors.push(Anchor::new(
+        resolve(&config.log_dir),
+        "the journal of Feroxd",
+    ));
+    anchors.push(Anchor::new(
+        resolve(config_path),
+        "the configuration of Feroxd",
+    ));
+    anchors
+}
+
+/// Tells whether a place may be deleted, replaced or shared, and why not.
+fn check_path(config_path: &Path, target: &str) -> ExitCode {
+    let config = match load_config(config_path) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let src = RealFs::new();
+    let mount_table = match src
+        .read("/proc/self/mountinfo")
+        .map_err(|e| e.to_string())
+        .and_then(|t| mounts::parse_mountinfo(&t).map_err(|e| e.to_string()))
+    {
+        Ok(m) => m,
+        Err(e) => return fail(&format!("cannot read the mounted file systems: {e}")),
+    };
+    let devices = match blockdev::list_devices(&src) {
+        Ok(d) => d,
+        Err(e) => return fail(&format!("cannot read the disks: {e}")),
+    };
+    let guard = Guard::new(&mount_table, &devices, &anchors_for(&config, config_path));
+    // Symbolic links are resolved first, so a link cannot hide a protected place.
+    let resolved = std::fs::canonicalize(target)
+        .map_or_else(|_| target.to_owned(), |p| p.to_string_lossy().into_owned());
+    match guard.authorize_path(&mount_table, &resolved) {
+        Ok(_) => {
+            println!("{resolved}: allowed");
+            ExitCode::SUCCESS
+        }
+        Err(refusal) => {
+            println!("{resolved}: REFUSED");
+            for reason in &refusal.reasons {
+                println!("  - {reason}");
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn open_journal(config: &Config) -> Journal {
@@ -188,6 +260,7 @@ fn run(config_path: &Path) -> ExitCode {
         store,
         Arc::new(RealFs::new()),
         Duration::from_secs(u64::from(config.session_hours) * 3600),
+        anchors_for(&config, config_path),
     );
     let result = runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -247,10 +320,18 @@ fn main() -> ExitCode {
             }
             Err(err) => fail(&err.to_string()),
         },
-        Ok(Command::Status) => {
-            println!("{}", api::status_json(&RealFs::new()));
+        Ok(Command::Status(path)) => {
+            let config = match load_config(&path) {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            println!(
+                "{}",
+                api::status_json(&RealFs::new(), &anchors_for(&config, &path))
+            );
             ExitCode::SUCCESS
         }
+        Ok(Command::CheckPath(path, target)) => check_path(&path, &target),
         Ok(Command::SetPassword(path)) => set_password(&path),
         Ok(Command::Run(path)) => run(&path),
         Err(message) => {
@@ -303,7 +384,22 @@ mod tests {
 
     #[test]
     fn status_needs_no_configuration() {
-        assert_eq!(parse_args(&args(&["status"])), Ok(Command::Status));
+        assert_eq!(
+            parse_args(&args(&["status"])),
+            Ok(Command::Status(PathBuf::from(DEFAULT_CONFIG_PATH)))
+        );
+    }
+
+    #[test]
+    fn check_path_takes_a_path() {
+        assert_eq!(
+            parse_args(&args(&["check-path", "/media/md0"])),
+            Ok(Command::CheckPath(
+                PathBuf::from(DEFAULT_CONFIG_PATH),
+                "/media/md0".to_owned()
+            ))
+        );
+        assert!(parse_args(&args(&["check-path"])).is_err());
     }
 
     #[test]

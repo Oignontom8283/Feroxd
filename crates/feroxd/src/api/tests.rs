@@ -59,6 +59,7 @@ fn state_with(dir: &Path, source: FakeFs, with_password: bool) -> Shared {
         store,
         Arc::new(source),
         Duration::from_secs(3600),
+        vec![Anchor::new("/var/lib/feroxd", "the data of Feroxd")],
     )
 }
 
@@ -187,9 +188,51 @@ async fn the_disk_in_use_is_protected_and_the_new_disk_is_not() {
         assert_eq!(d["partitions"][0]["held_by"], serde_json::json!([]));
     }
 
+    // The reasons are explained to the user.
+    let reasons = |v: &Value| -> Vec<String> {
+        v["protected_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(
+        reasons(md0)
+            .iter()
+            .any(|r| r.contains("the running system"))
+    );
+    assert!(
+        reasons(md0)
+            .iter()
+            .any(|r| r.contains("the data of Feroxd"))
+    );
+    let sda = by_name("sda");
+    assert!(
+        reasons(sda).iter().any(|r| r.contains("sda3")),
+        "{:?}",
+        reasons(sda)
+    );
+    let sda3 = &sda["partitions"][1];
+    assert_eq!(sda3["protected"], true);
+    assert!(reasons(sda3).iter().any(|r| r.contains("(through md0)")));
+    assert!(reasons(sda3).iter().any(|r| r == "used by md0"));
+    // the first partition is free even though its disk carries the system
+    assert_eq!(sda["partitions"][0]["protected"], false);
+    assert!(reasons(&sda["partitions"][0]).is_empty());
+    assert_eq!(body["protected_places"][0]["path"], "/");
+    assert!(
+        body["protected_places"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["path"] == "/var/lib/feroxd")
+    );
+
     // sdc: untouched, free to use.
     let sdc = by_name("sdc");
     assert_eq!(sdc["protected"], false);
+    assert!(reasons(sdc).is_empty());
     assert_eq!(sdc["size_bytes"], 1_953_525_168_u64 * 512);
 }
 
@@ -304,10 +347,10 @@ fn cookies_are_found_among_others() {
 
 #[test]
 fn the_status_command_prints_valid_json_even_when_nothing_can_be_read() {
-    let full: Value = serde_json::from_str(&status_json(&reference_nas())).unwrap();
+    let full: Value = serde_json::from_str(&status_json(&reference_nas(), &[])).unwrap();
     assert_eq!(full["hostname"], "nas");
     assert!(full["disks"].as_array().unwrap().len() >= 3);
-    let empty: Value = serde_json::from_str(&status_json(&FakeFs::new())).unwrap();
+    let empty: Value = serde_json::from_str(&status_json(&FakeFs::new(), &[])).unwrap();
     assert!(empty["hostname"].is_null());
     assert!(!empty["warnings"].as_array().unwrap().is_empty());
 }
