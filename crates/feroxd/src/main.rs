@@ -7,6 +7,7 @@ mod config;
 use auth::{PasswordStore, write_private_file};
 use config::{Config, DEFAULT_CONFIG_PATH};
 use feroxd_core::journal::{Journal, Retention};
+use feroxd_sys::guard::Anchor;
 use feroxd_sys::source::RealFs;
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -37,7 +38,7 @@ enum Command {
     CheckConfig(PathBuf),
     SetPassword(PathBuf),
     Run(PathBuf),
-    Status,
+    Status(PathBuf),
 }
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
@@ -62,7 +63,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     }
     Ok(match word {
         Some("run") => Command::Run(config),
-        Some("status") => Command::Status,
+        Some("status") => Command::Status(config),
         Some("set-password") => Command::SetPassword(config),
         Some("check-config") => Command::CheckConfig(config),
         _ => Command::Help,
@@ -76,6 +77,30 @@ fn fail(message: &str) -> ExitCode {
 
 fn load_config(path: &Path) -> Result<Config, ExitCode> {
     Config::load(path).map_err(|e| fail(&e.to_string()))
+}
+
+/// The places Feroxd must never delete, replace or share: the running system and its own files.
+fn anchors_for(config: &Config, config_path: &Path) -> Vec<Anchor> {
+    let resolve = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_owned())
+            .to_string_lossy()
+            .into_owned()
+    };
+    let mut anchors = vec![Anchor::new("/", "the running system")];
+    if let Ok(exe) = std::env::current_exe() {
+        anchors.push(Anchor::new(resolve(&exe), "the Feroxd program"));
+    }
+    anchors.push(Anchor::new(resolve(&config.data_dir), "the data of Feroxd"));
+    anchors.push(Anchor::new(
+        resolve(&config.log_dir),
+        "the journal of Feroxd",
+    ));
+    anchors.push(Anchor::new(
+        resolve(config_path),
+        "the configuration of Feroxd",
+    ));
+    anchors
 }
 
 fn open_journal(config: &Config) -> Journal {
@@ -188,6 +213,7 @@ fn run(config_path: &Path) -> ExitCode {
         store,
         Arc::new(RealFs::new()),
         Duration::from_secs(u64::from(config.session_hours) * 3600),
+        anchors_for(&config, config_path),
     );
     let result = runtime.block_on(async {
         let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -247,8 +273,15 @@ fn main() -> ExitCode {
             }
             Err(err) => fail(&err.to_string()),
         },
-        Ok(Command::Status) => {
-            println!("{}", api::status_json(&RealFs::new()));
+        Ok(Command::Status(path)) => {
+            let config = match load_config(&path) {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            println!(
+                "{}",
+                api::status_json(&RealFs::new(), &anchors_for(&config, &path))
+            );
             ExitCode::SUCCESS
         }
         Ok(Command::SetPassword(path)) => set_password(&path),
@@ -303,7 +336,10 @@ mod tests {
 
     #[test]
     fn status_needs_no_configuration() {
-        assert_eq!(parse_args(&args(&["status"])), Ok(Command::Status));
+        assert_eq!(
+            parse_args(&args(&["status"])),
+            Ok(Command::Status(PathBuf::from(DEFAULT_CONFIG_PATH)))
+        );
     }
 
     #[test]
