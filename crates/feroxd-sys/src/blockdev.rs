@@ -14,6 +14,27 @@ pub enum Kind {
     Virtual,
 }
 
+/// A device number (`major:minor`), which identifies a block device whatever name it is mounted under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DevNum {
+    /// Major number.
+    pub major: u32,
+    /// Minor number.
+    pub minor: u32,
+}
+
+impl DevNum {
+    /// Parses the `8:17` form used by `/sys/.../dev` and `/proc/self/mountinfo`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let (major, minor) = text.trim().split_once(':')?;
+        Some(Self {
+            major: major.parse().ok()?,
+            minor: minor.parse().ok()?,
+        })
+    }
+}
+
 /// One partition of a disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Partition {
@@ -25,6 +46,8 @@ pub struct Partition {
     pub start_sector: u64,
     /// Size in 512-byte sectors.
     pub size_sectors: u64,
+    /// Device number, when the kernel exposes it.
+    pub dev: Option<DevNum>,
 }
 
 /// A block device and its partitions.
@@ -34,6 +57,8 @@ pub struct BlockDevice {
     pub name: String,
     /// What it is.
     pub kind: Kind,
+    /// Device number, when the kernel exposes it.
+    pub dev: Option<DevNum>,
     /// Size in 512-byte sectors.
     pub size_sectors: u64,
     /// Removable media (USB stick, card reader).
@@ -77,6 +102,10 @@ fn read_u64(src: &impl Source, path: &str) -> Option<u64> {
     src.read(path).ok()?.trim().parse().ok()
 }
 
+fn read_dev(src: &impl Source, path: &str) -> Option<DevNum> {
+    DevNum::parse(&src.read(path).ok()?)
+}
+
 fn read_trimmed(src: &impl Source, path: &str) -> Option<String> {
     let text = src.read(path).ok()?;
     let text = text.trim();
@@ -108,6 +137,7 @@ pub fn read_device(src: &impl Source, name: &str) -> Option<BlockDevice> {
                 number: u32::try_from(number).unwrap_or(u32::MAX),
                 start_sector: start,
                 size_sectors: size,
+                dev: read_dev(src, &format!("{part}/dev")),
             });
         }
     }
@@ -116,6 +146,7 @@ pub fn read_device(src: &impl Source, name: &str) -> Option<BlockDevice> {
     Some(BlockDevice {
         name: name.to_owned(),
         kind: kind_of(name),
+        dev: read_dev(src, &format!("{base}/dev")),
         size_sectors,
         removable,
         rotational,
@@ -149,6 +180,10 @@ mod tests {
             let b = format!("/sys/block/{disk}");
             fs = fs
                 .with(&format!("{b}/size"), "976773168\n")
+                .with(
+                    &format!("{b}/dev"),
+                    if disk == "sda" { "8:0\n" } else { "8:16\n" },
+                )
                 .with(&format!("{b}/removable"), "0\n")
                 .with(&format!("{b}/queue/rotational"), "1\n")
                 .with(&format!("{b}/device/model"), &format!("{model}   \n"));
@@ -160,6 +195,10 @@ mod tests {
                 let p = format!("{b}/{disk}{n}");
                 fs = fs
                     .with(&format!("{p}/partition"), &format!("{n}\n"))
+                    .with(
+                        &format!("{p}/dev"),
+                        &format!("8:{}\n", if disk == "sda" { n } else { 16 + n }),
+                    )
                     .with(&format!("{p}/start"), &format!("{start}\n"))
                     .with(&format!("{p}/size"), &format!("{size}\n"));
             }
@@ -185,6 +224,8 @@ mod tests {
         assert_eq!(sda.partitions[1].name, "sda2");
         assert_eq!(sda.partitions[1].start_sector, 33_556_480);
         assert_eq!(sda.partitions[2].size_sectors, 942_954_544);
+        assert_eq!(sda.dev, Some(DevNum { major: 8, minor: 0 }));
+        assert_eq!(sda.partitions[1].dev, Some(DevNum { major: 8, minor: 2 }));
     }
 
     #[test]
@@ -216,6 +257,23 @@ mod tests {
             .with("/sys/block/sda/sda1/start", "2048\n");
         let sda = list_devices(&fs).unwrap().remove(0);
         assert!(sda.partitions.is_empty());
+    }
+
+    #[test]
+    fn device_numbers_parse_strictly() {
+        assert_eq!(
+            DevNum::parse(
+                "9:127
+"
+            ),
+            Some(DevNum {
+                major: 9,
+                minor: 127
+            })
+        );
+        assert_eq!(DevNum::parse("9"), None);
+        assert_eq!(DevNum::parse("a:b"), None);
+        assert_eq!(DevNum::parse(""), None);
     }
 
     #[test]

@@ -5,5 +5,6 @@
 //! can be tested with recorded fixtures on any host.
 
 pub mod blockdev;
+pub mod mounts;
 pub mod procfs;
 pub mod source;
