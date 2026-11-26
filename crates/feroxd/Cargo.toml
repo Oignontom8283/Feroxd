@@ -12,5 +12,8 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-feroxd-core = { path = "../feroxd-core" }
-feroxd-sys = { path = "../feroxd-sys" }
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+
+[dev-dependencies]
+tempfile = "3"
