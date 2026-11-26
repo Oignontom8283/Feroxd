@@ -1,0 +1,16 @@
+[package]
+name = "feroxd"
+description = "A small NAS management daemon with a web interface, built for old hardware"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+feroxd-core = { path = "../feroxd-core" }
+feroxd-sys = { path = "../feroxd-sys" }

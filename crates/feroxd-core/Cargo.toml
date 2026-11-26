@@ -1,0 +1,14 @@
+[package]
+name = "feroxd-core"
+description = "Platform-independent building blocks of Feroxd: journal, tool version gating, tasks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
