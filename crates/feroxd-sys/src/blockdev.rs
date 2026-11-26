@@ -48,6 +48,8 @@ pub struct Partition {
     pub size_sectors: u64,
     /// Device number, when the kernel exposes it.
     pub dev: Option<DevNum>,
+    /// Devices built on top of this partition (a RAID array, a device-mapper volume): it is in use.
+    pub holders: Vec<String>,
 }
 
 /// A block device and its partitions.
@@ -67,6 +69,8 @@ pub struct BlockDevice {
     pub rotational: Option<bool>,
     /// Model string, trimmed, when the kernel exposes one.
     pub model: Option<String>,
+    /// Devices built directly on top of the whole disk (RAID, device-mapper...).
+    pub holders: Vec<String>,
     /// Partitions, ordered by number.
     pub partitions: Vec<Partition>,
 }
@@ -138,6 +142,7 @@ pub fn read_device(src: &(impl Source + ?Sized), name: &str) -> Option<BlockDevi
                 start_sector: start,
                 size_sectors: size,
                 dev: read_dev(src, &format!("{part}/dev")),
+                holders: src.list(&format!("{part}/holders")).unwrap_or_default(),
             });
         }
     }
@@ -147,6 +152,7 @@ pub fn read_device(src: &(impl Source + ?Sized), name: &str) -> Option<BlockDevi
         name: name.to_owned(),
         kind: kind_of(name),
         dev: read_dev(src, &format!("{base}/dev")),
+        holders: src.list(&format!("{base}/holders")).unwrap_or_default(),
         size_sectors,
         removable,
         rotational,
@@ -201,6 +207,10 @@ mod tests {
                     )
                     .with(&format!("{p}/start"), &format!("{start}\n"))
                     .with(&format!("{p}/size"), &format!("{size}\n"));
+                if n == 3 {
+                    // the third partition of each disk is a member of the RAID array md0
+                    fs = fs.with(&format!("{p}/holders/md0"), "");
+                }
             }
         }
         fs.with("/sys/block/md0/size", "33554432\n")
@@ -224,6 +234,9 @@ mod tests {
         assert_eq!(sda.partitions[1].name, "sda2");
         assert_eq!(sda.partitions[1].start_sector, 33_556_480);
         assert_eq!(sda.partitions[2].size_sectors, 942_954_544);
+        assert!(sda.holders.is_empty());
+        assert!(sda.partitions[0].holders.is_empty());
+        assert_eq!(sda.partitions[2].holders, ["md0"]);
         assert_eq!(sda.dev, Some(DevNum { major: 8, minor: 0 }));
         assert_eq!(sda.partitions[1].dev, Some(DevNum { major: 8, minor: 2 }));
     }
