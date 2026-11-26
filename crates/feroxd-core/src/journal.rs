@@ -210,6 +210,13 @@ impl Journal {
         }
     }
 
+    /// The current time according to the journal's clock, as an RFC 3339 UTC timestamp.
+    #[must_use]
+    pub fn timestamp(&self) -> String {
+        let inner = self.lock();
+        UtcTime::from_unix((inner.clock)()).to_rfc3339()
+    }
+
     /// Writes an `INFO` entry.
     pub fn info(&self, source: &str, message: &str) {
         self.log(Level::Info, source, message);

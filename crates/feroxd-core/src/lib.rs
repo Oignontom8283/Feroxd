@@ -5,5 +5,6 @@
 //! that every platform backend shares.
 
 pub mod journal;
+pub mod tasks;
 pub mod time;
 pub mod tools;
