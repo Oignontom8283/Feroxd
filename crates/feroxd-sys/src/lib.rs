@@ -4,5 +4,6 @@
 //! Text meant for humans is never parsed. Every parser is a pure function over its input so it
 //! can be tested with recorded fixtures on any host.
 
+pub mod blockdev;
 pub mod procfs;
 pub mod source;
