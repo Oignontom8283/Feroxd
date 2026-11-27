@@ -5,6 +5,7 @@
 //! can be tested with recorded fixtures on any host.
 
 pub mod blockdev;
+pub mod exec;
 pub mod ext4;
 pub mod guard;
 pub mod mbr;
