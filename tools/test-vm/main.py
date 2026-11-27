@@ -554,12 +554,16 @@ rm -f $C/usr/sbin/policy-rc.d
 umount $C/dev/pts $C/dev $C/sys $C/proc
 # stop what the installation left running inside the new system (a key agent started by apt, for example)
 for p in /proc/[0-9]*; do
-  for l in root cwd; do
-    case "$(readlink $p/$l 2>/dev/null)" in /mnt*) kill -9 "${p#/proc/}" 2>/dev/null || true;; esac
+  for l in root cwd exe $p/fd/*; do
+    case "$l" in /proc/*) t="$(readlink $l 2>/dev/null || true)";; *) t="$(readlink $p/$l 2>/dev/null || true)";; esac
+    case "$t" in /mnt/*|/mnt) kill -9 "${p#/proc/}" 2>/dev/null || true;; esac
   done
 done
-sleep 2
-umount /mnt
+sync
+for i in 1 2 3 4 5; do
+  umount /mnt && break
+  sleep 3
+done
 mdadm --stop /dev/md0
 OK=1
 """
