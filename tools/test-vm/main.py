@@ -523,18 +523,18 @@ say "stage packages of the machine"
 $APT install -y --no-install-recommends @EXTRA@
 
 say "stage feroxd"
-mkdir -p $C/usr/local/bin $C/etc/feroxd $C/var/lib/feroxd $C/var/log/feroxd
+mkdir -p $C/usr/local/bin $C/etc/feroxd $C/var/log/feroxd
 curl -sf -o $C/usr/local/bin/feroxd "$HOST/feroxd"
 chmod 755 $C/usr/local/bin/feroxd
-printf 'listen = "0.0.0.0:8080"\n' > $C/etc/feroxd/feroxd.toml
-echo '@FEROXDPW@' | chroot $C /usr/local/bin/feroxd --config /etc/feroxd/feroxd.toml set-password
+printf 'bind = "0.0.0.0:8080"\n' > $C/etc/feroxd/config.toml
+echo '@FEROXDPW@' | chroot $C /usr/local/bin/feroxd --config /etc/feroxd/config.toml set-password
 cat > $C/etc/systemd/system/feroxd.service <<'UNIT'
 [Unit]
 Description=Feroxd NAS interface
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/feroxd --config /etc/feroxd/feroxd.toml run
+ExecStart=/usr/local/bin/feroxd --config /etc/feroxd/config.toml run
 Restart=on-failure
 RestartSec=5
 
