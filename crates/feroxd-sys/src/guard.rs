@@ -25,18 +25,39 @@ pub struct Anchor {
     pub path: String,
     /// What it is, shown to the user.
     pub reason: String,
+    /// True for the root of the running system. When the system owns its whole file system (an ordinary
+    /// server), only its system directories are protected, not every folder that happens to be on the same disk.
+    pub system: bool,
 }
 
 impl Anchor {
-    /// Builds an anchor.
+    /// Builds an anchor: this exact place and everything inside it is protected.
     #[must_use]
     pub fn new(path: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             path: path.into(),
             reason: reason.into(),
+            system: false,
+        }
+    }
+
+    /// The root of the running system (`/`).
+    #[must_use]
+    pub fn system(path: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            reason: reason.into(),
+            system: true,
         }
     }
 }
+
+/// The directories that make up a running Linux system. On an ordinary server the data of the users (`/home`,
+/// `/srv`, `/mnt`, `/opt`, `/tmp`...) is on the same disk but is not the system.
+pub const SYSTEM_DIRECTORIES: [&str; 15] = [
+    "bin", "boot", "dev", "etc", "lib", "lib32", "lib64", "libx32", "proc", "root", "run", "sbin",
+    "sys", "usr", "var",
+];
 
 /// The components of an absolute path, with `.` and `..` resolved lexically. `None` for a relative path.
 ///
@@ -185,7 +206,19 @@ impl Guard {
     pub fn new(mounts: &[MountEntry], devices: &[BlockDevice], anchors: &[Anchor]) -> Self {
         let mut trees = Vec::new();
         for anchor in anchors {
-            if let Some(location) = normalize(&anchor.path).and_then(|p| locate(mounts, &p)) {
+            let Some(location) = normalize(&anchor.path).and_then(|p| locate(mounts, &p)) else {
+                continue;
+            };
+            if anchor.system && location.inside.is_empty() {
+                // the system owns this whole file system: protect what makes the system, not the user's data
+                for dir in SYSTEM_DIRECTORIES {
+                    trees.push(Tree {
+                        dev: location.dev,
+                        inside: vec![dir.to_owned()],
+                        reason: anchor.reason.clone(),
+                    });
+                }
+            } else {
                 trees.push(Tree {
                     dev: location.dev,
                     inside: location.inside,
@@ -410,7 +443,7 @@ mod tests {
 
     fn anchors() -> Vec<Anchor> {
         vec![
-            Anchor::new("/", "the running system"),
+            Anchor::system("/", "the running system"),
             Anchor::new("/usr/local/bin/feroxd", "the Feroxd program"),
             Anchor::new("/var/lib/feroxd", "the data of Feroxd"),
         ]
@@ -500,6 +533,59 @@ mod tests {
         assert!(refused("/media/md0/Public/../debian/etc"));
         // ...nor to reach free data from a protected path.
         assert!(!refused("/media/md0/debian/../Public"));
+    }
+
+    #[test]
+    fn on_a_classic_server_only_the_system_directories_are_protected() {
+        // The system owns its whole file system, as on an ordinary server: /srv and /home are on the same disk
+        // but are the user's data, so they stay available (for shares, for example).
+        let mounts = parse_mountinfo("22 1 9:0 / / rw - ext4 /dev/md0 rw\n").unwrap();
+        let g = Guard::new(
+            &mounts,
+            &[],
+            &[
+                Anchor::system("/", "the running system"),
+                Anchor::new("/var/lib/feroxd", "the data of Feroxd"),
+            ],
+        );
+        let refused = |p: &str| g.authorize_path(&mounts, p).is_err();
+        for p in [
+            "/",
+            "/usr",
+            "/usr/lib",
+            "/etc",
+            "/etc/samba",
+            "/var",
+            "/var/lib/feroxd",
+            "/boot",
+            "/root",
+            "/bin",
+            "/lib/modules",
+            "/sbin",
+            "/proc",
+            "/dev",
+            "/sys",
+            "/run",
+        ] {
+            assert!(refused(p), "{p} must be refused");
+        }
+        for p in [
+            "/srv",
+            "/srv/share",
+            "/home",
+            "/home/maman",
+            "/mnt/data",
+            "/opt/tool",
+            "/tmp",
+        ] {
+            assert!(!refused(p), "{p} must be allowed");
+        }
+        // the root itself is refused because it contains the system
+        let r = g.path_reasons(&mounts, "/");
+        assert!(
+            r.iter().any(|t| t.contains("contains the running system")),
+            "{r:?}"
+        );
     }
 
     #[test]

@@ -96,7 +96,7 @@ fn anchors_for(config: &Config, config_path: &Path) -> Vec<Anchor> {
             .to_string_lossy()
             .into_owned()
     };
-    let mut anchors = vec![Anchor::new("/", "the running system")];
+    let mut anchors = vec![Anchor::system("/", "the running system")];
     if let Ok(exe) = std::env::current_exe() {
         anchors.push(Anchor::new(resolve(&exe), "the Feroxd program"));
     }
