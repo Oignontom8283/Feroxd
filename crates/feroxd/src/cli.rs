@@ -1,0 +1,652 @@
+//! The command line. Whatever the web interface can show or do, a command does too, with the same code and the
+//! same guard: the interface and the commands cannot disagree.
+//!
+//! Results are printed for people, or as JSON with `--json`. The exit code is 0 on success, 1 when the request
+//! was understood but refused or failed, and 2 when the command line itself is wrong.
+
+use crate::config::{self, Config, ConfigError, DEFAULT_CONFIG_PATH};
+use crate::machine::{DiskDto, Summary, anchors_for, collect_summary};
+use crate::{auth, serve};
+use clap::{Parser, Subcommand};
+use feroxd_sys::blockdev;
+use feroxd_sys::guard::Guard;
+use feroxd_sys::mounts;
+use feroxd_sys::source::{RealFs, Source};
+use serde::Serialize;
+use std::io::{BufRead, IsTerminal};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+/// Feroxd, a small NAS manager.
+#[derive(Parser, Debug)]
+#[command(name = "feroxd", version, about, arg_required_else_help = true)]
+pub struct Cli {
+    /// Configuration file
+    #[arg(
+        short,
+        long,
+        global = true,
+        value_name = "FILE",
+        env = "FEROXD_CONFIG",
+        default_value = DEFAULT_CONFIG_PATH
+    )]
+    pub config: PathBuf,
+    /// Print the result as JSON, for scripts
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// What to do.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Start the web interface (the service)
+    Run,
+    /// Show what Feroxd sees of this machine
+    Status,
+    /// List the disks and tell which ones Feroxd refuses to alter
+    Disks,
+    /// Tell whether Feroxd would accept to delete, replace or share a place
+    CheckPath {
+        /// A file or a directory
+        path: String,
+    },
+    /// Set the administrator password in the configuration file (reads one line on the standard input)
+    SetPassword,
+    /// Look at the configuration file
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+}
+
+/// What to do with the configuration file.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ConfigAction {
+    /// Print where the configuration file is
+    Path,
+    /// Print the settings in force (passwords are never printed)
+    Show,
+    /// Check that the file is acceptable
+    Check,
+    /// Create the file with a random administrator password if it does not exist
+    Init,
+}
+
+/// Prints an error and returns the failure exit code.
+pub fn fail(message: &str) -> ExitCode {
+    eprintln!("feroxd: {message}");
+    ExitCode::FAILURE
+}
+
+/// Reads the arguments, runs the command and returns the exit code.
+pub fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match &cli.command {
+        Command::Run => serve::run(&cli.config),
+        Command::Status => status(&cli),
+        Command::Disks => disks(&cli),
+        Command::CheckPath { path } => check_path(&cli, path),
+        Command::SetPassword => set_password(&cli.config),
+        Command::Config { action } => match action {
+            ConfigAction::Path => {
+                println!("{}", cli.config.display());
+                ExitCode::SUCCESS
+            }
+            ConfigAction::Show => config_show(&cli),
+            ConfigAction::Check => config_check(&cli),
+            ConfigAction::Init => config_init(&cli),
+        },
+    }
+}
+
+fn print_json<T: Serialize>(value: &T) {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => println!("{text}"),
+        Err(e) => println!("{{\"error\": \"{e}\"}}"),
+    }
+}
+
+/// The error text, with the usual cause of a refused read spelled out.
+fn describe(error: &ConfigError) -> String {
+    match error {
+        ConfigError::Read(_, e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            format!("{error} (the file can only be read by root: run the command as root)")
+        }
+        _ => error.to_string(),
+    }
+}
+
+fn load_config(path: &Path) -> Result<Config, ExitCode> {
+    Config::load(path).map_err(|e| fail(&describe(&e)))
+}
+
+// ---------------------------------------------------------------------------------------------- numbers
+
+/// A size in bytes written for people (`465.8 GiB`).
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+fn human_duration(seconds: u64) -> String {
+    let (days, hours, minutes) = (
+        seconds / 86_400,
+        seconds % 86_400 / 3600,
+        seconds % 3600 / 60,
+    );
+    if days > 0 {
+        format!("{days} d {hours} h {minutes} min")
+    } else if hours > 0 {
+        format!("{hours} h {minutes} min")
+    } else {
+        format!("{minutes} min {} s", seconds % 60)
+    }
+}
+
+// --------------------------------------------------------------------------------------------- machine
+
+fn summary_of(cli: &Cli) -> Result<Summary, ExitCode> {
+    let config = load_config(&cli.config)?;
+    Ok(collect_summary(
+        &RealFs::new(),
+        Duration::ZERO,
+        &anchors_for(&config, &cli.config),
+    ))
+}
+
+fn status(cli: &Cli) -> ExitCode {
+    let summary = match summary_of(cli) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    if cli.json {
+        print_json(&summary);
+    } else {
+        print!("{}", format_status(&summary));
+    }
+    ExitCode::SUCCESS
+}
+
+fn format_status(s: &Summary) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} (Feroxd {})",
+        s.hostname.as_deref().unwrap_or("unknown host"),
+        s.version
+    );
+    if let Some(up) = s.uptime_seconds {
+        let _ = writeln!(out, "Uptime:  {}", human_duration(up));
+    }
+    if let Some([one, five, fifteen]) = s.load {
+        let _ = writeln!(out, "Load:    {one:.2} {five:.2} {fifteen:.2}");
+    }
+    if let Some(m) = &s.memory {
+        let _ = writeln!(
+            out,
+            "Memory:  {} used of {} (swap: {} used of {})",
+            human_size(m.used_kib * 1024),
+            human_size(m.total_kib * 1024),
+            human_size(m.swap_used_kib * 1024),
+            human_size(m.swap_total_kib * 1024)
+        );
+    }
+    let protected = s.disks.iter().filter(|d| d.protected).count();
+    let _ = writeln!(
+        out,
+        "Disks:   {} ({protected} protected, {} free) - see `feroxd disks`",
+        s.disks.len(),
+        s.disks.len() - protected
+    );
+    let _ = writeln!(out, "Places Feroxd never alters:");
+    for place in &s.protected_places {
+        let _ = writeln!(out, "  {}  ({})", place.path, place.reason);
+    }
+    if !s.warnings.is_empty() {
+        let _ = writeln!(out, "Warnings:");
+        for w in &s.warnings {
+            let _ = writeln!(out, "  - {w}");
+        }
+    }
+    out
+}
+
+fn disks(cli: &Cli) -> ExitCode {
+    let summary = match summary_of(cli) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    if cli.json {
+        print_json(&summary.disks);
+    } else {
+        print!("{}", format_disks(&summary.disks));
+        for w in &summary.warnings {
+            eprintln!("feroxd: warning: {w}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn format_disks(disks: &[DiskDto]) -> String {
+    use std::fmt::Write;
+    if disks.is_empty() {
+        return "no disk found\n".to_owned();
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{:<12} {:<8} {:>10}  STATE", "NAME", "TYPE", "SIZE");
+    for d in disks {
+        let state = if d.protected { "PROTECTED" } else { "free" };
+        let model = d.model.as_deref().unwrap_or("");
+        let _ = writeln!(
+            out,
+            "{:<12} {:<8} {:>10}  {state}  {model}",
+            d.name,
+            d.kind,
+            human_size(d.size_bytes)
+        );
+        for reason in &d.protected_reasons {
+            let _ = writeln!(out, "    - {reason}");
+        }
+        for p in &d.partitions {
+            let state = if p.protected { "in use" } else { "free" };
+            let _ = writeln!(
+                out,
+                "  {:<10} {:<8} {:>10}  {state}  {}",
+                p.name,
+                "part",
+                human_size(p.size_sectors.saturating_mul(512)),
+                p.mounted_at.join(" ")
+            );
+        }
+    }
+    out
+}
+
+#[derive(Serialize)]
+struct PathVerdict<'a> {
+    path: &'a str,
+    allowed: bool,
+    reasons: Vec<String>,
+}
+
+fn check_path(cli: &Cli, target: &str) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let src = RealFs::new();
+    let mount_table = match src
+        .read("/proc/self/mountinfo")
+        .map_err(|e| e.to_string())
+        .and_then(|t| mounts::parse_mountinfo(&t).map_err(|e| e.to_string()))
+    {
+        Ok(m) => m,
+        Err(e) => return fail(&format!("cannot read the mounted file systems: {e}")),
+    };
+    let devices = match blockdev::list_devices(&src) {
+        Ok(d) => d,
+        Err(e) => return fail(&format!("cannot read the disks: {e}")),
+    };
+    let guard = Guard::new(&mount_table, &devices, &anchors_for(&config, &cli.config));
+    // Symbolic links are resolved first, so a link cannot hide a protected place.
+    let resolved = std::fs::canonicalize(target)
+        .map_or_else(|_| target.to_owned(), |p| p.to_string_lossy().into_owned());
+    let (allowed, reasons) = match guard.authorize_path(&mount_table, &resolved) {
+        Ok(_) => (true, Vec::new()),
+        Err(refusal) => (false, refusal.reasons),
+    };
+    if cli.json {
+        print_json(&PathVerdict {
+            path: &resolved,
+            allowed,
+            reasons,
+        });
+    } else if allowed {
+        println!("{resolved}: allowed");
+    } else {
+        println!("{resolved}: REFUSED");
+        for reason in &reasons {
+            println!("  - {reason}");
+        }
+    }
+    if allowed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+// ---------------------------------------------------------------------------------------- configuration
+
+fn set_password(config_path: &Path) -> ExitCode {
+    // The file must be understood before it is modified.
+    if let Err(e) = Config::load(config_path) {
+        return fail(&describe(&e));
+    }
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprint!(
+            "New administrator password (at least {} characters): ",
+            auth::MIN_PASSWORD_LEN
+        );
+    }
+    let mut line = String::new();
+    if stdin.lock().read_line(&mut line).is_err() {
+        return fail("cannot read the password");
+    }
+    let password = line.trim_end_matches(['\r', '\n']);
+    let result = auth::check_new_password(password)
+        .and_then(|()| auth::hash_password(password))
+        .map_err(|e| e.to_string())
+        .and_then(|hash| {
+            config::store_hashed_password(config_path, &hash).map_err(|e| describe(&e))
+        });
+    if let Err(e) = result {
+        return fail(&e);
+    }
+    println!(
+        "administrator password updated ({}); restart Feroxd to apply it",
+        config_path.display()
+    );
+    ExitCode::SUCCESS
+}
+
+fn config_show(cli: &Cli) -> ExitCode {
+    let exists = cli.config.exists();
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.display().to_string());
+    if cli.json {
+        print_json(&serde_json::json!({
+            "file": cli.config.display().to_string(),
+            "exists": exists,
+            "bind": config.bind,
+            "auth": config.auth.as_str(),
+            "password": config.password_state(),
+            "cert": path(&config.cert),
+            "cert_key": path(&config.cert_key),
+            "session_hours": config.session_hours,
+            "log_dir": config.log_dir.display().to_string(),
+            "log_retention_days": config.log_retention_days,
+            "log_max_megabytes": config.log_max_megabytes,
+        }));
+    } else {
+        println!(
+            "# {}{}",
+            cli.config.display(),
+            if exists {
+                ""
+            } else {
+                " (does not exist: these are the defaults)"
+            }
+        );
+        println!("bind = {}", config.bind);
+        println!("auth = {}", config.auth.as_str());
+        println!("password = {}", config.password_state());
+        if let (Some(cert), Some(key)) = (&config.cert, &config.cert_key) {
+            println!("cert = {}\ncert_key = {}", cert.display(), key.display());
+        }
+        println!("session_hours = {}", config.session_hours);
+        println!("log_dir = {}", config.log_dir.display());
+        println!("log_retention_days = {}", config.log_retention_days);
+        println!("log_max_megabytes = {}", config.log_max_megabytes);
+    }
+    ExitCode::SUCCESS
+}
+
+fn config_check(cli: &Cli) -> ExitCode {
+    if !cli.config.exists() {
+        let message = format!(
+            "{} does not exist: `feroxd config init` (or `feroxd run`) creates it",
+            cli.config.display()
+        );
+        if cli.json {
+            print_json(&serde_json::json!({ "ok": false, "error": message }));
+            return ExitCode::FAILURE;
+        }
+        return fail(&message);
+    }
+    let checked = Config::load(&cli.config).and_then(|c| {
+        c.credentials()?;
+        Ok(c)
+    });
+    match checked {
+        Ok(config) => {
+            let mut notes = Vec::new();
+            if config.wants_https() {
+                notes.push("HTTPS is not available yet: Feroxd will refuse to start with cert and cert_key");
+            }
+            if config.auth == config::AuthMethod::None {
+                notes.push("auth = \"none\": anybody who can reach the interface can use it");
+            }
+            if cli.json {
+                print_json(&serde_json::json!({ "ok": true, "notes": notes }));
+            } else {
+                println!("configuration ok ({})", cli.config.display());
+                for note in &notes {
+                    println!("  note: {note}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            if cli.json {
+                print_json(&serde_json::json!({ "ok": false, "error": describe(&e) }));
+                ExitCode::FAILURE
+            } else {
+                fail(&describe(&e))
+            }
+        }
+    }
+}
+
+fn config_init(cli: &Cli) -> ExitCode {
+    match config::create_if_missing(&cli.config) {
+        Ok(Some(_)) => {
+            println!(
+                "created {}: the administrator password is written in it (readable by root only)",
+                cli.config.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            println!("{} already exists: left as it is", cli.config.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&describe(&e)),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::machine::{MemoryDto, PartitionDto, PlaceDto};
+
+    fn parse(list: &[&str]) -> Result<Cli, clap::Error> {
+        let mut args = vec!["feroxd"];
+        args.extend_from_slice(list);
+        Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn every_command_is_understood() {
+        assert_eq!(parse(&["run"]).unwrap().command, Command::Run);
+        assert_eq!(parse(&["status"]).unwrap().command, Command::Status);
+        assert_eq!(parse(&["disks"]).unwrap().command, Command::Disks);
+        assert_eq!(
+            parse(&["set-password"]).unwrap().command,
+            Command::SetPassword
+        );
+        assert_eq!(
+            parse(&["check-path", "/media/md0"]).unwrap().command,
+            Command::CheckPath {
+                path: "/media/md0".to_owned()
+            }
+        );
+        for (word, action) in [
+            ("path", ConfigAction::Path),
+            ("show", ConfigAction::Show),
+            ("check", ConfigAction::Check),
+            ("init", ConfigAction::Init),
+        ] {
+            assert_eq!(
+                parse(&["config", word]).unwrap().command,
+                Command::Config { action }
+            );
+        }
+    }
+
+    #[test]
+    fn the_configuration_file_and_json_can_be_given_anywhere() {
+        let cli = parse(&["status"]).unwrap();
+        assert_eq!(cli.config, PathBuf::from(DEFAULT_CONFIG_PATH));
+        assert!(!cli.json);
+        let cli = parse(&["--config", "/tmp/x.toml", "--json", "status"]).unwrap();
+        assert_eq!(cli.config, PathBuf::from("/tmp/x.toml"));
+        assert!(cli.json);
+        let cli = parse(&["disks", "--json", "-c", "/tmp/y.toml"]).unwrap();
+        assert_eq!(cli.config, PathBuf::from("/tmp/y.toml"));
+        assert!(cli.json);
+    }
+
+    #[test]
+    fn mistakes_are_reported() {
+        assert!(parse(&[]).is_err(), "no command shows the help");
+        assert!(parse(&["frobnicate"]).is_err());
+        assert!(parse(&["check-path"]).is_err());
+        assert!(parse(&["config"]).is_err());
+        assert!(parse(&["config", "delete"]).is_err());
+        assert!(parse(&["run", "status"]).is_err());
+        assert!(parse(&["--config"]).is_err());
+    }
+
+    #[test]
+    fn sizes_and_durations_are_readable() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1024), "1.0 KiB");
+        assert_eq!(human_size(500 * 1024 * 1024 * 1024), "500.0 GiB");
+        assert_eq!(human_duration(59), "0 min 59 s");
+        assert_eq!(human_duration(3600 + 120), "1 h 2 min");
+        assert_eq!(human_duration(2 * 86_400 + 3 * 3600 + 60), "2 d 3 h 1 min");
+    }
+
+    fn sample_disks() -> Vec<DiskDto> {
+        vec![
+            DiskDto {
+                name: "sda".to_owned(),
+                kind: "disk",
+                size_bytes: 500 * 1024 * 1024 * 1024,
+                removable: false,
+                rotational: Some(true),
+                model: Some("Example Disk".to_owned()),
+                protected: true,
+                protected_reasons: vec!["sda3 is in use".to_owned()],
+                mounted_at: vec![],
+                held_by: vec![],
+                partitions: vec![PartitionDto {
+                    name: "sda3".to_owned(),
+                    number: 3,
+                    start_sector: 2048,
+                    size_sectors: 2048,
+                    mounted_at: vec!["/srv".to_owned()],
+                    held_by: vec![],
+                    protected: true,
+                    protected_reasons: vec!["mounted at /srv".to_owned()],
+                }],
+            },
+            DiskDto {
+                name: "sdc".to_owned(),
+                kind: "disk",
+                size_bytes: 1024 * 1024,
+                removable: false,
+                rotational: None,
+                model: None,
+                protected: false,
+                protected_reasons: vec![],
+                mounted_at: vec![],
+                held_by: vec![],
+                partitions: vec![],
+            },
+        ]
+    }
+
+    #[test]
+    fn the_disk_table_says_what_is_protected_and_why() {
+        let text = format_disks(&sample_disks());
+        assert!(text.starts_with("NAME"), "{text}");
+        assert!(
+            text.contains("sda") && text.contains("PROTECTED") && text.contains("Example Disk")
+        );
+        assert!(text.contains("- sda3 is in use"), "{text}");
+        assert!(text.contains("sda3") && text.contains("/srv"), "{text}");
+        let sdc = text.lines().find(|l| l.starts_with("sdc")).unwrap();
+        assert!(sdc.contains("free") && sdc.contains("1.0 MiB"), "{sdc}");
+        assert_eq!(format_disks(&[]), "no disk found\n");
+    }
+
+    #[test]
+    fn the_status_text_covers_what_is_known_and_what_is_not() {
+        let summary = Summary {
+            version: "1.2.3",
+            daemon_uptime_seconds: 0,
+            hostname: Some("nas".to_owned()),
+            uptime_seconds: Some(3700),
+            load: Some([0.1, 0.2, 0.3]),
+            memory: Some(MemoryDto {
+                total_kib: 1024,
+                used_kib: 512,
+                swap_total_kib: 0,
+                swap_used_kib: 0,
+            }),
+            protected_places: vec![PlaceDto {
+                path: "/".to_owned(),
+                reason: "the running system".to_owned(),
+            }],
+            disks: sample_disks(),
+            warnings: vec!["mounts: unreadable".to_owned()],
+        };
+        let text = format_status(&summary);
+        for expected in [
+            "nas (Feroxd 1.2.3)",
+            "1 h 1 min",
+            "0.10 0.20 0.30",
+            "512.0 KiB used of 1.0 MiB",
+            "2 (1 protected, 1 free)",
+            "/  (the running system)",
+            "- mounts: unreadable",
+        ] {
+            assert!(text.contains(expected), "{expected:?} missing from\n{text}");
+        }
+        let empty = Summary {
+            hostname: None,
+            uptime_seconds: None,
+            load: None,
+            memory: None,
+            protected_places: vec![],
+            disks: vec![],
+            warnings: vec![],
+            ..summary
+        };
+        let text = format_status(&empty);
+        assert!(text.starts_with("unknown host"), "{text}");
+        assert!(!text.contains("Uptime") && !text.contains("Memory"));
+    }
+}

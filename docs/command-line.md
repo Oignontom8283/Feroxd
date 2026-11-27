@@ -1,0 +1,38 @@
+# Command line
+
+Everything the web interface shows or does is available with the `feroxd` command, which uses the same code and the
+same safeguards. Run `feroxd --help`, or `feroxd COMMAND --help`, for the list of options.
+
+```
+feroxd [--config FILE] [--json] COMMAND
+```
+
+- `--config FILE` (or the `FEROXD_CONFIG` environment variable) chooses the [configuration file](configuration.md).
+  The default is `/etc/feroxd/config.toml`. The file can only be read by `root`, so run the commands as `root`.
+- `--json` prints the result as JSON instead of text, for scripts. It can be given before or after the command.
+- The exit code is `0` when it worked, `1` when the request was refused or failed, and `2` when the command line
+  is wrong.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `run` | Starts the web interface. This is what the service runs. |
+| `status` | Host name, uptime, load, memory, number of disks, the places Feroxd never alters, and what it could not read. |
+| `disks` | The disks and their partitions, with the ones Feroxd refuses to alter marked `PROTECTED` and the reasons (the system lives on it, something is mounted from it, a RAID array uses it...). |
+| `check-path PATH` | Says whether Feroxd would accept to delete, replace or share `PATH`, and why not when it refuses. Exit code `1` when refused. |
+| `set-password` | Sets the administrator password in the configuration file. Reads one line on the standard input. |
+| `config path` | Prints the path of the configuration file. |
+| `config show` | Prints the settings in force. Passwords are never printed. |
+| `config check` | Checks that the file is acceptable. Exit code `1` when it is not. |
+| `config init` | Creates the file with a random administrator password if it does not exist. An existing file is left alone. |
+
+## Examples
+
+```
+feroxd status
+feroxd disks
+feroxd --json disks | jq '.[] | select(.protected | not) | .name'
+feroxd check-path /srv/photos && echo "ok to share"
+feroxd config check
+```

@@ -1,7 +1,8 @@
 //! Login: password hashing, sessions and a limit on password guessing.
 //!
-//! The interface is meant for a private network, so there is one administrator password. It is stored
-//! only as an Argon2id hash. Sessions live in memory: restarting the daemon logs everyone out.
+//! The interface is meant for a private network, so there is one administrator password (or none at all when
+//! the configuration says `auth = "none"`). Only its Argon2id hash is kept in memory. Sessions live in memory
+//! too: restarting the daemon logs everyone out.
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -9,7 +10,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -27,8 +28,6 @@ pub enum AuthError {
     Random,
     /// The hashing library refused.
     Hash(String),
-    /// A file could not be read or written.
-    Io(io::Error),
     /// The password is too short.
     TooShort,
 }
@@ -38,7 +37,6 @@ impl fmt::Display for AuthError {
         match self {
             Self::Random => f.write_str("no source of random numbers"),
             Self::Hash(e) => write!(f, "password hashing failed: {e}"),
-            Self::Io(e) => write!(f, "password file: {e}"),
             Self::TooShort => write!(
                 f,
                 "the password must have at least {MIN_PASSWORD_LEN} characters"
@@ -48,12 +46,6 @@ impl fmt::Display for AuthError {
 }
 
 impl std::error::Error for AuthError {}
-
-impl From<io::Error> for AuthError {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
 
 fn random_bytes(buf: &mut [u8]) -> Result<(), AuthError> {
     getrandom::fill(buf).map_err(|_| AuthError::Random)
@@ -109,63 +101,45 @@ pub fn generate_password() -> Result<String, AuthError> {
     Ok(out)
 }
 
-/// The file holding the administrator's password hash.
-#[derive(Debug, Clone)]
-pub struct PasswordStore {
-    path: PathBuf,
+/// How a login is checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Credentials {
+    /// Nobody has to log in.
+    Open,
+    /// The administrator password, as an Argon2id hash.
+    Password(String),
 }
 
-impl PasswordStore {
-    /// A store backed by `path`.
+impl Credentials {
+    /// The word that names the method in the configuration and in the API.
     #[must_use]
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    /// Where the hash is kept.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// The stored hash, or `None` if no password has been set yet.
-    ///
-    /// # Errors
-    /// If the file exists but cannot be read.
-    pub fn read_hash(&self) -> Result<Option<String>, AuthError> {
-        match fs::read_to_string(&self.path) {
-            Ok(text) => Ok(Some(text.trim().to_owned()).filter(|t| !t.is_empty())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+    pub fn method(&self) -> &'static str {
+        match self {
+            Self::Open => "none",
+            Self::Password(_) => "password",
         }
     }
+}
 
-    /// Replaces the password.
-    ///
-    /// # Errors
-    /// If it is too short, or the file cannot be written.
-    pub fn set_password(&self, password: &str) -> Result<(), AuthError> {
-        if password.chars().count() < MIN_PASSWORD_LEN {
-            return Err(AuthError::TooShort);
-        }
-        self.write_hash(&hash_password(password)?)
-    }
+/// Is this text an Argon2 hash that can be used to check a password?
+#[must_use]
+pub fn is_valid_hash(text: &str) -> bool {
+    PasswordHash::new(text).is_ok_and(|h| {
+        h.algorithm.as_str().starts_with("argon2")
+            && h.salt.is_some()
+            && h.hash.is_some()
+            && Params::try_from(&h).is_ok()
+    })
+}
 
-    /// If no password exists yet, creates a random one, stores its hash and returns it so it can be shown once.
-    ///
-    /// # Errors
-    /// If the file cannot be read or written.
-    pub fn ensure_initial(&self) -> Result<Option<String>, AuthError> {
-        if self.read_hash()?.is_some() {
-            return Ok(None);
-        }
-        let password = generate_password()?;
-        self.write_hash(&hash_password(&password)?)?;
-        Ok(Some(password))
-    }
-
-    fn write_hash(&self, hash: &str) -> Result<(), AuthError> {
-        write_private_file(&self.path, &format!("{hash}\n"))?;
+/// Refuses a new password that is too short.
+///
+/// # Errors
+/// [`AuthError::TooShort`].
+pub fn check_new_password(password: &str) -> Result<(), AuthError> {
+    if password.chars().count() < MIN_PASSWORD_LEN {
+        Err(AuthError::TooShort)
+    } else {
         Ok(())
     }
 }
@@ -366,49 +340,36 @@ mod tests {
     }
 
     #[test]
-    fn the_first_start_creates_a_password_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = PasswordStore::new(dir.path().join("state").join("admin.hash"));
-        assert_eq!(store.read_hash().unwrap(), None);
-        let initial = store.ensure_initial().unwrap().unwrap();
-        let hash = store.read_hash().unwrap().unwrap();
-        assert!(verify_password(&hash, &initial));
-        assert_eq!(
-            store.ensure_initial().unwrap(),
-            None,
-            "second start keeps it"
-        );
-        assert_eq!(store.read_hash().unwrap().unwrap(), hash);
+    fn only_argon2_hashes_are_accepted() {
+        assert!(is_valid_hash(&hash_password("some password").unwrap()));
+        assert!(!is_valid_hash(""));
+        assert!(!is_valid_hash("some password"));
+        assert!(!is_valid_hash("$argon2id$garbage"));
     }
 
     #[test]
-    fn setting_a_password_replaces_the_old_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = PasswordStore::new(dir.path().join("admin.hash"));
+    fn a_new_password_must_be_long_enough() {
         assert!(matches!(
-            store.set_password("short"),
+            check_new_password("short"),
             Err(AuthError::TooShort)
         ));
-        store.set_password("first password").unwrap();
-        store.set_password("second password").unwrap();
-        let hash = store.read_hash().unwrap().unwrap();
-        assert!(verify_password(&hash, "second password"));
-        assert!(!verify_password(&hash, "first password"));
-        assert!(
-            !dir.path().join("admin.tmp").exists(),
-            "no leftover temporary file"
-        );
+        assert!(check_new_password("long enough").is_ok());
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_hash_file_is_private() {
+    fn a_private_file_is_only_readable_by_its_owner_and_replaced_whole() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let store = PasswordStore::new(dir.path().join("admin.hash"));
-        store.set_password("a good password").unwrap();
-        let mode = fs::metadata(store.path()).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        let path = dir.path().join("secret.txt");
+        write_private_file(&path, "first").unwrap();
+        write_private_file(&path, "second").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!dir.path().join("secret.tmp").exists());
     }
 
     #[test]

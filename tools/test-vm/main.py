@@ -523,18 +523,18 @@ say "stage packages of the machine"
 $APT install -y --no-install-recommends @EXTRA@
 
 say "stage feroxd"
-mkdir -p $C/usr/local/bin $C/etc/feroxd $C/var/lib/feroxd $C/var/log/feroxd
+mkdir -p $C/usr/local/bin $C/etc/feroxd $C/var/log/feroxd
 curl -sf -o $C/usr/local/bin/feroxd "$HOST/feroxd"
 chmod 755 $C/usr/local/bin/feroxd
-printf 'listen = "0.0.0.0:8080"\n' > $C/etc/feroxd/feroxd.toml
-echo '@FEROXDPW@' | chroot $C /usr/local/bin/feroxd --config /etc/feroxd/feroxd.toml set-password
+printf 'bind = "0.0.0.0:8080"\n' > $C/etc/feroxd/config.toml
+echo '@FEROXDPW@' | chroot $C /usr/local/bin/feroxd --config /etc/feroxd/config.toml set-password
 cat > $C/etc/systemd/system/feroxd.service <<'UNIT'
 [Unit]
 Description=Feroxd NAS interface
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/feroxd --config /etc/feroxd/feroxd.toml run
+ExecStart=/usr/local/bin/feroxd --config /etc/feroxd/config.toml run
 Restart=on-failure
 RestartSec=5
 
@@ -554,12 +554,16 @@ rm -f $C/usr/sbin/policy-rc.d
 umount $C/dev/pts $C/dev $C/sys $C/proc
 # stop what the installation left running inside the new system (a key agent started by apt, for example)
 for p in /proc/[0-9]*; do
-  for l in root cwd; do
-    case "$(readlink $p/$l 2>/dev/null)" in /mnt*) kill -9 "${p#/proc/}" 2>/dev/null || true;; esac
+  for l in root cwd exe $p/fd/*; do
+    case "$l" in /proc/*) t="$(readlink $l 2>/dev/null || true)";; *) t="$(readlink $p/$l 2>/dev/null || true)";; esac
+    case "$t" in /mnt/*|/mnt) kill -9 "${p#/proc/}" 2>/dev/null || true;; esac
   done
 done
-sleep 2
-umount /mnt
+sync
+for i in 1 2 3 4 5; do
+  umount /mnt && break
+  sleep 3
+done
 mdadm --stop /dev/md0
 OK=1
 """
