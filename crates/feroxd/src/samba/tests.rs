@@ -1,69 +1,12 @@
 #![allow(clippy::unwrap_used)]
 
+use super::testing::{SMB_CONF, include_in, main_in, samba_runner};
 use super::*;
 use feroxd_sys::exec::Output;
 use feroxd_sys::exec::fake::FakeRunner;
 use feroxd_sys::guard::{Anchor, Guard};
 use feroxd_sys::mounts::parse_mountinfo;
 use std::fs;
-
-const SMB_CONF: &str = "\
-# Samba configuration
-[global]
-\tworkgroup = WORKGROUP
-\tserver role = standalone server
-
-# the public folder
-[Public]
-\tpath = /srv/public
-\tread only = no
-\tguest ok = yes
-";
-
-fn include_in(dir: &Path) -> PathBuf {
-    dir.join("feroxd.conf")
-}
-
-fn main_in(dir: &Path) -> PathBuf {
-    dir.join("smb.conf")
-}
-
-/// A fake `smbd` of the given version and a fake `testparm` that, like the real one, shows `smb.conf` with its
-/// includes expanded, and refuses a file that contains the word BROKEN.
-fn samba_runner(dir: &Path, version: &str) -> FakeRunner {
-    let main = main_in(dir);
-    let include = include_in(dir);
-    FakeRunner::new()
-        .on("smbd --version", 0, &format!("Version {version}\n"), "")
-        .on_with("testparm", move |_| {
-            let main_text = fs::read_to_string(&main).unwrap_or_default();
-            let include_line = format!("include = {}", include.display());
-            let mut shown = String::new();
-            for line in main_text.lines() {
-                if line.trim() == include_line {
-                    shown.push_str(&fs::read_to_string(&include).unwrap_or_default());
-                } else {
-                    shown.push_str(line);
-                }
-                shown.push('\n');
-            }
-            if shown.contains("BROKEN") {
-                Output {
-                    code: Some(1),
-                    stdout: String::new(),
-                    stderr: "Unknown parameter encountered: \"BROKEN\"\nError loading services.\n"
-                        .to_owned(),
-                }
-            } else {
-                Output {
-                    code: Some(0),
-                    stdout: shown,
-                    stderr: "Load smb config files from smb.conf\n".to_owned(),
-                }
-            }
-        })
-        .on("smbcontrol all reload-config", 0, "", "")
-}
 
 struct Setup {
     dir: tempfile::TempDir,

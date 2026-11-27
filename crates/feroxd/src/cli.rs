@@ -5,13 +5,15 @@
 //! was understood but refused or failed, and 2 when the command line itself is wrong.
 
 use crate::config::{self, Config, ConfigError, DEFAULT_CONFIG_PATH};
-use crate::machine::{DiskDto, Summary, anchors_for, collect_summary};
+use crate::machine::{
+    DiskDto, PlaceError, Summary, anchors_for, authorize_place, authorize_share_directory,
+    collect_summary,
+};
+use crate::samba::{NewShare, Samba, Share};
 use crate::{auth, serve};
 use clap::{Parser, Subcommand};
-use feroxd_sys::blockdev;
-use feroxd_sys::guard::Guard;
-use feroxd_sys::mounts;
-use feroxd_sys::source::{RealFs, Source};
+use feroxd_sys::exec::RealRunner;
+use feroxd_sys::source::RealFs;
 use serde::Serialize;
 use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -60,6 +62,66 @@ pub enum Command {
         #[command(subcommand)]
         action: ConfigAction,
     },
+    /// Samba: what is installed, and preparing it for Feroxd
+    Samba {
+        #[command(subcommand)]
+        action: SambaAction,
+    },
+    /// The shares Samba serves
+    Share {
+        #[command(subcommand)]
+        action: ShareAction,
+    },
+}
+
+/// What to do with Samba itself.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum SambaAction {
+    /// Show the version found, what Feroxd allows with it, and whether Samba is prepared
+    Status,
+    /// Make smb.conf include the file of the shares Feroxd manages (one line is added, a copy is kept)
+    Enable {
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+/// What to do with shares.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ShareAction {
+    /// List the shares (the ones Feroxd manages are marked)
+    List,
+    /// Share a directory
+    Add {
+        /// The name clients see
+        name: String,
+        /// The directory to share (it must exist and Feroxd must accept it)
+        path: String,
+        /// A description
+        #[arg(long)]
+        comment: Option<String>,
+        /// Clients cannot write
+        #[arg(long)]
+        read_only: bool,
+        /// Clients need no password
+        #[arg(long)]
+        guest: bool,
+        /// Who may use it: a user, or @group (repeat for several; default: every Samba user)
+        #[arg(long = "user", value_name = "USER")]
+        users: Vec<String>,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Stop sharing a directory that Feroxd shared (its files are not touched)
+    Remove {
+        /// The name of the share
+        name: String,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 /// What to do with the configuration file.
@@ -98,6 +160,32 @@ pub fn main() -> ExitCode {
             ConfigAction::Show => config_show(&cli),
             ConfigAction::Check => config_check(&cli),
             ConfigAction::Init => config_init(&cli),
+        },
+        Command::Samba { action } => match action {
+            SambaAction::Status => samba_status(&cli),
+            SambaAction::Enable { confirm } => samba_enable(&cli, *confirm),
+        },
+        Command::Share { action } => match action {
+            ShareAction::List => share_list(&cli),
+            ShareAction::Add {
+                name,
+                path,
+                comment,
+                read_only,
+                guest,
+                users,
+                confirm,
+            } => {
+                let share = NewShare {
+                    name: name.clone(),
+                    comment: comment.clone(),
+                    read_only: *read_only,
+                    guest_ok: *guest,
+                    valid_users: users.clone(),
+                };
+                share_add(&cli, path, &share, *confirm)
+            }
+            ShareAction::Remove { name, confirm } => share_remove(&cli, name, *confirm),
         },
     }
 }
@@ -288,37 +376,22 @@ fn check_path(cli: &Cli, target: &str) -> ExitCode {
         Ok(c) => c,
         Err(code) => return code,
     };
-    let src = RealFs::new();
-    let mount_table = match src
-        .read("/proc/self/mountinfo")
-        .map_err(|e| e.to_string())
-        .and_then(|t| mounts::parse_mountinfo(&t).map_err(|e| e.to_string()))
-    {
-        Ok(m) => m,
-        Err(e) => return fail(&format!("cannot read the mounted file systems: {e}")),
-    };
-    let devices = match blockdev::list_devices(&src) {
-        Ok(d) => d,
-        Err(e) => return fail(&format!("cannot read the disks: {e}")),
-    };
-    let guard = Guard::new(&mount_table, &devices, &anchors_for(&config, &cli.config));
-    // Symbolic links are resolved first, so a link cannot hide a protected place.
-    let resolved = std::fs::canonicalize(target)
-        .map_or_else(|_| target.to_owned(), |p| p.to_string_lossy().into_owned());
-    let (allowed, reasons) = match guard.authorize_path(&mount_table, &resolved) {
-        Ok(_) => (true, Vec::new()),
-        Err(refusal) => (false, refusal.reasons),
+    let anchors = anchors_for(&config, &cli.config);
+    let (allowed, path, reasons) = match authorize_place(&RealFs::new(), &anchors, target) {
+        Ok(place) => (true, place.path().to_owned(), Vec::new()),
+        Err(PlaceError::Refused { path, reasons }) => (false, path, reasons),
+        Err(e) => return fail(&e.to_string()),
     };
     if cli.json {
         print_json(&PathVerdict {
-            path: &resolved,
+            path: &path,
             allowed,
             reasons,
         });
     } else if allowed {
-        println!("{resolved}: allowed");
+        println!("{path}: allowed");
     } else {
-        println!("{resolved}: REFUSED");
+        println!("{path}: REFUSED");
         for reason in &reasons {
             println!("  - {reason}");
         }
@@ -327,6 +400,204 @@ fn check_path(cli: &Cli, target: &str) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Samba
+
+/// Prints a failure: as JSON with `--json`, as a sentence otherwise.
+fn report_error(cli: &Cli, message: &str) -> ExitCode {
+    if cli.json {
+        print_json(&serde_json::json!({ "ok": false, "error": message }));
+        ExitCode::FAILURE
+    } else {
+        fail(message)
+    }
+}
+
+fn samba_status(cli: &Cli) -> ExitCode {
+    let runner = RealRunner::new();
+    let status = Samba::standard(&runner).status();
+    if cli.json {
+        print_json(&status);
+    } else {
+        if status.installed {
+            println!(
+                "Samba:   version {}",
+                status.version.as_deref().unwrap_or("not readable")
+            );
+        } else {
+            println!("Samba:   not installed");
+        }
+        println!("Support: {} - {}", status.support, status.explanation);
+        println!("Config:  {}", status.config_file);
+        println!(
+            "Shares:  managed in {} ({})",
+            status.include_file,
+            if status.include_enabled {
+                "included by the configuration"
+            } else {
+                "NOT included yet: run `feroxd samba enable`"
+            }
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_applied(cli: &Cli, text: &str, warning: Option<&String>, extra: serde_json::Value) {
+    if cli.json {
+        let mut value = serde_json::json!({ "ok": true, "warning": warning });
+        if let (Some(base), Some(more)) = (value.as_object_mut(), extra.as_object()) {
+            base.extend(more.clone());
+        }
+        print_json(&value);
+    } else {
+        println!("{text}");
+        if let Some(w) = warning {
+            eprintln!("feroxd: warning: {w}");
+        }
+    }
+}
+
+fn journal_of(cli: &Cli) -> Option<feroxd_core::journal::Journal> {
+    Config::load(&cli.config)
+        .ok()
+        .map(|c| serve::open_journal(&c))
+}
+
+fn samba_enable(cli: &Cli, confirm: bool) -> ExitCode {
+    let runner = RealRunner::new();
+    let samba = Samba::standard(&runner);
+    match samba.enable(confirm) {
+        Ok(applied) => {
+            if let Some(journal) = journal_of(cli) {
+                journal.info(
+                    "samba",
+                    "smb.conf now includes the shares managed by Feroxd",
+                );
+            }
+            print_applied(
+                cli,
+                "smb.conf includes the shares managed by Feroxd (a copy of the original is kept beside it)",
+                applied.warning.as_ref(),
+                serde_json::json!({}),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e.message),
+    }
+}
+
+fn share_list(cli: &Cli) -> ExitCode {
+    let runner = RealRunner::new();
+    match Samba::standard(&runner).shares() {
+        Ok(shares) => {
+            if cli.json {
+                print_json(&shares);
+            } else {
+                print!("{}", format_shares(&shares));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e.message),
+    }
+}
+
+fn format_shares(shares: &[Share]) -> String {
+    use std::fmt::Write;
+    if shares.is_empty() {
+        return "no share\n".to_owned();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<20} {:<32} {:<22} MANAGED",
+        "NAME", "PATH", "ACCESS"
+    );
+    for s in shares {
+        let mut access = vec![if s.read_only {
+            "read-only"
+        } else {
+            "read-write"
+        }];
+        if s.guest_ok {
+            access.push("guest");
+        }
+        let _ = writeln!(
+            out,
+            "{:<20} {:<32} {:<22} {}",
+            s.name,
+            s.path,
+            access.join(", "),
+            if s.managed { "yes" } else { "no (smb.conf)" }
+        );
+        if !s.valid_users.is_empty() {
+            let _ = writeln!(out, "    users: {}", s.valid_users.join(", "));
+        }
+        if let Some(comment) = &s.comment {
+            let _ = writeln!(out, "    {comment}");
+        }
+    }
+    out
+}
+
+fn share_add(cli: &Cli, path: &str, share: &NewShare, confirm: bool) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let anchors = anchors_for(&config, &cli.config);
+    let journal = serve::open_journal(&config);
+    let place = match authorize_share_directory(&RealFs::new(), &anchors, path) {
+        Ok(place) => place,
+        Err(e) => {
+            journal.warn("samba", &format!("share {:?} refused: {e}", share.name));
+            return report_error(cli, &e.to_string());
+        }
+    };
+    let runner = RealRunner::new();
+    match Samba::standard(&runner).add_share(&place, share, confirm) {
+        Ok(applied) => {
+            journal.info(
+                "samba",
+                &format!("share {:?} created on {}", share.name, place.path()),
+            );
+            print_applied(
+                cli,
+                &format!("share {} created on {}", share.name, place.path()),
+                applied.warning.as_ref(),
+                serde_json::json!({ "name": share.name, "path": place.path() }),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            journal.warn("samba", &format!("share {:?} not created: {e}", share.name));
+            report_error(cli, &e.message)
+        }
+    }
+}
+
+fn share_remove(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
+    let runner = RealRunner::new();
+    match Samba::standard(&runner).remove_share(name, confirm) {
+        Ok(applied) => {
+            if let Some(journal) = journal_of(cli) {
+                journal.info("samba", &format!("share {name:?} removed"));
+            }
+            print_applied(
+                cli,
+                &format!("share {name} removed (its files are untouched)"),
+                applied.warning.as_ref(),
+                serde_json::json!({ "name": name }),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            if let Some(journal) = journal_of(cli) {
+                journal.warn("samba", &format!("share {name:?} not removed: {e}"));
+            }
+            report_error(cli, &e.message)
+        }
     }
 }
 
@@ -511,6 +782,106 @@ mod tests {
                 Command::Config { action }
             );
         }
+    }
+
+    #[test]
+    fn samba_and_share_commands_are_understood() {
+        assert_eq!(
+            parse(&["samba", "status"]).unwrap().command,
+            Command::Samba {
+                action: SambaAction::Status
+            }
+        );
+        assert_eq!(
+            parse(&["samba", "enable", "--confirm"]).unwrap().command,
+            Command::Samba {
+                action: SambaAction::Enable { confirm: true }
+            }
+        );
+        assert_eq!(
+            parse(&["share", "list"]).unwrap().command,
+            Command::Share {
+                action: ShareAction::List
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "share",
+                "add",
+                "Photos",
+                "/srv/photos",
+                "--comment",
+                "Family",
+                "--read-only",
+                "--user",
+                "maman",
+                "--user",
+                "@family",
+            ])
+            .unwrap()
+            .command,
+            Command::Share {
+                action: ShareAction::Add {
+                    name: "Photos".to_owned(),
+                    path: "/srv/photos".to_owned(),
+                    comment: Some("Family".to_owned()),
+                    read_only: true,
+                    guest: false,
+                    users: vec!["maman".to_owned(), "@family".to_owned()],
+                    confirm: false,
+                }
+            }
+        );
+        assert_eq!(
+            parse(&["share", "remove", "Photos"]).unwrap().command,
+            Command::Share {
+                action: ShareAction::Remove {
+                    name: "Photos".to_owned(),
+                    confirm: false
+                }
+            }
+        );
+        assert!(parse(&["share", "add", "OnlyAName"]).is_err());
+        assert!(parse(&["share"]).is_err());
+        assert!(parse(&["samba", "enable", "--force"]).is_err());
+    }
+
+    #[test]
+    fn the_share_table_says_who_manages_what() {
+        let shares = vec![
+            Share {
+                name: "Public".to_owned(),
+                path: "/srv/public".to_owned(),
+                comment: None,
+                read_only: false,
+                guest_ok: true,
+                valid_users: vec![],
+                managed: false,
+            },
+            Share {
+                name: "Photos".to_owned(),
+                path: "/srv/photos".to_owned(),
+                comment: Some("Family".to_owned()),
+                read_only: true,
+                guest_ok: false,
+                valid_users: vec!["maman".to_owned()],
+                managed: true,
+            },
+        ];
+        let text = format_shares(&shares);
+        assert!(text.starts_with("NAME"), "{text}");
+        let public = text.lines().find(|l| l.starts_with("Public")).unwrap();
+        assert!(
+            public.contains("read-write, guest") && public.contains("no (smb.conf)"),
+            "{public}"
+        );
+        let photos = text.lines().find(|l| l.starts_with("Photos")).unwrap();
+        assert!(
+            photos.contains("read-only") && photos.ends_with("yes"),
+            "{photos}"
+        );
+        assert!(text.contains("users: maman") && text.contains("Family"));
+        assert_eq!(format_shares(&[]), "no share\n");
     }
 
     #[test]

@@ -850,4 +850,6 @@ fn add_include(text: &str, file: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
+pub mod testing;
+#[cfg(test)]
 mod tests;
