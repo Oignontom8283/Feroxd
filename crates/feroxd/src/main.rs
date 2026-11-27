@@ -5,7 +5,9 @@ mod api;
 mod auth;
 mod cli;
 mod config;
+mod fsutil;
 mod machine;
+mod samba;
 mod serve;
 
 use std::process::ExitCode;
