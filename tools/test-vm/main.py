@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""A virtual copy of the QNAP TS-219 to try Feroxd without touching a real NAS.
+"""Virtual machines to try Feroxd on, built and started with only Python and QEMU.
 
-It builds two virtual disks of the same size, joined in a RAID 1 array, with a Debian system on them that is
-laid out like the real NAS (the system lives in the "debian" directory of the RAID volume, user data sits beside
-it) and Feroxd installed as a service. Then it starts the machine in QEMU:
+Two profiles:
 
-    Feroxd interface and API   http://127.0.0.1:8080
-    SSH                        ssh -p 2222 root@127.0.0.1
+  server   (default) an ordinary Debian server of the architecture of this computer: two virtual disks in a RAID 1
+           array carry the system, Feroxd is installed on it as a service, and the packages it needs are installed.
+           This is what someone who runs Feroxd on a normal server would have.
+  ts219    a copy of the QNAP TS-219 NAS (emulated 32-bit ARM, the system lives in the "debian" directory of the
+           RAID volume, user data sits beside it): for the adaptations Feroxd applies to that model.
 
-Needs only Python 3.8+ (standard library) and QEMU (qemu-system-arm, plus qemu-img if you have it).
-Everything it creates goes into the "build" folder next to this file, which git ignores.
+In both, the Feroxd interface and API are on http://127.0.0.1:8080 and SSH is on port 2222.
 
-    python main.py            build what is missing, then start the machine
-    python main.py build      build the images (use --force to start over)
-    python main.py run        start the machine
-    python main.py clean      delete the build folder
+    python main.py                       build what is missing, then start the machine (profile "server")
+    python main.py --profile ts219 ...   the same with the TS-219 copy
+    python main.py build [--force | --resume] [--feroxd FILE]
+    python main.py run [--spare]
+    python main.py clean
 
-The first build takes a long time (one to two hours): a small helper machine installs Debian on the virtual disks
-and everything is emulated. It is done once; starting the machine afterwards takes about a minute.
+Needs Python 3.8+ (standard library only) and QEMU. Everything created goes into the "build" folder next to this
+file, which git ignores. The first build installs Debian on the virtual disks: minutes for the server profile
+(longer without hardware acceleration), over an hour for the TS-219 copy (everything is emulated).
 """
 
 import argparse
@@ -28,6 +30,7 @@ import io
 import json
 import lzma
 import os
+import platform
 import re
 import shutil
 import socket
@@ -40,29 +43,53 @@ import urllib.request
 from pathlib import Path
 
 # ---------------------------------------------------------------------------------------------------------------
-# Settings. These are plain constants on purpose: this is a throw-away test machine, not a product.
+# Settings. Plain constants on purpose: these are throw-away test machines, not products.
 # ---------------------------------------------------------------------------------------------------------------
 ROOT_PASSWORD = "feroxd"            # root, on the console and over SSH
 FEROXD_PASSWORD = "feroxd-test"     # administrator of the Feroxd web interface
-HOSTNAME = "nas"
+HOSTNAME = {"server": "server", "ts219": "nas"}
 WEB_PORT = 8080                     # on this computer; goes to Feroxd (port 8080 in the machine)
 SSH_PORT = 2222                     # on this computer; goes to SSH (port 22 in the machine)
-DISK_MB = 2048                      # size of each of the two disks
-RAM_MB = 512                        # like the real TS-219
-MD0_UUID = "a5343cc1:2f6a5345:b5692897:c33288cd"   # the RAID array of the real NAS
 DEBIAN_SUITE = "bookworm"
-DEBIAN_ARCH = "armhf"               # the 32-bit ARM Debian that the emulated machine runs with its generic kernel
 DEBIAN_MIRROR = "http://deb.debian.org/debian"
 ALPINE = "http://dl-cdn.alpinelinux.org/alpine/latest-stable"   # the tools of the helper machine come from here
-RUST_TARGET = "armv5te-unknown-linux-musleabi"                  # the processor of the real NAS (ARMv5)
-BUILD_TIMEOUT_MINUTES = 180
+BUILD_TIMEOUT_MINUTES = 240
+
+# What each profile looks like.
+PROFILES = {
+    "server": {
+        "arch": "host", "layout": "root", "disk_mb": 3072, "system_mb": 2048, "ram_mb": 1024,
+        "uuid": "7d2c91a4:5be0f6d3:92c4a1f8:03b7e65a", "md_meta": "1.2",
+        "extra_packages": "samba smartmontools quota",
+    },
+    "ts219": {
+        "arch": "armhf", "layout": "subdir", "disk_mb": 2048, "system_mb": 0, "ram_mb": 512,
+        "uuid": "a5343cc1:2f6a5345:b5692897:c33288cd",   # the RAID array of the real NAS
+        "md_meta": "0.90", "extra_packages": "smartmontools",
+    },
+}
+
+# What each processor family needs.
+ARCHES = {
+    "x86_64": {
+        "deb": "amd64", "kernel_pkg": "linux-image-amd64", "alpine": "x86_64", "qemu": "qemu-system-x86_64",
+        "rust": "x86_64-unknown-linux-musl", "console": "ttyS0", "machine": ["-M", "q35", "-cpu", "max"],
+    },
+    "aarch64": {
+        "deb": "arm64", "kernel_pkg": "linux-image-arm64", "alpine": "aarch64", "qemu": "qemu-system-aarch64",
+        "rust": "aarch64-unknown-linux-musl", "console": "ttyAMA0", "machine": ["-M", "virt", "-cpu", "max"],
+    },
+    "armhf": {
+        "deb": "armhf", "kernel_pkg": "linux-image-armmp", "alpine": "armv7", "qemu": "qemu-system-arm",
+        "rust": "armv5te-unknown-linux-musleabi", "console": "ttyAMA0",
+        "machine": ["-M", "virt,highmem=off", "-cpu", "cortex-a15"],
+    },
+}
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 BUILD = HERE / "build"
 CACHE = BUILD / "cache"
-DISKS = BUILD / "disks"
-OUT = BUILD / "out"
 
 # Kernel modules the helper machine needs (loaded by hand, in dependency order): virtual disk and network,
 # software RAID, and the ext4 file system.
@@ -71,6 +98,60 @@ HELPER_MODULES = ("virtio_pci", "virtio_blk", "virtio_net", "md_mod", "raid1", "
 
 class Fatal(Exception):
     """An error to show to the user without a traceback."""
+
+
+def host_arch():
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        return "x86_64"
+    if machine in ("arm64", "aarch64"):
+        return "aarch64"
+    raise Fatal(
+        f"The processor of this computer ({platform.machine()}) is not supported by the 'server' profile. "
+        "The 'ts219' profile works on any computer: python main.py --profile ts219"
+    )
+
+
+class Profile:
+    def __init__(self, name):
+        self.name = name
+        self.settings = PROFILES[name]
+        self.arch = host_arch() if self.settings["arch"] == "host" else self.settings["arch"]
+        self.info = ARCHES[self.arch]
+        self.native = self.arch == host_arch() if self.arch != "armhf" else False
+        self.dir = BUILD / name
+        self.disks = self.dir / "disks"
+        self.out = self.dir / "out"
+        self.helper = CACHE / f"helper-{self.info['deb']}"
+
+    @property
+    def subdir(self):
+        return self.settings["layout"] == "subdir"
+
+    @property
+    def member(self):  # number of the partition that is a member of the RAID array
+        return "3" if self.subdir else "1"
+
+    def accel(self):
+        """Hardware acceleration when the machine has the architecture of this computer (QEMU falls back to
+        software emulation if the accelerator cannot start)."""
+        if not self.native:
+            return []
+        if sys.platform.startswith("linux"):
+            return ["-accel", "kvm", "-accel", "tcg"]
+        if sys.platform == "darwin":
+            return ["-accel", "hvf", "-accel", "tcg"]
+        if os.name == "nt":
+            return ["-accel", "whpx,kernel-irqchip=off", "-accel", "tcg"]
+        return []
+
+    def machine(self):
+        args = list(self.info["machine"])
+        if self.arch == "aarch64" and self.native and "max" in args:
+            args[args.index("max")] = "host"
+        if self.arch == "x86_64" and self.native and os.name == "nt" and "max" in args:
+            args[args.index("max")] = "qemu64"  # the Windows accelerator does not support every feature of "max"
+        return args
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -175,9 +256,9 @@ def decompress_module(name, data):
     return data
 
 
-def prepare_helper_kernel():
-    """The Debian ARM kernel and the modules the helper machine needs, extracted from the Debian package."""
-    folder = CACHE / "helper"
+def prepare_helper_kernel(prof):
+    """The Debian kernel of this architecture and the modules the helper machine needs, from the Debian package."""
+    folder = prof.helper
     info_file = folder / "kernel.json"
     if info_file.is_file():
         info = json.loads(info_file.read_text())
@@ -185,12 +266,13 @@ def prepare_helper_kernel():
             (folder / f).is_file() for f in ["vmlinuz"] + info["modules"]
         ):
             return info
-    index = CACHE / "Packages.xz"
-    download(f"{DEBIAN_MIRROR}/dists/{DEBIAN_SUITE}/main/binary-{DEBIAN_ARCH}/Packages.xz", index, max_age_hours=24)
+    deb_arch = prof.info["deb"]
+    index = CACHE / f"Packages-{deb_arch}.xz"
+    download(f"{DEBIAN_MIRROR}/dists/{DEBIAN_SUITE}/main/binary-{deb_arch}/Packages.xz", index, max_age_hours=24)
     packages = parse_packages(lzma.decompress(index.read_bytes()).decode("utf8", "replace"))
-    meta = packages.get("linux-image-armmp")
+    meta = packages.get(prof.info["kernel_pkg"])
     if not meta:
-        raise Fatal("linux-image-armmp is not in the Debian index")
+        raise Fatal(f"{prof.info['kernel_pkg']} is not in the Debian index")
     real = packages.get(meta["Depends"].split(",")[0].split("|")[0].split()[0])
     if not real:
         raise Fatal("the Debian kernel package was not found in the index")
@@ -241,35 +323,36 @@ def prepare_helper_kernel():
     return info
 
 
-def prepare_minirootfs():
-    listing = CACHE / "latest-releases.yaml"
-    download(f"{ALPINE}/releases/armv7/latest-releases.yaml", listing, max_age_hours=24)
-    match = re.search(r"alpine-minirootfs-[0-9.]+-armv7\.tar\.gz", listing.read_text())
+def prepare_minirootfs(prof):
+    alpine_arch = prof.info["alpine"]
+    listing = CACHE / f"latest-releases-{alpine_arch}.yaml"
+    download(f"{ALPINE}/releases/{alpine_arch}/latest-releases.yaml", listing, max_age_hours=24)
+    match = re.search(rf"alpine-minirootfs-[0-9.]+-{alpine_arch}\.tar\.gz", listing.read_text())
     if not match:
         raise Fatal("the Alpine minimal root file system was not found in its release list")
     path = CACHE / match.group(0)
-    download(f"{ALPINE}/releases/armv7/{match.group(0)}", path)
+    download(f"{ALPINE}/releases/{alpine_arch}/{match.group(0)}", path)
     return path
 
 
-def find_feroxd(explicit):
-    """The Feroxd program for the emulated machine: the given file, or built from this repository."""
+def find_feroxd(explicit, rust_target):
+    """The Feroxd program for the machine: the given file, or built from this repository."""
     if explicit:
         path = Path(explicit)
         if not path.is_file():
             raise Fatal(f"{path} does not exist")
         return path
-    binary = REPO / "target" / RUST_TARGET / "release" / "feroxd"
+    binary = REPO / "target" / rust_target / "release" / "feroxd"
     cargo = shutil.which("cargo")
     if cargo:
-        print(f"building Feroxd for {RUST_TARGET} ...", flush=True)
+        print(f"building Feroxd for {rust_target} ...", flush=True)
         if shutil.which("rustup"):
-            subprocess.run(["rustup", "target", "add", RUST_TARGET], check=False, stdout=subprocess.DEVNULL)
-        if subprocess.run([cargo, "build", "--release", "--target", RUST_TARGET], cwd=REPO).returncode != 0:
+            subprocess.run(["rustup", "target", "add", rust_target], check=False, stdout=subprocess.DEVNULL)
+        if subprocess.run([cargo, "build", "--release", "--target", rust_target], cwd=REPO).returncode != 0:
             raise Fatal("building Feroxd failed")
     if not binary.is_file():
         raise Fatal(
-            f"The Feroxd program for the NAS processor was not found ({binary}).\n"
+            f"The Feroxd program for this machine was not found ({binary}).\n"
             "Install Rust (https://rustup.rs) so it can be built, or give the file with --feroxd PATH."
         )
     return binary
@@ -297,9 +380,10 @@ sync
 poweroff -f
 """
 
-# Runs inside the helper machine, never on your computer.
+# Runs inside the helper machine, never on your computer. Lines between "#IF name" and "#END" are kept only for
+# the profiles whose layout is "name".
 GUEST_SCRIPT = r"""#!/bin/sh
-# Builds the disks of the virtual TS-219.
+# Builds the disks of the virtual machine.
 exec >/dev/console 2>&1
 HOST=@HOST@
 OK=0
@@ -312,6 +396,7 @@ trap finish EXIT
 set -e
 STOP="@STOP@"
 stop_if() { if [ "$STOP" = "$1" ]; then say "stopping after $1 as requested"; OK=1; exit 0; fi; }
+M=@MEMBER@
 
 say "stage packages"
 i=0; until ping -c1 -W2 10.0.2.2 >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 60 ] && { say "no network"; exit 1; }; sleep 1; done
@@ -323,38 +408,43 @@ stop_if packages
 
 if [ "@RESUME@" = 1 ]; then
 say "resuming: assembling the existing RAID array"
-i=0; while [ ! -b /dev/vdb3 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
-mdadm --assemble /dev/md0 /dev/vda3 /dev/vdb3
+i=0; while [ ! -b /dev/vdb$M ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+mdadm --assemble /dev/md0 /dev/vda$M /dev/vdb$M
 mkdir -p /mnt && mount /dev/md0 /mnt
 else
 say "stage disks"
 i=0; while [ ! -b /dev/vdb ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
 [ -b /dev/vda ] && [ -b /dev/vdb ] || { say "the two virtual disks are missing"; exit 1; }
+#IF subdir
 # like the real NAS: two small partitions, then the big one that holds the RAID member
 for d in vda vdb; do printf 'label: dos\n,2048,83\n,2048,83\n,,83\n' | sfdisk -q /dev/$d; done
+#END
+#IF root
+# one RAID partition per disk; the rest of each disk stays free
+for d in vda vdb; do printf 'label: dos\n,@SYSTEM_MB@M,fd\n' | sfdisk -q /dev/$d; done
+#END
 mdev -s 2>/dev/null || true
-i=0; while [ ! -b /dev/vdb3 ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
-[ -b /dev/vda3 ] && [ -b /dev/vdb3 ] || { say "the partitions did not appear"; exit 1; }
+i=0; while [ ! -b /dev/vdb$M ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done
+[ -b /dev/vda$M ] && [ -b /dev/vdb$M ] || { say "the partitions did not appear"; exit 1; }
 stop_if disks
 
 say "stage raid"
 # both disks are brand new (all zeros), so there is nothing to synchronise
-mdadm --create /dev/md0 --run --assume-clean --metadata=0.90 --level=1 --raid-devices=2 --uuid=@UUID@ /dev/vda3 /dev/vdb3
+mdadm --create /dev/md0 --run --assume-clean --metadata=@MDMETA@ --level=1 --raid-devices=2 --uuid=@UUID@ /dev/vda$M /dev/vdb$M
 mdadm --detail /dev/md0 | head -12
 mkfs.ext4 -q -L nasvol /dev/md0
 mkdir -p /mnt && mount /dev/md0 /mnt
 stop_if raid
 fi
 
-say "stage debian (long: Debian is downloaded and installed on the emulated machine)"
-C=/mnt/debian
-if [ ! -f /mnt/.debian-installed ]; then
-  rm -rf $C
+say "stage debian (Debian is downloaded and installed on the virtual disks)"
+C=@ROOTDIR@
+if [ ! -f @MARKER@ ]; then
   mkdir -p $C
   debootstrap --arch=@ARCH@ --variant=minbase --no-check-gpg \
-    --include=gpgv,debian-archive-keyring,systemd-sysv,udev,dbus,kmod,iproute2,openssh-server,mdadm,initramfs-tools,busybox,e2fsprogs,ca-certificates,iputils-ping,procps,less,nano,smartmontools \
+    --include=gpgv,debian-archive-keyring,systemd-sysv,udev,dbus,kmod,iproute2,openssh-server,mdadm,initramfs-tools,busybox,e2fsprogs,ca-certificates,iputils-ping,procps,less,nano \
     @SUITE@ $C @MIRROR@
-  touch /mnt/.debian-installed
+  touch @MARKER@
 else
   say "Debian is already installed on the disks: skipping"
 fi
@@ -364,11 +454,17 @@ say "stage configure"
 echo @HOSTNAME@ > $C/etc/hostname
 printf '127.0.0.1 localhost\n127.0.1.1 @HOSTNAME@\n' > $C/etc/hosts
 printf 'deb @MIRROR@ @SUITE@ main\ndeb @MIRROR@ @SUITE@-updates main\ndeb http://security.debian.org/debian-security @SUITE@-security main\n' > $C/etc/apt/sources.list
-printf 'APT::Install-Recommends "false";\n' > $C/etc/apt/apt.conf.d/99norecommends
+printf 'APT::Install-Recommends "false";\nAPT::Sandbox::User "root";\n' > $C/etc/apt/apt.conf.d/99test
 cp /etc/resolv.conf $C/etc/resolv.conf
+#IF subdir
 # the volume md0 is also visible as /media/md0, like on the real NAS
 printf '/dev/md0 /media/md0 ext4 noatime,nofail 0 0\n' > $C/etc/fstab
-mkdir -p $C/media/md0 $C/etc/systemd/network $C/etc/ssh/sshd_config.d
+mkdir -p $C/media/md0
+#END
+#IF root
+printf '/dev/md0 / ext4 errors=remount-ro 0 1\n' > $C/etc/fstab
+#END
+mkdir -p $C/etc/systemd/network $C/etc/ssh/sshd_config.d
 printf '[Match]\nName=eth0\n\n[Network]\nDHCP=ipv4\n' > $C/etc/systemd/network/10-eth0.network
 printf 'PermitRootLogin yes\n' > $C/etc/ssh/sshd_config.d/10-test.conf
 mount -t proc proc $C/proc
@@ -378,12 +474,15 @@ mount -t devpts devpts $C/dev/pts
 echo 'root:@ROOTPW@' | chroot $C chpasswd
 chroot $C systemctl enable systemd-networkd ssh
 
-# the initramfs: assemble md0 by its UUID and use its "debian" directory as the root (as on the real NAS)
+# the initramfs must assemble md0 by its UUID
+mkdir -p $C/etc/initramfs-tools/conf.d
+echo 'BOOT_DEGRADED=true' > $C/etc/initramfs-tools/conf.d/mdadm-degraded
+printf 'MAILADDR root\nHOMEHOST <ignore>\nAUTO -all\nARRAY /dev/md0 metadata=@MDMETA@ UUID=@UUID@\n' > $C/etc/mdadm/mdadm.conf
+#IF subdir
+# use the "debian" directory of the volume as the root (as on the real NAS)
 sed -i 's/^MODULES=.*/MODULES=list/; s/^COMPRESS=.*/COMPRESS=gzip/' $C/etc/initramfs-tools/initramfs.conf
 printf 'virtio\nvirtio_ring\nvirtio_mmio\nvirtio_pci\nvirtio_blk\nvirtio_net\nmd_mod\nraid1\next4\njbd2\nmbcache\ncrc16\ncrc32c_generic\n' > $C/etc/initramfs-tools/modules
-mkdir -p $C/etc/initramfs-tools/conf.d $C/etc/initramfs-tools/scripts/local-bottom
-echo 'BOOT_DEGRADED=true' > $C/etc/initramfs-tools/conf.d/mdadm-degraded
-printf 'MAILADDR root\nHOMEHOST <ignore>\nAUTO -all\nARRAY /dev/md0 metadata=0.90 UUID=@UUID@\n' > $C/etc/mdadm/mdadm.conf
+mkdir -p $C/etc/initramfs-tools/scripts/local-bottom
 cat > $C/etc/initramfs-tools/scripts/local-bottom/ts219-subroot <<'SUBROOT'
 #!/bin/sh
 # After the RAID volume is mounted: if it contains /debian, that directory becomes the root and the whole
@@ -401,22 +500,27 @@ fi
 exit 0
 SUBROOT
 chmod 755 $C/etc/initramfs-tools/scripts/local-bottom/ts219-subroot
+#END
 
 say "stage kernel"
-say "devices in the new system: $(ls -l $C/dev/null | tr -s ' ' | cut -c1-70) / $(grep ' /mnt/debian/dev ' /proc/mounts | head -1 | cut -c1-90)"
-printf 'APT::Sandbox::User "root";\n' > $C/etc/apt/apt.conf.d/99sandbox
 APT="chroot $C env DEBIAN_FRONTEND=noninteractive apt-get"
-# the minimal system cannot check signatures yet: add the tools for it first, then use the signed index
+# a service must not start while the system is being built
+printf '#!/bin/sh\nexit 101\n' > $C/usr/sbin/policy-rc.d
+chmod 755 $C/usr/sbin/policy-rc.d
+# the minimal system cannot check signatures until gpgv is there
 $APT -o Acquire::AllowInsecureRepositories=true update || true
 $APT install -y --no-install-recommends --allow-unauthenticated gpgv debian-archive-keyring
 $APT update
-$APT install -y --no-install-recommends linux-image-armmp
+$APT install -y --no-install-recommends @KERNELPKG@
 K=$(ls $C/boot/vmlinuz-* | tail -1)
 R=$(ls $C/boot/initrd.img-* | tail -1)
 say "kernel $K"
 curl -sf -T "$K" "$HOST/upload/vmlinuz"
 curl -sf -T "$R" "$HOST/upload/initrd.img"
 stop_if kernel
+
+say "stage packages of the machine"
+$APT install -y --no-install-recommends @EXTRA@
 
 say "stage feroxd"
 mkdir -p $C/usr/local/bin $C/etc/feroxd $C/var/lib/feroxd $C/var/log/feroxd
@@ -438,34 +542,57 @@ RestartSec=5
 WantedBy=multi-user.target
 UNIT
 chroot $C systemctl enable feroxd
-
+#IF subdir
 # some user data beside the system, like on the real NAS
 mkdir -p /mnt/Share /mnt/Public /mnt/Maman
 echo "existing data" > /mnt/Share/test.txt
 echo "hello from the Public share" > /mnt/Public/hello.txt
+#END
 
 say "stage finish"
+rm -f $C/usr/sbin/policy-rc.d
 umount $C/dev/pts $C/dev $C/sys $C/proc
+# stop what the installation left running inside the new system (a key agent started by apt, for example)
+for p in /proc/[0-9]*; do
+  for l in root cwd; do
+    case "$(readlink $p/$l 2>/dev/null)" in /mnt*) kill -9 "${p#/proc/}" 2>/dev/null || true;; esac
+  done
+done
+sleep 2
 umount /mnt
 mdadm --stop /dev/md0
 OK=1
 """
 
 
-def fill(template, host, stop_after, resume=False):
-    return (
-        template.replace("@HOST@", host)
-        .replace("@STOP@", stop_after or "")
-        .replace("@RESUME@", "1" if resume else "0")
-        .replace("@UUID@", MD0_UUID)
-        .replace("@ARCH@", DEBIAN_ARCH)
-        .replace("@SUITE@", DEBIAN_SUITE)
-        .replace("@MIRROR@", DEBIAN_MIRROR)
-        .replace("@HOSTNAME@", HOSTNAME)
-        .replace("@ROOTPW@", ROOT_PASSWORD)
-        .replace("@FEROXDPW@", FEROXD_PASSWORD)
-        .replace("@ALPINE@", ALPINE)
-    )
+def select_layout(text, layout):
+    out, keep = [], True
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if stripped.startswith("#IF "):
+            keep = stripped[4:].strip() == layout
+        elif stripped == "#END":
+            keep = True
+        elif keep:
+            out.append(line)
+    return "".join(out)
+
+
+def fill(template, prof, host, stop_after, resume):
+    s = prof.settings
+    values = {
+        "HOST": host, "STOP": stop_after or "", "RESUME": "1" if resume else "0", "UUID": s["uuid"],
+        "MDMETA": s["md_meta"], "ARCH": prof.info["deb"], "SUITE": DEBIAN_SUITE, "MIRROR": DEBIAN_MIRROR,
+        "HOSTNAME": HOSTNAME[prof.name], "ROOTPW": ROOT_PASSWORD, "FEROXDPW": FEROXD_PASSWORD, "ALPINE": ALPINE,
+        "MEMBER": prof.member, "SYSTEM_MB": str(s["system_mb"]), "KERNELPKG": prof.info["kernel_pkg"],
+        "EXTRA": s["extra_packages"], "ROOTDIR": "/mnt/debian" if prof.subdir else "/mnt",
+        # kept outside the system directory when the system has its own directory, inside /var/lib otherwise
+        "MARKER": "/mnt/.debian-installed" if prof.subdir else "/mnt/var/lib/.test-vm-installed",
+    }
+    text = select_layout(template, s["layout"])
+    for key, value in values.items():
+        text = text.replace(f"@{key}@", value)
+    return text
 
 
 class Cpio:
@@ -499,13 +626,13 @@ class Cpio:
         return bytes(self.blob)
 
 
-def make_helper_initramfs(host, stop_after, kernel_info, minirootfs, resume=False):
+def make_helper_initramfs(prof, host, stop_after, kernel_info, minirootfs, resume):
     cpio = Cpio()
     cpio.add("dev", 0o040755)
     cpio.add("dev/console", 0o020600, rdev=(5, 1))
     cpio.add("dev/null", 0o020666, rdev=(1, 3))
-    cpio.add("init", 0o100755, fill(INIT_SCRIPT, host, stop_after, resume).encode())
-    cpio.add("build.sh", 0o100755, fill(GUEST_SCRIPT, host, stop_after, resume).encode())
+    cpio.add("init", 0o100755, fill(INIT_SCRIPT, prof, host, stop_after, resume).encode())
+    cpio.add("build.sh", 0o100755, fill(GUEST_SCRIPT, prof, host, stop_after, resume).encode())
     with tarfile.open(minirootfs, "r:gz") as tar:
         for member in tar:
             name = member.name.removeprefix("./")
@@ -525,8 +652,9 @@ def make_helper_initramfs(host, stop_after, kernel_info, minirootfs, resume=Fals
     cpio.parents("lib/modules/helper/x")
     for rel in kernel_info["modules"]:
         base = os.path.basename(rel)
-        cpio.add(f"lib/modules/helper/{base}", 0o100644, (CACHE / "helper" / rel).read_bytes())
-    path = BUILD / "helper-initramfs.gz"
+        cpio.add(f"lib/modules/helper/{base}", 0o100644, (prof.helper / rel).read_bytes())
+    path = prof.dir / "helper-initramfs.gz"
+    prof.dir.mkdir(parents=True, exist_ok=True)
     path.write_bytes(gzip.compress(cpio.finish(), 6))
     return path
 
@@ -534,8 +662,8 @@ def make_helper_initramfs(host, stop_after, kernel_info, minirootfs, resume=Fals
 # ---------------------------------------------------------------------------------------------------------------
 # A small web server the helper machine talks to (it is reachable from the machine as http://10.0.2.2:PORT)
 # ---------------------------------------------------------------------------------------------------------------
-def start_server(files):
-    """Serves the given {url_path: Path} and accepts uploads to /upload/<name> into OUT."""
+def start_server(files, out):
+    """Serves the given {url_path: Path} and accepts uploads to /upload/<name> into the folder `out`."""
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -556,9 +684,9 @@ def start_server(files):
             if name not in ("vmlinuz", "initrd.img"):
                 self.send_error(403)
                 return
-            OUT.mkdir(parents=True, exist_ok=True)
+            out.mkdir(parents=True, exist_ok=True)
             remaining = int(self.headers.get("Content-Length", "0"))
-            tmp = OUT / (name + ".part")
+            tmp = out / (name + ".part")
             with open(tmp, "wb") as f:
                 while remaining > 0:
                     chunk = self.rfile.read(min(1 << 20, remaining))
@@ -570,7 +698,7 @@ def start_server(files):
                 tmp.unlink(missing_ok=True)
                 self.send_error(400)
                 return
-            tmp.replace(OUT / name)
+            tmp.replace(out / name)
             self.send_response(200)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -602,46 +730,45 @@ def drive(path):
     return ["-drive", f"file={path},if=virtio,format={disk_format(path)}"]
 
 
-def is_built():
-    return all(p.is_file() for p in (OUT / "vmlinuz", OUT / "initrd.img", DISKS / "disk1.img", DISKS / "disk2.img"))
+def is_built(prof):
+    return all(p.is_file() for p in (prof.out / "vmlinuz", prof.out / "initrd.img", prof.disks / "disk1.img", prof.disks / "disk2.img"))
 
 
-def build(args):
-    qemu = find_tool("qemu-system-arm")
+def build(prof, args):
+    qemu = find_tool(prof.info["qemu"])
     qemu_img = find_tool("qemu-img", required=False)
-    if is_built() and not args.force and not args.stop_after and not args.resume:
-        print("The virtual NAS is already built (use --force to build it again).")
+    if is_built(prof) and not args.force and not args.stop_after and not args.resume:
+        print(f"The '{prof.name}' machine is already built (use --force to build it again).")
         return
-    feroxd = find_feroxd(args.feroxd)
-    kernel = prepare_helper_kernel()
-    minirootfs = prepare_minirootfs()
+    feroxd = find_feroxd(args.feroxd, prof.info["rust"])
+    kernel = prepare_helper_kernel(prof)
+    minirootfs = prepare_minirootfs(prof)
 
-    # start from nothing: old disks and old results are replaced
     if args.resume:
-        if not (DISKS / "disk1.img").is_file() or not (DISKS / "disk2.img").is_file():
+        if not (prof.disks / "disk1.img").is_file() or not (prof.disks / "disk2.img").is_file():
             raise Fatal("There is nothing to resume: build once first.")
-        shutil.rmtree(OUT, ignore_errors=True)
+        shutil.rmtree(prof.out, ignore_errors=True)
     else:
-        for path in (OUT, DISKS):
+        for path in (prof.out, prof.disks):
             shutil.rmtree(path, ignore_errors=True)
-        create_disk(DISKS / "disk1.img", DISK_MB, qemu_img)
-        create_disk(DISKS / "disk2.img", DISK_MB, qemu_img)
+        create_disk(prof.disks / "disk1.img", prof.settings["disk_mb"], qemu_img)
+        create_disk(prof.disks / "disk2.img", prof.settings["disk_mb"], qemu_img)
 
-    server = start_server({"/feroxd": feroxd})
+    server = start_server({"/feroxd": feroxd}, prof.out)
     host = f"http://10.0.2.2:{server.server_address[1]}"
-    initramfs = make_helper_initramfs(host, args.stop_after, kernel, minirootfs, args.resume)
+    initramfs = make_helper_initramfs(prof, host, args.stop_after, kernel, minirootfs, args.resume)
 
     cmd = [
-        qemu, "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-smp", str(min(4, os.cpu_count() or 1)), "-m", "1024",
+        qemu, *prof.machine(), *prof.accel(), "-smp", str(min(4, os.cpu_count() or 1)), "-m", "1024",
         "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot",
-        "-kernel", str(CACHE / "helper" / "vmlinuz"), "-initrd", str(initramfs),
-        "-append", "console=ttyAMA0 rdinit=/init loglevel=4 panic=-1",
-        *drive(DISKS / "disk1.img"), *drive(DISKS / "disk2.img"),
+        "-kernel", str(prof.helper / "vmlinuz"), "-initrd", str(initramfs),
+        "-append", f"console={prof.info['console']} rdinit=/init loglevel=4 panic=-1",
+        *drive(prof.disks / "disk1.img"), *drive(prof.disks / "disk2.img"),
         "-netdev", "user,id=n0", "-device", "virtio-net-pci,netdev=n0,romfile=",
     ]
-    log_path = BUILD / "build.log"
-    print(f"Building the virtual NAS (full log: {log_path}).")
-    print("This takes a long time the first time: Debian is installed on an emulated machine. Leave it running.")
+    log_path = prof.dir / "build.log"
+    print(f"Building the '{prof.name}' machine (full log: {log_path}).")
+    print("Debian is installed on the virtual disks by a helper machine. Leave it running.")
     state = {"last": "", "result": None}
     process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
@@ -687,9 +814,11 @@ def build(args):
     if args.stop_after:
         print(f"Stopped after the stage '{args.stop_after}' as requested (the disks are not complete).")
         return
-    if not (OUT / "vmlinuz").is_file() or not (OUT / "initrd.img").is_file():
+    if not (prof.out / "vmlinuz").is_file() or not (prof.out / "initrd.img").is_file():
         raise Fatal("The kernel was not received from the helper machine.")
-    (BUILD / "manifest.json").write_text(json.dumps({"built": time.strftime("%Y-%m-%d %H:%M:%S"), "arch": DEBIAN_ARCH}))
+    (prof.dir / "manifest.json").write_text(
+        json.dumps({"built": time.strftime("%Y-%m-%d %H:%M:%S"), "profile": prof.name, "arch": prof.arch})
+    )
     print(f"Done in {int((time.time() - started) // 60)} minutes. Start it with: python main.py run")
 
 
@@ -705,22 +834,22 @@ def port_is_free(port):
         return True
 
 
-def run(args):
-    qemu = find_tool("qemu-system-arm")
-    if not is_built():
-        raise Fatal("The virtual NAS is not built yet: run  python main.py build")
+def run(prof, args):
+    qemu = find_tool(prof.info["qemu"])
+    if not is_built(prof):
+        raise Fatal(f"The '{prof.name}' machine is not built yet: run  python main.py build")
     for port, what in ((WEB_PORT, "the web interface"), (SSH_PORT, "SSH")):
         if not port_is_free(port):
             raise Fatal(f"Port {port} ({what}) is already used on this computer. Change it at the top of main.py.")
     cmd = [
-        qemu, "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-smp", str(min(2, os.cpu_count() or 1)), "-m", str(RAM_MB),
+        qemu, *prof.machine(), *prof.accel(), "-smp", str(min(2, os.cpu_count() or 1)), "-m", str(prof.settings["ram_mb"]),
         "-nographic", "-no-reboot",
-        "-kernel", str(OUT / "vmlinuz"), "-initrd", str(OUT / "initrd.img"),
-        "-append", "console=ttyAMA0 root=/dev/md0 rootfstype=ext4 rw rootwait net.ifnames=0",
-        *drive(DISKS / "disk1.img"), *drive(DISKS / "disk2.img"),
+        "-kernel", str(prof.out / "vmlinuz"), "-initrd", str(prof.out / "initrd.img"),
+        "-append", f"console={prof.info['console']} root=/dev/md0 rootfstype=ext4 rw rootwait net.ifnames=0",
+        *drive(prof.disks / "disk1.img"), *drive(prof.disks / "disk2.img"),
     ]
     if args.spare:
-        spare = DISKS / "spare.img"
+        spare = prof.disks / "spare.img"
         if not spare.exists():
             create_disk(spare, 512, find_tool("qemu-img", required=False))
         cmd += drive(spare)
@@ -728,14 +857,15 @@ def run(args):
         "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{WEB_PORT}-:8080,hostfwd=tcp:127.0.0.1:{SSH_PORT}-:22",
         "-device", "virtio-net-pci,netdev=n0,romfile=",
     ]
+    disk_mb = prof.settings["disk_mb"]
     print(f"""
-Virtual TS-219 starting (about a minute until the interface answers).
+Virtual machine '{prof.name}' starting (the interface answers within a minute or two).
 
   Feroxd interface and API   http://127.0.0.1:{WEB_PORT}       password: {FEROXD_PASSWORD}
   SSH                        ssh -p {SSH_PORT} root@127.0.0.1    password: {ROOT_PASSWORD}
   Console                    this terminal (log in as root with the same password)
 
-  Two disks of {DISK_MB} MB in a RAID 1 array hold the system; stop the machine with Ctrl+C here.
+  Two disks of {disk_mb} MB in a RAID 1 array hold the system; stop the machine with Ctrl+C here.
 """)
     try:
         subprocess.run(cmd)
@@ -743,34 +873,36 @@ Virtual TS-219 starting (about a minute until the interface answers).
         pass
 
 
-def clean(_args):
-    shutil.rmtree(BUILD, ignore_errors=True)
-    print("The build folder was deleted.")
+def clean(prof, _args):
+    shutil.rmtree(prof.dir, ignore_errors=True)
+    print(f"The '{prof.name}' machine was deleted (the downloads in build/cache are kept).")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="A virtual copy of the QNAP TS-219 with Feroxd installed.")
+    parser = argparse.ArgumentParser(description="Virtual machines to try Feroxd on.")
+    parser.add_argument("--profile", choices=sorted(PROFILES), default="server", help="the machine to use (default: server)")
     sub = parser.add_subparsers(dest="command")
     p_build = sub.add_parser("build", help="build the virtual disks")
     p_build.add_argument("--force", action="store_true", help="build again even if it is already built")
     p_build.add_argument("--feroxd", help="use this Feroxd program instead of building one from the repository")
     p_build.add_argument("--resume", action="store_true", help="keep the disks and the Debian already installed on them, redo the rest")
     p_build.add_argument("--stop-after", help=argparse.SUPPRESS)
-    p_run = sub.add_parser("run", help="start the virtual NAS")
+    p_run = sub.add_parser("run", help="start the virtual machine")
     p_run.add_argument("--spare", action="store_true", help="add an empty third disk to try the disk manager")
-    sub.add_parser("clean", help="delete everything this tool created")
+    sub.add_parser("clean", help="delete the machine of this profile")
     args = parser.parse_args()
     try:
+        prof = Profile(args.profile)
         if args.command == "build":
-            build(args)
+            build(prof, args)
         elif args.command == "run":
-            run(args)
+            run(prof, args)
         elif args.command == "clean":
-            clean(args)
+            clean(prof, args)
         else:  # no command: build what is missing, then run
             namespace = argparse.Namespace(force=False, resume=False, feroxd=None, stop_after=None, spare=False)
-            build(namespace)
-            run(namespace)
+            build(prof, namespace)
+            run(prof, namespace)
     except Fatal as e:
         print(f"\n{e}", file=sys.stderr)
         return 1
