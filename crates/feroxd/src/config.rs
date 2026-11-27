@@ -27,6 +27,17 @@ pub enum AuthMethod {
     None,
 }
 
+impl AuthMethod {
+    /// The word used in the configuration file.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::None => "none",
+        }
+    }
+}
+
 /// A text that must never be printed (a password).
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
@@ -158,6 +169,16 @@ impl Config {
                 self.bind
             ))
         })
+    }
+
+    /// How the password is written in the file, without revealing it.
+    #[must_use]
+    pub fn password_state(&self) -> &'static str {
+        match (&self.password, &self.hashed_password) {
+            (Some(_), _) => "set in clear",
+            (None, Some(_)) => "set (hashed)",
+            (None, None) => "not set",
+        }
     }
 
     /// Whether HTTPS was asked for.

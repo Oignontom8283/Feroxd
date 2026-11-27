@@ -349,12 +349,17 @@ fn cookies_are_found_among_others() {
     assert_eq!(cookie_value(&HeaderMap::new(), "a"), None);
 }
 
+fn status_json(src: &FakeFs) -> String {
+    serde_json::to_string_pretty(&crate::machine::collect_summary(src, Duration::ZERO, &[]))
+        .unwrap()
+}
+
 #[test]
 fn the_status_command_prints_valid_json_even_when_nothing_can_be_read() {
-    let full: Value = serde_json::from_str(&status_json(&reference_nas(), &[])).unwrap();
+    let full: Value = serde_json::from_str(&status_json(&reference_nas())).unwrap();
     assert_eq!(full["hostname"], "nas");
     assert!(full["disks"].as_array().unwrap().len() >= 3);
-    let empty: Value = serde_json::from_str(&status_json(&FakeFs::new(), &[])).unwrap();
+    let empty: Value = serde_json::from_str(&status_json(&FakeFs::new())).unwrap();
     assert!(empty["hostname"].is_null());
     assert!(!empty["warnings"].as_array().unwrap().is_empty());
 }
