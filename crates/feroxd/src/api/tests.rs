@@ -6,6 +6,7 @@ use axum::http::Request;
 use feroxd_sys::source::FakeFs;
 use http_body_util::BodyExt;
 use serde_json::Value;
+use std::path::Path;
 use tower::ServiceExt;
 
 const PASSWORD: &str = "a long test password";
@@ -57,8 +58,12 @@ fn state_with(source: FakeFs, credentials: Credentials) -> Shared {
         Journal::memory_only(),
         credentials,
         Arc::new(source),
+        Arc::new(feroxd_sys::exec::fake::FakeRunner::new()),
         Duration::from_secs(3600),
-        vec![Anchor::new("/var/lib/feroxd", "the data of Feroxd")],
+        vec![
+            Anchor::system("/", "the running system"),
+            Anchor::new("/var/lib/feroxd", "the data of Feroxd"),
+        ],
     )
 }
 
@@ -362,4 +367,229 @@ fn the_status_command_prints_valid_json_even_when_nothing_can_be_read() {
     let empty: Value = serde_json::from_str(&status_json(&FakeFs::new())).unwrap();
     assert!(empty["hostname"].is_null());
     assert!(!empty["warnings"].as_array().unwrap().is_empty());
+}
+
+// -------------------------------------------------------------------------------------------------- Samba
+
+fn request(method: &str, uri: &str, cookie: Option<&str>, body: Option<Value>) -> Request<Body> {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie {
+        b = b.header("cookie", c);
+    }
+    match body {
+        Some(json) => b
+            .header("content-type", "application/json")
+            .body(Body::from(json.to_string()))
+            .unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    }
+}
+
+/// An application whose Samba is a fake one, prepared (or not) for Feroxd, on the reference NAS where
+/// `/media/md0/Public` is a folder of the data volume and `/media/md0/debian` is the system.
+fn samba_app(dir: &Path, prepared: bool) -> (Router, Shared) {
+    use crate::samba::testing::{SMB_CONF, include_in, main_in, samba_runner};
+    std::fs::write(main_in(dir), SMB_CONF).unwrap();
+    let source = reference_nas().with("/media/md0/Public/readme.txt", "");
+    let mut state = state_with(source, password());
+    {
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.runner = Arc::new(samba_runner(dir, "4.17.12"));
+        inner.samba_files = (main_in(dir), include_in(dir));
+    }
+    if prepared {
+        samba_of(&state).enable(false).unwrap();
+    }
+    (router(state.clone()), state)
+}
+
+fn photos_body(path: &str) -> Value {
+    serde_json::json!({
+        "name": "Photos",
+        "path": path,
+        "comment": "Family photos",
+        "read_only": true,
+        "valid_users": ["maman"]
+    })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_samba_endpoints_need_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = samba_app(dir.path(), true);
+    for (method, uri) in [
+        ("GET", "/api/samba"),
+        ("POST", "/api/shares"),
+        ("DELETE", "/api/shares/Public"),
+    ] {
+        let body = (method == "POST").then(|| photos_body("/media/md0/Public"));
+        let (status, _, _) = send(&app, request(method, uri, None, body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_share_is_created_listed_and_removed_through_the_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, state) = samba_app(dir.path(), true);
+    let cookie = logged_in(&app).await;
+
+    let (status, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(overview["status"]["support"], "full");
+    assert_eq!(overview["status"]["include_enabled"], true);
+    assert_eq!(overview["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(overview["shares"][0]["name"], "Public");
+    assert_eq!(overview["shares"][0]["managed"], false);
+
+    let create = request(
+        "POST",
+        "/api/shares",
+        Some(&cookie),
+        Some(photos_body("/media/md0/Public")),
+    );
+    let (status, _, body) = send(&app, create).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], true);
+
+    let (_, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
+    let shares = overview["shares"].as_array().unwrap();
+    let photos = shares.iter().find(|s| s["name"] == "Photos").unwrap();
+    assert_eq!(photos["managed"], true);
+    assert_eq!(photos["read_only"], true);
+    assert_eq!(photos["path"], "/media/md0/Public");
+    assert_eq!(photos["valid_users"][0], "maman");
+
+    let remove = request("DELETE", "/api/shares/Photos", Some(&cookie), None);
+    let (status, _, _) = send(&app, remove).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
+    assert_eq!(overview["shares"].as_array().unwrap().len(), 1);
+
+    let journal = state.journal.recent(50);
+    assert!(
+        journal
+            .iter()
+            .any(|e| e.source == "samba" && e.message.contains("created"))
+    );
+    assert!(
+        journal
+            .iter()
+            .any(|e| e.source == "samba" && e.message.contains("removed"))
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_guard_decides_which_places_can_be_shared() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, state) = samba_app(dir.path(), true);
+    let cookie = logged_in(&app).await;
+    for path in [
+        "/media/md0/debian",
+        "/media/md0/debian/etc",
+        "/media/md0",
+        "/",
+    ] {
+        let create = request(
+            "POST",
+            "/api/shares",
+            Some(&cookie),
+            Some(photos_body(path)),
+        );
+        let (status, _, body) = send(&app, create).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("protected"),
+            "{body}"
+        );
+    }
+    let missing = request(
+        "POST",
+        "/api/shares",
+        Some(&cookie),
+        Some(photos_body("/media/md0/nothing")),
+    );
+    let (status, _, body) = send(&app, missing).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        samba_of(&state)
+            .shares()
+            .unwrap()
+            .iter()
+            .all(|s| s.name != "Photos"),
+        "a refused request changes nothing"
+    );
+    assert!(
+        state
+            .journal
+            .recent(50)
+            .iter()
+            .any(|e| e.message.contains("refused"))
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mistakes_get_the_right_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = samba_app(dir.path(), true);
+    let cookie = logged_in(&app).await;
+    let post = |body: Value| request("POST", "/api/shares", Some(&cookie), Some(body));
+
+    let mut bad_name = photos_body("/media/md0/Public");
+    bad_name["name"] = "a/b".into();
+    assert_eq!(send(&app, post(bad_name)).await.0, StatusCode::BAD_REQUEST);
+
+    let mut taken = photos_body("/media/md0/Public");
+    taken["name"] = "public".into();
+    assert_eq!(send(&app, post(taken)).await.0, StatusCode::CONFLICT);
+
+    let mut unknown = photos_body("/media/md0/Public");
+    unknown["writeable"] = true.into();
+    assert!(send(&app, post(unknown)).await.0.is_client_error());
+
+    let not_ours = request("DELETE", "/api/shares/Public", Some(&cookie), None);
+    assert_eq!(send(&app, not_ours).await.0, StatusCode::CONFLICT);
+    let missing = request("DELETE", "/api/shares/Nothing", Some(&cookie), None);
+    assert_eq!(send(&app, missing).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unprepared_samba_explains_what_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = samba_app(dir.path(), false);
+    let cookie = logged_in(&app).await;
+    let (status, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(overview["status"]["include_enabled"], false);
+    let create = request(
+        "POST",
+        "/api/shares",
+        Some(&cookie),
+        Some(photos_body("/media/md0/Public")),
+    );
+    let (status, _, body) = send(&app, create).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("feroxd samba enable"),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_machine_without_samba_still_answers() {
+    let app = router(state_with(reference_nas(), password()));
+    let cookie = logged_in(&app).await;
+    let (status, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(overview["status"]["installed"], false);
+    assert!(overview["shares"].is_null());
+    assert!(
+        overview["error"]
+            .as_str()
+            .unwrap()
+            .contains("not installed")
+    );
 }

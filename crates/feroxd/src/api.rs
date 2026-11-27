@@ -4,20 +4,23 @@
 //! What cannot be read is reported in a `warnings` list instead of being invented.
 
 use crate::auth::{Credentials, LoginLimiter, Sessions, verify_password};
-use crate::machine::{Summary, collect_summary};
+use crate::machine::{PlaceError, Summary, authorize_share_directory, collect_summary};
+use crate::samba::{ErrorKind as SambaErrorKind, NewShare, Samba, SambaError, SambaStatus, Share};
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use feroxd_core::journal::Journal;
 use feroxd_core::tasks::{TaskRegistry, TaskState};
+use feroxd_sys::exec::Runner;
 use feroxd_sys::guard::Anchor;
 use feroxd_sys::source::Source;
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -39,6 +42,10 @@ pub struct AppState {
     pub credentials: Credentials,
     /// Where machine state is read from.
     pub source: Arc<dyn Source + Send + Sync>,
+    /// Runs the programs of the system (Samba...).
+    pub runner: Arc<dyn Runner>,
+    /// The Samba configuration files: the main one, and the one of the shares Feroxd manages.
+    pub samba_files: (PathBuf, PathBuf),
     /// When the daemon started.
     pub started: Instant,
     /// The places that must never be altered: the running system and Feroxd's own files.
@@ -56,6 +63,7 @@ impl AppState {
         journal: Journal,
         credentials: Credentials,
         source: Arc<dyn Source + Send + Sync>,
+        runner: Arc<dyn Runner>,
         session_ttl: Duration,
         anchors: Vec<Anchor>,
     ) -> Shared {
@@ -66,6 +74,11 @@ impl AppState {
             limiter: LoginLimiter::new(5, Duration::from_secs(60)),
             credentials,
             source,
+            runner,
+            samba_files: (
+                PathBuf::from(crate::samba::DEFAULT_MAIN_CONFIG),
+                PathBuf::from(crate::samba::DEFAULT_INCLUDE),
+            ),
             started: Instant::now(),
             anchors,
             last_warnings: Mutex::new(Vec::new()),
@@ -82,6 +95,12 @@ pub fn router(state: Shared) -> Router {
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
         .route("/api/tasks", get(tasks))
+        .route("/api/samba", get(samba_overview))
+        .route(
+            "/api/shares",
+            post(share_add).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/api/shares/{name}", delete(share_remove))
         .layer(map_response(security_headers))
         .with_state(state)
 }
@@ -342,6 +361,170 @@ async fn tasks(State(state): State<Shared>, _auth: Authed) -> Json<Vec<TaskRow>>
             })
             .collect(),
     )
+}
+
+// ----------------------------------------------------------------------------------------------- Samba
+
+fn samba_error(e: SambaError) -> ApiError {
+    let status = match e.kind {
+        SambaErrorKind::Invalid => StatusCode::BAD_REQUEST,
+        SambaErrorKind::Conflict => StatusCode::CONFLICT,
+        SambaErrorKind::NotFound => StatusCode::NOT_FOUND,
+        SambaErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        SambaErrorKind::Failed => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    ApiError::new(status, e.message)
+}
+
+fn place_error(e: PlaceError) -> ApiError {
+    let status = match &e {
+        PlaceError::Unreadable(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        PlaceError::NotADirectory(_) => StatusCode::BAD_REQUEST,
+        PlaceError::Refused { .. } => StatusCode::FORBIDDEN,
+    };
+    ApiError::new(status, e.to_string())
+}
+
+/// Runs blocking work (programs, files) off the server's thread.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| {
+        Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the operation was interrupted",
+        ))
+    })
+}
+
+fn samba_of(state: &AppState) -> Samba<'_> {
+    Samba::new(
+        state.runner.as_ref(),
+        state.samba_files.0.clone(),
+        state.samba_files.1.clone(),
+    )
+}
+
+#[derive(Serialize)]
+struct SambaOverview {
+    status: SambaStatus,
+    /// `null` when Samba cannot be read: `error` says why.
+    shares: Option<Vec<Share>>,
+    error: Option<String>,
+}
+
+async fn samba_overview(
+    State(state): State<Shared>,
+    _auth: Authed,
+) -> Result<Json<SambaOverview>, ApiError> {
+    blocking(move || {
+        let samba = samba_of(&state);
+        let (shares, error) = match samba.shares() {
+            Ok(shares) => (Some(shares), None),
+            Err(e) => (None, Some(e.message)),
+        };
+        Ok(Json(SambaOverview {
+            status: samba.status(),
+            shares,
+            error,
+        }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareBody {
+    name: String,
+    path: String,
+    comment: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+    #[serde(default)]
+    guest_ok: bool,
+    #[serde(default)]
+    valid_users: Vec<String>,
+    /// Accept to change a Samba newer than the tested versions.
+    #[serde(default)]
+    confirm: bool,
+}
+
+#[derive(Serialize)]
+struct Changed {
+    ok: bool,
+    warning: Option<String>,
+}
+
+async fn share_add(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Json(body): Json<ShareBody>,
+) -> Result<Json<Changed>, ApiError> {
+    blocking(move || {
+        let place = authorize_share_directory(state.source.as_ref(), &state.anchors, &body.path)
+            .map_err(|e| {
+                state
+                    .journal
+                    .warn("samba", &format!("share {:?} refused: {e}", body.name));
+                place_error(e)
+            })?;
+        let share = NewShare {
+            name: body.name.clone(),
+            comment: body.comment,
+            read_only: body.read_only,
+            guest_ok: body.guest_ok,
+            valid_users: body.valid_users,
+        };
+        let applied = samba_of(&state)
+            .add_share(&place, &share, body.confirm)
+            .map_err(|e| {
+                state
+                    .journal
+                    .warn("samba", &format!("share {:?} not created: {e}", share.name));
+                samba_error(e)
+            })?;
+        state.journal.info(
+            "samba",
+            &format!("share {:?} created on {}", share.name, place.path()),
+        );
+        Ok(Json(Changed {
+            ok: true,
+            warning: applied.warning,
+        }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct ConfirmQuery {
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn share_remove(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Path(name): Path<String>,
+    Query(q): Query<ConfirmQuery>,
+) -> Result<Json<Changed>, ApiError> {
+    blocking(move || {
+        let applied = samba_of(&state)
+            .remove_share(&name, q.confirm)
+            .map_err(|e| {
+                state
+                    .journal
+                    .warn("samba", &format!("share {name:?} not removed: {e}"));
+                samba_error(e)
+            })?;
+        state
+            .journal
+            .info("samba", &format!("share {name:?} removed"));
+        Ok(Json(Changed {
+            ok: true,
+            warning: applied.warning,
+        }))
+    })
+    .await
 }
 
 #[cfg(test)]
