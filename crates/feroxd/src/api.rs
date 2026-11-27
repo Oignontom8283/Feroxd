@@ -339,7 +339,7 @@ fn collect_summary(
     // Protecting the running system is not optional, whatever the caller declared.
     let mut anchors = anchors.to_vec();
     if !anchors.iter().any(|a| a.path == "/") {
-        anchors.insert(0, Anchor::new("/", "the running system"));
+        anchors.insert(0, Anchor::system("/", "the running system"));
     }
     let mut warnings = Vec::new();
     let mut note = |what: &str, err: &dyn std::fmt::Display| {
