@@ -299,7 +299,7 @@ pub fn create_if_missing(path: &Path) -> Result<Option<String>, ConfigError> {
         return Ok(None);
     }
     let password = auth::generate_password().map_err(|e| ConfigError::Invalid(e.to_string()))?;
-    auth::write_private_file(path, &default_text(&password))
+    crate::fsutil::write_private(path, &default_text(&password))
         .map_err(|e| ConfigError::Write(path.to_owned(), e))?;
     Ok(Some(password))
 }
@@ -321,7 +321,7 @@ pub fn store_hashed_password(path: &Path, hash: &str) -> Result<(), ConfigError>
     doc.remove("password");
     doc["hashed_password"] = value(hash);
     doc["auth"] = value("password");
-    auth::write_private_file(path, &doc.to_string())
+    crate::fsutil::write_private(path, &doc.to_string())
         .map_err(|e| ConfigError::Write(path.to_owned(), e))
 }
 

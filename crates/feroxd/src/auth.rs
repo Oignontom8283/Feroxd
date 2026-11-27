@@ -8,9 +8,6 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::{Algorithm, Argon2, Params, Version};
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -142,30 +139,6 @@ pub fn check_new_password(password: &str) -> Result<(), AuthError> {
     } else {
         Ok(())
     }
-}
-
-/// Writes a file that only its owner can read, replacing any previous content atomically
-/// (written beside it, then renamed).
-///
-/// # Errors
-/// If the directory or the file cannot be created or written.
-pub fn write_private_file(path: &Path, content: &str) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, path)
 }
 
 /// Logged-in browsers.
@@ -354,22 +327,6 @@ mod tests {
             Err(AuthError::TooShort)
         ));
         assert!(check_new_password("long enough").is_ok());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_private_file_is_only_readable_by_its_owner_and_replaced_whole() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("secret.txt");
-        write_private_file(&path, "first").unwrap();
-        write_private_file(&path, "second").unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert!(!dir.path().join("secret.tmp").exists());
     }
 
     #[test]
