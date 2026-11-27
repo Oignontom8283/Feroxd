@@ -1,44 +1,90 @@
-//! The configuration file (`/etc/feroxd/feroxd.toml` by default).
+//! The configuration file (`/etc/feroxd/config.toml` by default).
 //!
-//! Every setting has a default, so a missing file is fine. A file that exists but contains an unknown
-//! setting, a wrong type or an impossible value is refused: Feroxd does not start on a configuration it
-//! cannot fully understand.
+//! It is one small TOML file meant to be edited by hand: where to listen, how to log in, the certificate. What
+//! the machine shares and which disks it has are not here: they are the Samba configuration and the devices of
+//! the system, which Feroxd reads and modifies in place.
+//!
+//! A file that contains an unknown setting, a wrong type or an impossible value is refused: Feroxd does not
+//! start on a configuration it cannot fully understand.
 
+use crate::auth::{self, Credentials, MIN_PASSWORD_LEN};
 use serde::Deserialize;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use toml_edit::{DocumentMut, value};
 
 /// Default location of the configuration file.
-pub const DEFAULT_CONFIG_PATH: &str = "/etc/feroxd/feroxd.toml";
+pub const DEFAULT_CONFIG_PATH: &str = "/etc/feroxd/config.toml";
+
+/// How people log in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMethod {
+    /// One administrator password.
+    Password,
+    /// No login at all: anybody who reaches the interface can do everything.
+    None,
+}
+
+/// A text that must never be printed (a password).
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    /// The hidden text.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<hidden>)")
+    }
+}
 
 /// All settings.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// Address and port the web interface listens on.
-    pub listen: String,
-    /// Where Feroxd keeps its own state (password hash...).
-    pub data_dir: PathBuf,
+    pub bind: String,
+    /// How people log in.
+    pub auth: AuthMethod,
+    /// The administrator password, in clear. Feroxd only keeps its hash in memory.
+    pub password: Option<Secret>,
+    /// The administrator password as an Argon2id hash (`$argon2id$...`), written by `feroxd set-password`.
+    pub hashed_password: Option<String>,
+    /// Certificate (PEM) for HTTPS. Needs `cert_key`.
+    pub cert: Option<PathBuf>,
+    /// Private key (PEM) of the certificate.
+    pub cert_key: Option<PathBuf>,
+    /// A login stays valid this many hours.
+    pub session_hours: u32,
     /// Where the journal files go.
     pub log_dir: PathBuf,
     /// Journal files older than this many days are deleted (0 = keep by size only).
     pub log_retention_days: u32,
     /// The journal is trimmed to this many megabytes (0 = keep by age only).
     pub log_max_megabytes: u64,
-    /// A login stays valid this many hours.
-    pub session_hours: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            listen: "0.0.0.0:8080".to_owned(),
-            data_dir: PathBuf::from("/var/lib/feroxd"),
+            bind: "0.0.0.0:8080".to_owned(),
+            auth: AuthMethod::Password,
+            password: None,
+            hashed_password: None,
+            cert: None,
+            cert_key: None,
+            session_hours: 12,
             log_dir: PathBuf::from("/var/log/feroxd"),
             log_retention_days: 7,
             log_max_megabytes: 20,
-            session_hours: 12,
         }
     }
 }
@@ -48,6 +94,8 @@ impl Default for Config {
 pub enum ConfigError {
     /// The file exists but cannot be read.
     Read(PathBuf, std::io::Error),
+    /// The file cannot be written.
+    Write(PathBuf, std::io::Error),
     /// The text is not valid or contains something unknown.
     Parse(String),
     /// A value is not acceptable.
@@ -58,6 +106,7 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read(path, err) => write!(f, "cannot read {}: {err}", path.display()),
+            Self::Write(path, err) => write!(f, "cannot write {}: {err}", path.display()),
             Self::Parse(msg) => write!(f, "invalid configuration: {msg}"),
             Self::Invalid(msg) => write!(f, "unacceptable configuration: {msg}"),
         }
@@ -69,6 +118,10 @@ impl std::error::Error for ConfigError {}
 /// A path is absolute when it starts at the root, whatever the host (the daemon only runs on Unix).
 fn is_absolute(path: &Path) -> bool {
     path.is_absolute() || path.to_string_lossy().starts_with('/')
+}
+
+fn invalid(message: &str) -> ConfigError {
+    ConfigError::Invalid(message.to_owned())
 }
 
 impl Config {
@@ -97,35 +150,158 @@ impl Config {
     /// The parsed listening address.
     ///
     /// # Errors
-    /// If `listen` is not an `address:port`.
-    pub fn listen_addr(&self) -> Result<SocketAddr, ConfigError> {
-        self.listen.parse().map_err(|_| {
+    /// If `bind` is not an `address:port`.
+    pub fn bind_addr(&self) -> Result<SocketAddr, ConfigError> {
+        self.bind.parse().map_err(|_| {
             ConfigError::Invalid(format!(
-                "listen = {:?} is not an address:port such as \"0.0.0.0:8080\"",
-                self.listen
+                "bind = {:?} is not an address:port such as \"0.0.0.0:8080\"",
+                self.bind
             ))
         })
     }
 
+    /// Whether HTTPS was asked for.
+    #[must_use]
+    pub fn wants_https(&self) -> bool {
+        self.cert.is_some()
+    }
+
+    /// The paths of the files that belong to Feroxd and are named in the configuration.
+    #[must_use]
+    pub fn own_files(&self) -> Vec<&Path> {
+        [self.cert.as_deref(), self.cert_key.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
-        self.listen_addr()?;
+        self.bind_addr()?;
         if self.session_hours == 0 || self.session_hours > 24 * 30 {
-            return Err(ConfigError::Invalid(
-                "session_hours must be between 1 and 720".to_owned(),
-            ));
+            return Err(invalid("session_hours must be between 1 and 720"));
         }
         if self.log_retention_days > 3650 {
-            return Err(ConfigError::Invalid(
-                "log_retention_days is above ten years".to_owned(),
-            ));
+            return Err(invalid("log_retention_days is above ten years"));
         }
-        if !is_absolute(&self.data_dir) || !is_absolute(&self.log_dir) {
-            return Err(ConfigError::Invalid(
-                "data_dir and log_dir must be absolute paths".to_owned(),
-            ));
+        if !is_absolute(&self.log_dir) {
+            return Err(invalid("log_dir must be an absolute path"));
+        }
+        if self.cert.is_some() != self.cert_key.is_some() {
+            return Err(invalid("cert and cert_key must be given together"));
+        }
+        if self.own_files().iter().any(|p| !is_absolute(p)) {
+            return Err(invalid("cert and cert_key must be absolute paths"));
+        }
+        if self.password.is_some() && self.hashed_password.is_some() {
+            return Err(invalid("give either password or hashed_password, not both"));
+        }
+        if let Some(password) = &self.password {
+            if password.expose().chars().count() < MIN_PASSWORD_LEN {
+                return Err(ConfigError::Invalid(format!(
+                    "password must have at least {MIN_PASSWORD_LEN} characters"
+                )));
+            }
+        }
+        if let Some(hash) = &self.hashed_password {
+            if !auth::is_valid_hash(hash) {
+                return Err(invalid(
+                    "hashed_password is not an Argon2 hash (create one with `feroxd set-password`)",
+                ));
+            }
         }
         Ok(())
     }
+
+    /// What is needed to check a login, built from `auth` and the password settings.
+    ///
+    /// # Errors
+    /// If login by password is chosen but no password is set, or the password cannot be hashed.
+    pub fn credentials(&self) -> Result<Credentials, ConfigError> {
+        match self.auth {
+            AuthMethod::None => Ok(Credentials::Open),
+            AuthMethod::Password => {
+                if let Some(hash) = &self.hashed_password {
+                    Ok(Credentials::Password(hash.clone()))
+                } else if let Some(password) = &self.password {
+                    auth::hash_password(password.expose())
+                        .map(Credentials::Password)
+                        .map_err(|e| ConfigError::Invalid(e.to_string()))
+                } else {
+                    Err(invalid(
+                        "auth = \"password\" but no password is set: add password = \"...\" or run `feroxd set-password`",
+                    ))
+                }
+            }
+        }
+    }
+}
+
+/// The text of a new configuration file, with a first password.
+#[must_use]
+pub fn default_text(password: &str) -> String {
+    format!(
+        "\
+# Configuration of Feroxd. Restart the service after changing it: systemctl restart feroxd
+
+# Where the web interface listens.
+bind = \"0.0.0.0:8080\"
+
+# How people log in: \"password\" (one administrator password) or \"none\" (no login at all).
+auth = \"password\"
+
+# The administrator password. Change it with `feroxd set-password`, which replaces this line by a
+# hashed_password line, or write another one here.
+password = \"{password}\"
+
+# HTTPS (a certificate and its private key, both in PEM format). Not available yet.
+# cert = \"/etc/feroxd/cert.pem\"
+# cert_key = \"/etc/feroxd/key.pem\"
+
+# A login stays valid this many hours.
+# session_hours = 12
+
+# The journal: where it is kept, and for how long.
+# log_dir = \"/var/log/feroxd\"
+# log_retention_days = 7
+# log_max_megabytes = 20
+"
+    )
+}
+
+/// Creates the configuration file with a random first password when it does not exist yet. Returns that
+/// password, or `None` if the file was already there.
+///
+/// # Errors
+/// If the password cannot be generated or the file cannot be written.
+pub fn create_if_missing(path: &Path) -> Result<Option<String>, ConfigError> {
+    if path.exists() {
+        return Ok(None);
+    }
+    let password = auth::generate_password().map_err(|e| ConfigError::Invalid(e.to_string()))?;
+    auth::write_private_file(path, &default_text(&password))
+        .map_err(|e| ConfigError::Write(path.to_owned(), e))?;
+    Ok(Some(password))
+}
+
+/// Puts `hashed_password` in the file, removes any clear `password` and makes sure `auth` asks for a password.
+/// Comments and the other settings are kept as they are. A missing file is created.
+///
+/// # Errors
+/// If the file cannot be read, is not valid TOML, or cannot be written.
+pub fn store_hashed_password(path: &Path, hash: &str) -> Result<(), ConfigError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(ConfigError::Read(path.to_owned(), e)),
+    };
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| ConfigError::Parse(e.to_string()))?;
+    doc.remove("password");
+    doc["hashed_password"] = value(hash);
+    doc["auth"] = value("password");
+    auth::write_private_file(path, &doc.to_string())
+        .map_err(|e| ConfigError::Write(path.to_owned(), e))
 }
 
 #[cfg(test)]
@@ -141,27 +317,79 @@ mod tests {
     #[test]
     fn settings_override_the_defaults() {
         let c = Config::from_toml(
-            "listen = \"127.0.0.1:9000\"\nlog_retention_days = 3\nsession_hours = 1\n",
+            "bind = \"127.0.0.1:9000\"\nlog_retention_days = 3\nsession_hours = 1\nauth = \"none\"\n",
         )
         .unwrap();
-        assert_eq!(c.listen_addr().unwrap().port(), 9000);
+        assert_eq!(c.bind_addr().unwrap().port(), 9000);
         assert_eq!(c.log_retention_days, 3);
         assert_eq!(c.log_max_megabytes, 20);
+        assert_eq!(c.auth, AuthMethod::None);
     }
 
     #[test]
     fn unknown_settings_are_refused_instead_of_ignored() {
         assert!(Config::from_toml("lissten = \"0.0.0.0:80\"\n").is_err());
+        assert!(Config::from_toml("listen = \"0.0.0.0:80\"\n").is_err());
+        assert!(Config::from_toml("data_dir = \"/var/lib/feroxd\"\n").is_err());
+        assert!(Config::from_toml("auth = \"token\"\n").is_err());
     }
 
     #[test]
     fn wrong_types_and_impossible_values_are_refused() {
         assert!(Config::from_toml("session_hours = \"long\"\n").is_err());
         assert!(Config::from_toml("session_hours = 0\n").is_err());
-        assert!(Config::from_toml("listen = \"somewhere\"\n").is_err());
-        assert!(Config::from_toml("data_dir = \"relative/path\"\n").is_err());
+        assert!(Config::from_toml("bind = \"somewhere\"\n").is_err());
+        assert!(Config::from_toml("log_dir = \"relative/path\"\n").is_err());
         assert!(Config::from_toml("log_retention_days = 99999\n").is_err());
         assert!(Config::from_toml("this is not toml").is_err());
+    }
+
+    #[test]
+    fn the_password_settings_are_checked() {
+        assert!(Config::from_toml("password = \"short\"\n").is_err());
+        assert!(Config::from_toml("hashed_password = \"plain text\"\n").is_err());
+        assert!(
+            Config::from_toml("password = \"a long password\"\nhashed_password = \"x\"\n").is_err()
+        );
+        let hash = auth::hash_password("a long password").unwrap();
+        assert!(Config::from_toml(&format!("hashed_password = \"{hash}\"\n")).is_ok());
+        assert!(Config::from_toml("password = \"a long password\"\n").is_ok());
+    }
+
+    #[test]
+    fn a_certificate_needs_its_key_and_absolute_paths() {
+        assert!(Config::from_toml("cert = \"/etc/feroxd/cert.pem\"\n").is_err());
+        assert!(Config::from_toml("cert_key = \"/etc/feroxd/key.pem\"\n").is_err());
+        assert!(Config::from_toml("cert = \"c.pem\"\ncert_key = \"k.pem\"\n").is_err());
+        let c = Config::from_toml("cert = \"/c.pem\"\ncert_key = \"/k.pem\"\n").unwrap();
+        assert!(c.wants_https());
+        assert_eq!(c.own_files().len(), 2);
+        assert!(!Config::default().wants_https());
+    }
+
+    #[test]
+    fn the_credentials_follow_the_authentication_method() {
+        let none = Config::from_toml("auth = \"none\"\n").unwrap();
+        assert!(matches!(none.credentials().unwrap(), Credentials::Open));
+        // no password at all is an error, not a silent open door
+        assert!(Config::default().credentials().is_err());
+        let clear = Config::from_toml("password = \"a long password\"\n").unwrap();
+        match clear.credentials().unwrap() {
+            Credentials::Password(hash) => assert!(auth::verify_password(&hash, "a long password")),
+            Credentials::Open => panic!("a password was set"),
+        }
+        let hash = auth::hash_password("another password").unwrap();
+        let hashed = Config::from_toml(&format!("hashed_password = \"{hash}\"\n")).unwrap();
+        match hashed.credentials().unwrap() {
+            Credentials::Password(h) => assert_eq!(h, hash),
+            Credentials::Open => panic!("a password was set"),
+        }
+    }
+
+    #[test]
+    fn a_password_is_never_printed() {
+        let c = Config::from_toml("password = \"a long password\"\n").unwrap();
+        assert!(!format!("{c:?}").contains("a long password"));
     }
 
     #[test]
@@ -176,5 +404,65 @@ mod tests {
         assert!(Config::load(&bad).is_err());
         // a directory where a file is expected is not "missing"
         assert!(Config::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn the_first_start_writes_a_valid_file_with_a_password_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("etc").join("config.toml");
+        let password = create_if_missing(&path).unwrap().unwrap();
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.password.as_ref().unwrap().expose(), password);
+        assert!(config.credentials().is_ok());
+        assert_eq!(create_if_missing(&path).unwrap(), None, "kept as it is");
+        assert_eq!(
+            Config::load(&path).unwrap().password.unwrap().expose(),
+            password
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn setting_a_password_replaces_the_clear_one_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# my notes\nbind = \"127.0.0.1:9000\"\nauth = \"none\"\npassword = \"a long password\"\n",
+        )
+        .unwrap();
+        let hash = auth::hash_password("a new password").unwrap();
+        store_hashed_password(&path, &hash).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my notes"), "{text}");
+        assert!(!text.contains("a long password"), "{text}");
+        let config = Config::from_toml(&text).unwrap();
+        assert_eq!(config.bind, "127.0.0.1:9000");
+        assert_eq!(config.auth, AuthMethod::Password);
+        assert_eq!(config.hashed_password.as_deref(), Some(hash.as_str()));
+        assert!(config.password.is_none());
+        assert!(!dir.path().join("config.tmp").exists());
+    }
+
+    #[test]
+    fn setting_a_password_creates_a_missing_file_and_refuses_a_broken_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.toml");
+        let hash = auth::hash_password("a new password").unwrap();
+        store_hashed_password(&path, &hash).unwrap();
+        assert!(Config::load(&path).unwrap().credentials().is_ok());
+        let broken = dir.path().join("broken.toml");
+        std::fs::write(&broken, "this is not toml").unwrap();
+        assert!(store_hashed_password(&broken, &hash).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&broken).unwrap(),
+            "this is not toml",
+            "a broken file is left alone"
+        );
     }
 }

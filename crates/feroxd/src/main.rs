@@ -4,7 +4,6 @@ mod api;
 mod auth;
 mod config;
 
-use auth::{PasswordStore, write_private_file};
 use config::{Config, DEFAULT_CONFIG_PATH};
 use feroxd_core::journal::{Journal, Retention};
 use feroxd_sys::blockdev;
@@ -24,14 +23,14 @@ Commands:
   run            Start the web interface
   status         Print what Feroxd sees of this machine as JSON (no server, no login)
   check-path P   Say whether Feroxd would accept to delete, replace or share the place P
-  set-password   Set the administrator password (reads one line on the standard input)
+  set-password   Set the administrator password in the configuration file (reads one line on the
+                 standard input)
   check-config   Read the configuration, report what it means and exit
   --version      Print the version
   --help         Print this help
 
-The configuration file defaults to /etc/feroxd/feroxd.toml; a missing file means the defaults.
-On the first start a random administrator password is created and written to
-<data_dir>/initial-password.txt (readable by root only).";
+The configuration file defaults to /etc/feroxd/config.toml. If it does not exist when the web
+interface starts, it is created with a random administrator password (readable by root only).";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -100,7 +99,6 @@ fn anchors_for(config: &Config, config_path: &Path) -> Vec<Anchor> {
     if let Ok(exe) = std::env::current_exe() {
         anchors.push(Anchor::new(resolve(&exe), "the Feroxd program"));
     }
-    anchors.push(Anchor::new(resolve(&config.data_dir), "the data of Feroxd"));
     anchors.push(Anchor::new(
         resolve(&config.log_dir),
         "the journal of Feroxd",
@@ -109,6 +107,9 @@ fn anchors_for(config: &Config, config_path: &Path) -> Vec<Anchor> {
         resolve(config_path),
         "the configuration of Feroxd",
     ));
+    for file in config.own_files() {
+        anchors.push(Anchor::new(resolve(file), "the certificate of Feroxd"));
+    }
     anchors
 }
 
@@ -169,11 +170,10 @@ fn open_journal(config: &Config) -> Journal {
 }
 
 fn set_password(config_path: &Path) -> ExitCode {
-    let config = match load_config(config_path) {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-    let store = PasswordStore::new(config.data_dir.join("admin.hash"));
+    // The file must be understood before it is modified.
+    if let Err(e) = Config::load(config_path) {
+        return fail(&e.to_string());
+    }
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
         eprint!(
@@ -186,66 +186,70 @@ fn set_password(config_path: &Path) -> ExitCode {
         return fail("cannot read the password");
     }
     let password = line.trim_end_matches(['\r', '\n']);
-    if let Err(e) = store.set_password(password) {
-        return fail(&e.to_string());
-    }
-    // The generated first-start password is obsolete now.
-    let initial = config.data_dir.join("initial-password.txt");
-    if initial.exists() && std::fs::remove_file(&initial).is_err() {
-        eprintln!(
-            "feroxd: could not delete {}; please delete it",
-            initial.display()
-        );
+    let result = auth::check_new_password(password)
+        .and_then(|()| auth::hash_password(password))
+        .map_err(|e| e.to_string())
+        .and_then(|hash| {
+            config::store_hashed_password(config_path, &hash).map_err(|e| e.to_string())
+        });
+    if let Err(e) = result {
+        return fail(&e);
     }
     println!(
-        "administrator password updated ({})",
-        store.path().display()
+        "administrator password updated ({}); restart Feroxd to apply it",
+        config_path.display()
     );
     ExitCode::SUCCESS
 }
 
 fn run(config_path: &Path) -> ExitCode {
+    match config::create_if_missing(config_path) {
+        Ok(Some(_)) => eprintln!(
+            "feroxd: {} did not exist: created it with a random administrator password",
+            config_path.display()
+        ),
+        Ok(None) => {}
+        Err(e) => return fail(&e.to_string()),
+    }
     let config = match load_config(config_path) {
         Ok(c) => c,
         Err(code) => return code,
     };
-    let addr = match config.listen_addr() {
+    let addr = match config.bind_addr() {
         Ok(a) => a,
         Err(e) => return fail(&e.to_string()),
     };
+    let credentials = match config.credentials() {
+        Ok(c) => c,
+        Err(e) => return fail(&e.to_string()),
+    };
+    if config.wants_https() {
+        return fail(
+            "cert and cert_key are set but HTTPS is not available yet: remove them to serve plain HTTP",
+        );
+    }
     let journal = open_journal(&config);
     journal.info(
         "feroxd",
         &format!("starting version {}", env!("CARGO_PKG_VERSION")),
     );
 
-    let store = PasswordStore::new(config.data_dir.join("admin.hash"));
-    match store.ensure_initial() {
-        Ok(Some(password)) => {
-            let file = config.data_dir.join("initial-password.txt");
-            let note = format!(
-                "Initial administrator password of Feroxd (change it with `feroxd set-password`):\n{password}\n"
-            );
-            if let Err(e) = write_private_file(&file, &note) {
-                journal.error("feroxd", &format!("cannot write {}: {e}", file.display()));
-                return fail(
-                    "a first password was created but could not be saved; refusing to start",
-                );
-            }
-            journal.info(
-                "feroxd",
-                &format!("first start: the initial password is in {}", file.display()),
-            );
-            eprintln!(
-                "feroxd: first start: the initial password is in {}",
-                file.display()
-            );
-        }
-        Ok(None) => {}
-        Err(e) => {
-            journal.error("feroxd", &e.to_string());
-            return fail(&e.to_string());
-        }
+    journal.info(
+        "feroxd",
+        &format!(
+            "configuration: {} (login: {})",
+            config_path.display(),
+            credentials.method()
+        ),
+    );
+    if credentials == auth::Credentials::Open {
+        journal.warn(
+            "feroxd",
+            "auth = \"none\": anybody who can reach the interface can use it",
+        );
+        eprintln!(
+            "feroxd: warning: auth = \"none\": anybody who can reach the interface can use it"
+        );
     }
 
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -257,7 +261,7 @@ fn run(config_path: &Path) -> ExitCode {
     };
     let state = api::AppState::new(
         journal.clone(),
-        store,
+        credentials,
         Arc::new(RealFs::new()),
         Duration::from_secs(u64::from(config.session_hours) * 3600),
         anchors_for(&config, config_path),
@@ -313,13 +317,17 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Ok(Command::CheckConfig(path)) => match Config::load(&path) {
-            Ok(config) => {
-                println!("configuration ok ({}):\n{config:#?}", path.display());
-                ExitCode::SUCCESS
+        Ok(Command::CheckConfig(path)) => {
+            let loaded = Config::load(&path).and_then(|c| c.credentials().map(|cr| (c, cr)));
+            match loaded {
+                Ok((config, credentials)) => {
+                    println!("configuration ok ({}):\n{config:#?}", path.display());
+                    println!("login: {}", credentials.method());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => fail(&err.to_string()),
             }
-            Err(err) => fail(&err.to_string()),
-        },
+        }
         Ok(Command::Status(path)) => {
             let config = match load_config(&path) {
                 Ok(c) => c,

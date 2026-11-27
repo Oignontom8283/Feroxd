@@ -6,7 +6,6 @@ use axum::http::Request;
 use feroxd_sys::source::FakeFs;
 use http_body_util::BodyExt;
 use serde_json::Value;
-use std::path::Path;
 use tower::ServiceExt;
 
 const PASSWORD: &str = "a long test password";
@@ -49,14 +48,14 @@ fn reference_nas() -> FakeFs {
         .with("/sys/block/sdc/dev", "8:32\n")
 }
 
-fn state_with(dir: &Path, source: FakeFs, with_password: bool) -> Shared {
-    let store = PasswordStore::new(dir.join("admin.hash"));
-    if with_password {
-        store.set_password(PASSWORD).unwrap();
-    }
+fn password() -> Credentials {
+    Credentials::Password(crate::auth::hash_password(PASSWORD).unwrap())
+}
+
+fn state_with(source: FakeFs, credentials: Credentials) -> Shared {
     AppState::new(
         Journal::memory_only(),
-        store,
+        credentials,
         Arc::new(source),
         Duration::from_secs(3600),
         vec![Anchor::new("/var/lib/feroxd", "the data of Feroxd")],
@@ -99,8 +98,7 @@ async fn logged_in(app: &Router) -> String {
 
 #[tokio::test(flavor = "current_thread")]
 async fn health_is_public() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = router(state_with(dir.path(), reference_nas(), true));
+    let app = router(state_with(reference_nas(), password()));
     let (status, _, body) = send(&app, get("/api/health", None)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"], "ok");
@@ -108,8 +106,7 @@ async fn health_is_public() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn everything_else_needs_a_session() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = router(state_with(dir.path(), reference_nas(), true));
+    let app = router(state_with(reference_nas(), password()));
     for uri in ["/api/summary", "/api/journal", "/api/tasks"] {
         let (status, _, body) = send(&app, get(uri, None)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{uri}");
@@ -125,8 +122,7 @@ async fn everything_else_needs_a_session() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_wrong_password_is_refused_without_a_cookie() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = router(state_with(dir.path(), reference_nas(), true));
+    let app = router(state_with(reference_nas(), password()));
     let (status, headers, _) = send(&app, login_request("not the password")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert!(headers.get("set-cookie").is_none());
@@ -134,8 +130,7 @@ async fn a_wrong_password_is_refused_without_a_cookie() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_good_login_opens_the_summary_and_logout_closes_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = router(state_with(dir.path(), reference_nas(), true));
+    let app = router(state_with(reference_nas(), password()));
     let cookie = logged_in(&app).await;
 
     let (status, headers, body) = send(&app, get("/api/summary", Some(&cookie))).await;
@@ -165,8 +160,7 @@ async fn a_good_login_opens_the_summary_and_logout_closes_it() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_disk_in_use_is_protected_and_the_new_disk_is_not() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = router(state_with(dir.path(), reference_nas(), true));
+    let app = router(state_with(reference_nas(), password()));
     let cookie = logged_in(&app).await;
     let (_, _, body) = send(&app, get("/api/summary", Some(&cookie))).await;
     let disks = body["disks"].as_array().unwrap();
@@ -238,11 +232,10 @@ async fn the_disk_in_use_is_protected_and_the_new_disk_is_not() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn nothing_is_called_free_when_the_mount_table_cannot_be_read() {
-    let dir = tempfile::tempdir().unwrap();
     let source = FakeFs::new()
         .with("/sys/block/sdc/size", "1953525168\n")
         .with("/sys/block/sdc/dev", "8:32\n");
-    let app = router(state_with(dir.path(), source, true));
+    let app = router(state_with(source, password()));
     let cookie = logged_in(&app).await;
     let (status, _, body) = send(&app, get("/api/summary", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
@@ -263,8 +256,7 @@ async fn nothing_is_called_free_when_the_mount_table_cannot_be_read() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn too_many_wrong_passwords_pause_logins_even_for_the_right_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut state = state_with(dir.path(), reference_nas(), true);
+    let mut state = state_with(reference_nas(), password());
     Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(2, Duration::from_secs(60));
     let app = router(state);
     for _ in 0..2 {
@@ -277,18 +269,31 @@ async fn too_many_wrong_passwords_pause_logins_even_for_the_right_one() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn without_a_password_nobody_can_log_in() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = router(state_with(dir.path(), reference_nas(), false));
-    let (status, _, body) = send(&app, login_request("anything")).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(body["error"].as_str().unwrap().contains("set-password"));
+async fn without_authentication_everything_is_open() {
+    let app = router(state_with(reference_nas(), Credentials::Open));
+    let (status, _, body) = send(&app, get("/api/health", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["auth"], "none");
+    for uri in ["/api/summary", "/api/journal", "/api/tasks"] {
+        let (status, _, _) = send(&app, get(uri, None)).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+    }
+    // logging in is harmless and needs no password
+    let (status, headers, _) = send(&app, login_request("")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get("set-cookie").is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn health_tells_how_people_log_in() {
+    let app = router(state_with(reference_nas(), password()));
+    let (_, _, body) = send(&app, get("/api/health", None)).await;
+    assert_eq!(body["auth"], "password");
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_malformed_login_is_a_client_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = router(state_with(dir.path(), reference_nas(), true));
+    let app = router(state_with(reference_nas(), password()));
     let request = Request::builder()
         .method("POST")
         .uri("/api/login")
@@ -301,8 +306,7 @@ async fn a_malformed_login_is_a_client_error() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn tasks_and_journal_are_visible_to_the_administrator() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = state_with(dir.path(), reference_nas(), true);
+    let state = state_with(reference_nas(), password());
     let task = state.tasks.start("Create share Public");
     task.log("writing the configuration");
     task.stop("Samba is a version Feroxd does not know");

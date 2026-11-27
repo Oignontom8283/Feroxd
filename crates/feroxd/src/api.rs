@@ -3,7 +3,7 @@
 //! Everything except `/api/health` and `/api/login` needs a valid session cookie. Answers are JSON.
 //! What cannot be read is reported in a `warnings` list instead of being invented.
 
-use crate::auth::{LoginLimiter, PasswordStore, Sessions, verify_password};
+use crate::auth::{Credentials, LoginLimiter, Sessions, verify_password};
 use axum::Json;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Query, State};
@@ -37,8 +37,8 @@ pub struct AppState {
     pub sessions: Sessions,
     /// Limit on password guessing.
     pub limiter: LoginLimiter,
-    /// The administrator's password hash.
-    pub store: PasswordStore,
+    /// How logins are checked.
+    pub credentials: Credentials,
     /// Where machine state is read from.
     pub source: Arc<dyn Source + Send + Sync>,
     /// When the daemon started.
@@ -56,7 +56,7 @@ impl AppState {
     #[must_use]
     pub fn new(
         journal: Journal,
-        store: PasswordStore,
+        credentials: Credentials,
         source: Arc<dyn Source + Send + Sync>,
         session_ttl: Duration,
         anchors: Vec<Anchor>,
@@ -66,7 +66,7 @@ impl AppState {
             journal,
             sessions: Sessions::new(session_ttl),
             limiter: LoginLimiter::new(5, Duration::from_secs(60)),
-            store,
+            credentials,
             source,
             started: Instant::now(),
             anchors,
@@ -161,6 +161,9 @@ impl FromRequestParts<Shared> for Authed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, ApiError> {
+        if state.credentials == Credentials::Open {
+            return Ok(Self(String::new()));
+        }
         let token =
             cookie_value(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
         if state.sessions.is_valid(&token) {
@@ -175,17 +178,21 @@ impl FromRequestParts<Shared> for Authed {
 struct Health {
     status: &'static str,
     version: &'static str,
+    /// How people log in: `password` or `none`.
+    auth: &'static str,
 }
 
-async fn health() -> Json<Health> {
+async fn health(State(state): State<Shared>) -> Json<Health> {
     Json(Health {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
+        auth: state.credentials.method(),
     })
 }
 
 #[derive(Deserialize)]
 struct LoginBody {
+    #[serde(default)]
     password: String,
 }
 
@@ -204,24 +211,9 @@ async fn login(
         err.retry_after = Some(wait.as_secs() + 1);
         return Err(err);
     }
-    let hash = match state.store.read_hash() {
-        Ok(Some(hash)) => hash,
-        Ok(None) => {
-            state
-                .journal
-                .error("login", "no administrator password is set");
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no password is set; run `feroxd set-password`",
-            ));
-        }
-        Err(e) => {
-            state.journal.error("login", &e.to_string());
-            return Err(ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "the password file cannot be read",
-            ));
-        }
+    let Credentials::Password(hash) = state.credentials.clone() else {
+        // nobody has to log in: there is nothing to check and no session to open
+        return Ok(Json(serde_json::json!({ "ok": true })).into_response());
     };
     let password = body.password;
     let ok = tokio::task::spawn_blocking(move || verify_password(&hash, &password))
