@@ -42,13 +42,13 @@ fn a_user_gets_a_linux_account_that_cannot_log_in_and_a_samba_password() {
         .find(|l| l.starts_with("anna:"))
         .unwrap();
     assert!(
-        line.starts_with("anna:x:20000:20000:Feroxd:") && line.ends_with("nologin"),
+        line.starts_with("anna:x:60514:60514:Feroxd:") && line.ends_with("nologin"),
         "{line}"
     );
     assert!(
         text(&group(f.dir.path()))
             .lines()
-            .any(|l| l.starts_with("anna:x:20000:"))
+            .any(|l| l.starts_with("anna:x:60514:"))
     );
     assert!(text(&samba_db(f.dir.path())).lines().any(|l| l == "anna"));
 
@@ -56,7 +56,7 @@ fn a_user_gets_a_linux_account_that_cannot_log_in_and_a_samba_password() {
     assert_eq!(o.users.len(), 1);
     assert_eq!(
         (o.users[0].name.as_str(), o.users[0].uid, o.users[0].samba),
-        ("anna", 20000, Some(true))
+        ("anna", 60514, Some(true))
     );
     assert!(
         o.groups.is_empty(),
@@ -93,9 +93,9 @@ fn numbers_are_taken_in_the_range_of_feroxd_one_after_the_other() {
     let o = acc.overview().unwrap();
     assert_eq!(
         o.users.iter().map(|u| u.uid).collect::<Vec<_>>(),
-        vec![20000, 20002]
+        vec![60514, 60516]
     );
-    assert_eq!(o.groups[0].gid, 20001);
+    assert_eq!(o.groups[0].gid, 60515);
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn what_a_failed_creation_made_is_undone() {
     assert_eq!(text(&group(f.dir.path())), super::testing::GROUP);
     // and the next one still works with the first number
     acc.add_user("anna", PW, &[], false).unwrap();
-    assert_eq!(acc.overview().unwrap().users[0].uid, 20000);
+    assert_eq!(acc.overview().unwrap().users[0].uid, 60514);
 }
 
 #[test]
@@ -499,4 +499,51 @@ fn access_cannot_be_taken_from_an_account_a_share_names() {
     let e = acc.revoke_access("maman", false).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Conflict);
     assert!(e.message.contains("Photos"), "{e}");
+}
+
+#[test]
+fn an_account_made_by_hand_is_never_taken_for_one_of_feroxd_even_with_a_number_of_its_range() {
+    // a tool such as useradd can hand out any number; what Feroxd made also carries its description
+    let f = fake("4.17.12");
+    let mut users = super::testing::PASSWD.to_owned();
+    users.push_str(&format!(
+        "bob:x:{0}:{0}::/home/bob:/bin/bash\n",
+        ID_START + 6
+    ));
+    std::fs::write(passwd(f.dir.path()), &users).unwrap();
+    let mut groups = super::testing::GROUP.to_owned();
+    groups.push_str(&format!("bob:x:{}:\n", ID_START + 6));
+    std::fs::write(group(f.dir.path()), &groups).unwrap();
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+
+    let o = acc.overview().unwrap();
+    assert!(
+        o.users.is_empty(),
+        "bob is not a user of Feroxd: {:?}",
+        o.users
+    );
+    assert!(o.others.iter().any(|x| x.name == "bob"), "{:?}", o.others);
+    assert_eq!(
+        acc.remove_user("bob", false).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        acc.set_password("bob", PW, false).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        acc.remove_group("bob", false).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert!(
+        f.runner
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("userdel") && !c.starts_with("groupdel"))
+    );
+    // like any person's account, it can be given access, and the number it has is not reused
+    acc.grant_access("bob", PW, false).unwrap();
+    acc.add_user("anna", PW, &[], false).unwrap();
+    assert_eq!(acc.overview().unwrap().users[0].uid, ID_START);
 }

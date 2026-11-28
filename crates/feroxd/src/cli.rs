@@ -1435,19 +1435,19 @@ mod tests {
         let users = vec![
             UserInfo {
                 name: "anna".to_owned(),
-                uid: 20000,
+                uid: 60514,
                 groups: vec!["family".to_owned()],
                 samba: Some(true),
             },
             UserInfo {
                 name: "paul".to_owned(),
-                uid: 20001,
+                uid: 60515,
                 groups: vec![],
                 samba: Some(false),
             },
             UserInfo {
                 name: "zoe".to_owned(),
-                uid: 20002,
+                uid: 60516,
                 groups: vec![],
                 samba: None,
             },
@@ -1476,7 +1476,7 @@ mod tests {
         );
         let groups = vec![GroupInfo {
             name: "family".to_owned(),
-            gid: 20003,
+            gid: 60517,
             members: vec!["anna".to_owned(), "paul".to_owned()],
         }];
         assert!(format_groups(&groups).contains("anna, paul"));

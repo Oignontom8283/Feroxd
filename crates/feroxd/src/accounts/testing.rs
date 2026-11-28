@@ -160,7 +160,9 @@ pub fn fake(version: &str) -> Fake {
                     || l.split(':')
                         .nth(2)
                         .and_then(|g| g.parse::<u32>().ok())
-                        .is_some_and(|g| !(20_000..=29_999).contains(&g))
+                        .is_some_and(|g| {
+                            !(crate::accounts::ID_START..=crate::accounts::ID_END).contains(&g)
+                        })
             });
             for l in &mut groups {
                 let mut f: Vec<String> = l.split(':').map(str::to_owned).collect();

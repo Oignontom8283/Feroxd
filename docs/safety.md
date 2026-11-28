@@ -27,4 +27,4 @@ reasons. The disks page of the web interface shows the same reasons when a disk 
 ## Accounts
 
 Feroxd only ever creates, changes or deletes the users and groups it created itself. They are recognised by their
-numbers (20000 to 29999), so the accounts of the system and the ones you created by hand are never touched.
+numbers (60514 to 61183, above the numbers that `useradd` and `groupadd` give by themselves) and by their description (`Feroxd`), so the accounts of the system and the ones you created by hand are never touched.

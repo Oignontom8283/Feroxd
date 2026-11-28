@@ -19,10 +19,19 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// The first number Feroxd gives to the users and groups it creates.
-pub const ID_START: u32 = 20_000;
+/// The first number Feroxd gives to the users and groups it creates. It is above the highest number that `useradd`
+/// and `groupadd` hand out by themselves (60000, which is "the highest in use plus one"), so an account made by hand
+/// can never get one, and below the ones systemd keeps for dynamic service users (61184 and more).
+pub const ID_START: u32 = 60_514;
 /// The last one.
-pub const ID_END: u32 = 29_999;
+pub const ID_END: u32 = 61_183;
+/// What Feroxd writes in the description of the users it creates. A user is Feroxd's only with both this and a number
+/// of the range.
+pub const COMMENT: &str = "Feroxd";
+
+// Checked when the program is built: above what useradd hands out by itself (UID_MAX is 60000 by default), and below
+// the numbers systemd keeps for dynamic service users.
+const _: () = assert!(ID_START > 60_000 && ID_START < ID_END && ID_END < 61_184);
 /// Where the Linux accounts are.
 pub const DEFAULT_PASSWD: &str = "/etc/passwd";
 /// Where the Linux groups are.
@@ -93,6 +102,7 @@ struct PasswdLine {
     name: String,
     uid: u32,
     gid: u32,
+    comment: String,
     shell: String,
 }
 
@@ -126,6 +136,7 @@ fn parse_passwd(text: &str) -> Result<Vec<PasswdLine>, AccountError> {
                 name: (*name).to_owned(),
                 uid,
                 gid,
+                comment: f.get(4).copied().unwrap_or_default().to_owned(),
                 shell: f.get(6).copied().unwrap_or_default().to_owned(),
             }),
             _ => {
@@ -188,8 +199,13 @@ fn in_range(id: u32) -> bool {
 
 /// The numbers of the accounts that people use. Below 1000 are the administrator and the services of the system;
 /// 65534 and above are placeholders such as `nobody`.
-fn is_regular(id: u32) -> bool {
-    (1000..60_000).contains(&id) && !in_range(id)
+fn is_regular(u: &PasswdLine) -> bool {
+    !owned(u) && ((1000..=60_000).contains(&u.uid) || in_range(u.uid))
+}
+
+/// Made by Feroxd: a number of its range and its description.
+fn owned(u: &PasswdLine) -> bool {
+    in_range(u.uid) && u.comment == COMMENT
 }
 
 fn can_log_in(shell: &str) -> bool {
@@ -300,7 +316,7 @@ impl<'a> Accounts<'a> {
         let private = |g: &GroupLine| passwd.iter().any(|u| u.name == g.name && u.gid == g.gid);
         let mut users: Vec<UserInfo> = passwd
             .iter()
-            .filter(|u| in_range(u.uid))
+            .filter(|u| owned(u))
             .map(|u| UserInfo {
                 name: u.name.clone(),
                 uid: u.uid,
@@ -325,7 +341,7 @@ impl<'a> Accounts<'a> {
         groups.sort_by(|a, b| a.name.cmp(&b.name));
         let mut others: Vec<OtherInfo> = passwd
             .iter()
-            .filter(|u| is_regular(u.uid))
+            .filter(|u| is_regular(u))
             .map(|u| OtherInfo {
                 name: u.name.clone(),
                 uid: u.uid,
@@ -398,7 +414,7 @@ impl<'a> Accounts<'a> {
     /// A managed user, or why it cannot be used.
     fn managed_user(passwd: &[PasswdLine], name: &str) -> Result<PasswdLine, AccountError> {
         match passwd.iter().find(|u| u.name == name) {
-            Some(u) if in_range(u.uid) => Ok(u.clone()),
+            Some(u) if owned(u) => Ok(u.clone()),
             Some(_) => Err(AccountError::new(
                 ErrorKind::Conflict,
                 format!(
@@ -568,11 +584,11 @@ impl<'a> Accounts<'a> {
     /// An account that people use and Feroxd did not create, or why it cannot be given access.
     fn regular_user(passwd: &[PasswdLine], name: &str) -> Result<PasswdLine, AccountError> {
         match passwd.iter().find(|u| u.name == name) {
-            Some(u) if is_regular(u.uid) => Ok(u.clone()),
-            Some(u) if in_range(u.uid) => Err(AccountError::new(
+            Some(u) if owned(u) => Err(AccountError::new(
                 ErrorKind::Conflict,
                 format!("{name} was created by Feroxd: use the commands of the users of Feroxd"),
             )),
+            Some(u) if is_regular(u) => Ok(u.clone()),
             Some(u) if u.uid == 0 => Err(AccountError::new(
                 ErrorKind::Conflict,
                 "root is the administrator of the machine: it never gets a password for the shares, which would open the whole machine to the network",

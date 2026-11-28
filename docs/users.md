@@ -16,7 +16,7 @@ A user made by Feroxd is a Linux account that **cannot log in** (no shell, no ho
 exists only to open shares.
 
 Feroxd only ever creates, changes or deletes the users and groups it created. It recognises them by their numbers
-(20000 to 29999), so the accounts of the system, and the ones you made by hand, are never touched. A share can still
+(60514 to 61183, above the numbers that `useradd` and `groupadd` give by themselves) and by their description (`Feroxd`), so the accounts of the system, and the ones you made by hand, are never touched. A share can still
 name any other account of the machine by its name (`--user maman`), but Feroxd does not manage it.
 
 ## Accounts that already exist
