@@ -4,7 +4,7 @@
 //! Results are printed for people, or as JSON with `--json`. The exit code is 0 on success, 1 when the request
 //! was understood but refused or failed, and 2 when the command line itself is wrong.
 
-use crate::accounts::{Accounts, GroupInfo, UserInfo};
+use crate::accounts::{Accounts, GroupInfo, OtherInfo, UserInfo};
 use crate::config::{self, Config, ConfigError, DEFAULT_CONFIG_PATH};
 use crate::machine::{
     DiskDto, PlaceError, Summary, anchors_for, authorize_place, authorize_share_directory,
@@ -87,8 +87,29 @@ pub enum Command {
 /// What to do with users.
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum UserAction {
-    /// List the users Feroxd created
-    List,
+    /// List the users Feroxd created (with --all, also the other accounts of the machine that people use)
+    List {
+        /// Also list the other accounts, and whether they can open shares
+        #[arg(long)]
+        all: bool,
+    },
+    /// Let an account that already exists on the machine open shares (gives it a Samba password; the account is
+    /// not touched)
+    Grant {
+        /// The account
+        name: String,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Take the Samba password of an account that already exists: it can no longer open shares
+    Revoke {
+        /// The account
+        name: String,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Create a user (the password is asked, or read on the standard input)
     Add {
         /// The name: lowercase letters, digits, - and _
@@ -348,7 +369,13 @@ pub fn main() -> ExitCode {
             ShareAction::Remove { name, confirm } => share_remove(&cli, name, *confirm),
         },
         Command::User { action } => match action {
-            UserAction::List => user_list(&cli),
+            UserAction::List { all } => user_list(&cli, *all),
+            UserAction::Grant { name, confirm } => user_grant(&cli, name, *confirm),
+            UserAction::Revoke { name, confirm } => account_change(
+                &cli,
+                &format!("account {name} can no longer open shares"),
+                |a| a.revoke_access(name, *confirm),
+            ),
             UserAction::Add {
                 name,
                 groups,
@@ -861,10 +888,48 @@ fn format_groups(groups: &[GroupInfo]) -> String {
     out
 }
 
-fn user_list(cli: &Cli) -> ExitCode {
+fn format_others(others: &[OtherInfo]) -> String {
+    use std::fmt::Write;
+    if others.is_empty() {
+        return "no other account\n".to_owned();
+    }
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<20} {:>7}  {:<8} CAN OPEN SHARES",
+        "NAME", "NUMBER", "LOGIN"
+    );
+    for o in others {
+        let samba = match o.samba {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "?",
+        };
+        let _ = writeln!(
+            out,
+            "{:<20} {:>7}  {:<8} {samba}",
+            o.name,
+            o.uid,
+            if o.login { "yes" } else { "no" }
+        );
+    }
+    out
+}
+
+fn user_list(cli: &Cli, all: bool) -> ExitCode {
     let runner = RealRunner::new();
     let samba = Samba::standard(&runner);
     match Accounts::standard(&runner, &samba).overview() {
+        Ok(o) if all && cli.json => {
+            print_json(&serde_json::json!({ "users": o.users, "others": o.others }));
+            ExitCode::SUCCESS
+        }
+        Ok(o) if all => {
+            print!("{}", format_users(&o.users));
+            println!("\nOther accounts of this machine:");
+            print!("{}", format_others(&o.others));
+            ExitCode::SUCCESS
+        }
         Ok(o) => {
             print_tables(cli, &o.users, &format_users(&o.users));
             ExitCode::SUCCESS
@@ -922,6 +987,19 @@ fn user_add(cli: &Cli, name: &str, groups: &[String], confirm: bool) -> ExitCode
     };
     account_change(cli, &format!("user {name} created"), |a| {
         a.add_user(name, &password, groups, confirm)
+    })
+}
+
+fn user_grant(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
+    let password = match crate::prompt::new_password(&format!(
+        "Password of {name} for the shares (at least {} characters): ",
+        auth::MIN_PASSWORD_LEN
+    )) {
+        Ok(p) => p,
+        Err(e) => return report_error(cli, &e),
+    };
+    account_change(cli, &format!("account {name} can now open shares"), |a| {
+        a.grant_access(name, &password, confirm)
     })
 }
 
@@ -1284,6 +1362,22 @@ mod tests {
         );
         assert!(parse(&["group", "leave", "family"]).is_err());
         assert!(parse(&["user", "list"]).is_ok() && parse(&["group", "list"]).is_ok());
+        assert_eq!(
+            parse(&["user", "list", "--all"]).unwrap().command,
+            Command::User {
+                action: UserAction::List { all: true }
+            }
+        );
+        assert_eq!(
+            parse(&["user", "grant", "maman"]).unwrap().command,
+            Command::User {
+                action: UserAction::Grant {
+                    name: "maman".to_owned(),
+                    confirm: false
+                }
+            }
+        );
+        assert!(parse(&["user", "revoke"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--user", "anna", "--all-users"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--read-only", "--read-write"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--guest", "--no-guest"]).is_err());
@@ -1303,23 +1397,57 @@ mod tests {
     }
 
     #[test]
+    fn the_other_accounts_table_says_who_can_open_shares() {
+        let others = vec![
+            OtherInfo {
+                name: "maman".to_owned(),
+                uid: 1000,
+                login: true,
+                samba: Some(true),
+            },
+            OtherInfo {
+                name: "papa".to_owned(),
+                uid: 1001,
+                login: false,
+                samba: Some(false),
+            },
+        ];
+        let text = format_others(&others);
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("maman") && l.contains("yes") && l.ends_with("yes")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("papa") && l.ends_with("no")),
+            "{text}"
+        );
+        assert_eq!(
+            format_others(&[]),
+            "no other account
+"
+        );
+    }
+
+    #[test]
     fn the_account_tables_say_who_is_in_what() {
         let users = vec![
             UserInfo {
                 name: "anna".to_owned(),
-                uid: 20000,
+                uid: 60514,
                 groups: vec!["family".to_owned()],
                 samba: Some(true),
             },
             UserInfo {
                 name: "paul".to_owned(),
-                uid: 20001,
+                uid: 60515,
                 groups: vec![],
                 samba: Some(false),
             },
             UserInfo {
                 name: "zoe".to_owned(),
-                uid: 20002,
+                uid: 60516,
                 groups: vec![],
                 samba: None,
             },
@@ -1348,7 +1476,7 @@ mod tests {
         );
         let groups = vec![GroupInfo {
             name: "family".to_owned(),
-            gid: 20003,
+            gid: 60517,
             members: vec!["anna".to_owned(), "paul".to_owned()],
         }];
         assert!(format_groups(&groups).contains("anna, paul"));

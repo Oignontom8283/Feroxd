@@ -1119,3 +1119,58 @@ async fn who_can_use_a_share_can_be_changed_and_blocks_the_removal_of_its_users(
         "a share of smb.conf"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_existing_account_can_be_given_access_through_the_api() {
+    let (app, _, _dir) = accounts_app();
+    let cookie = logged_in(&app).await;
+    let (_, _, overview) = send(&app, get("/api/accounts", Some(&cookie))).await;
+    assert_eq!(overview["others"][0]["name"], "maman");
+    assert_eq!(overview["others"][0]["samba"], false);
+
+    let grant = |name: &str| {
+        post_json(
+            &format!("/api/others/{name}/access"),
+            &cookie,
+            serde_json::json!({ "password": "a good password" }),
+        )
+    };
+    assert_eq!(send(&app, grant("maman")).await.0, StatusCode::OK);
+    let (_, _, overview) = send(&app, get("/api/accounts", Some(&cookie))).await;
+    assert_eq!(overview["others"][0]["samba"], true);
+    assert_eq!(send(&app, grant("root")).await.0, StatusCode::CONFLICT);
+    assert_eq!(send(&app, grant("ghost")).await.0, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        send(
+            &app,
+            request("DELETE", "/api/others/maman/access", Some(&cookie), None)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &app,
+            request("DELETE", "/api/others/maman/access", Some(&cookie), None)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &app,
+            request(
+                "POST",
+                "/api/others/maman/access",
+                None,
+                Some(serde_json::json!({ "password": "a good password" }))
+            )
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+}

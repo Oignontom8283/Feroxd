@@ -141,6 +141,7 @@ export function accessPicker(accounts, selected, labels) {
   };
   const rows = [
     ...((accounts && accounts.users) || []).map((u) => add(u.name, u.name)),
+    ...((accounts && accounts.others) || []).filter((o) => o.samba).map((o) => add(o.name, o.name)),
     ...((accounts && accounts.groups) || []).map((g) => add(`@${g.name}`, `@${g.name}`)),
   ];
   const others = selected.filter((n) => !known.has(n));

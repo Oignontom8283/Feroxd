@@ -146,6 +146,12 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/api/users/{name}", delete(user_remove))
         .route(
+            "/api/others/{name}/access",
+            post(other_grant)
+                .delete(other_revoke)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/users/{name}/password",
             post(user_password).layer(DefaultBodyLimit::max(4096)),
         )
@@ -818,6 +824,29 @@ async fn user_password(
         a.set_password(&name, &b.password, b.confirm)
     })
     .await
+}
+
+async fn other_grant(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Path(name): Path<String>,
+    Json(b): Json<PasswordOfBody>,
+) -> Result<Json<Changed>, ApiError> {
+    let done = format!("account {name} can now open shares");
+    account_change(state, done, move |a| {
+        a.grant_access(&name, &b.password, b.confirm)
+    })
+    .await
+}
+
+async fn other_revoke(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Path(name): Path<String>,
+    Query(q): Query<ConfirmQuery>,
+) -> Result<Json<Changed>, ApiError> {
+    let done = format!("account {name} can no longer open shares");
+    account_change(state, done, move |a| a.revoke_access(&name, q.confirm)).await
 }
 
 async fn user_remove(

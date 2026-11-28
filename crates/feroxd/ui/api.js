@@ -52,6 +52,10 @@ export const api = {
   addUser: (body) => request("POST", "/api/users", body),
   setUserPassword: (name, password, confirm) =>
     request("POST", `/api/users/${encodeURIComponent(name)}/password`, { password, confirm }),
+  grantAccess: (name, password, confirm) =>
+    request("POST", `/api/others/${encodeURIComponent(name)}/access`, { password, confirm }),
+  revokeAccess: (name, confirm) =>
+    request("DELETE", `/api/others/${encodeURIComponent(name)}/access?confirm=${confirm ? "true" : "false"}`),
   removeUser: (name, confirm) => request("DELETE", `/api/users/${encodeURIComponent(name)}?confirm=${confirm ? "true" : "false"}`),
   addGroup: (name, confirm) => request("POST", "/api/groups", { name, confirm }),
   removeGroup: (name, confirm) => request("DELETE", `/api/groups/${encodeURIComponent(name)}?confirm=${confirm ? "true" : "false"}`),
