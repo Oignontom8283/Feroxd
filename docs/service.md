@@ -8,8 +8,9 @@ memory, the tasks and their lines, the logins.
 ## What protects it
 
 - It uses a single thread, plus at most four more while something blocks (a command, a password hash).
-- At most 128 connections are served at once, and no more than 16 from the same address; a connection that does
-  nothing for a minute is closed. A machine that opens connections and says nothing cannot starve the others.
+- At most 256 connections are served at once, and no more than 64 from the same address (a browser with several tabs
+  opens a few dozen); a connection that does
+  nothing for 30 seconds is closed. A machine that opens connections and says nothing cannot starve the others.
 - Every command it runs has a time limit, and updates and disk operations run apart, as tasks, so the interface keeps
   answering while they work.
 - The journal is kept within `log_retention_days` and `log_max_megabytes`.
