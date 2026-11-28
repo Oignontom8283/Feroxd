@@ -237,6 +237,25 @@ pub enum DiskAction {
         #[arg(long, value_name = "NAME")]
         confirm: String,
     },
+    /// Add a partition in the unallocated space of a disk, without touching the partitions that exist
+    AddPartition {
+        /// The disk (sdc), which may carry the system
+        disk: String,
+        /// The size in MiB, or `rest` for all of the room
+        #[arg(long, value_name = "MIB|rest", default_value = "rest")]
+        size: String,
+        /// The first sector of the room to use (see `feroxd disks`); by default the first room that is big enough
+        #[arg(long, value_name = "SECTOR")]
+        at: Option<u64>,
+    },
+    /// Delete one partition that nothing uses (the others are not touched)
+    DeletePartition {
+        /// The partition (sdc2)
+        partition: String,
+        /// Type the name of the partition to confirm that it is deleted
+        #[arg(long, value_name = "NAME")]
+        confirm: String,
+    },
     /// Make an ext4 file system on a disk or partition, erasing it
     Format {
         /// The disk or partition (sdc1)
@@ -274,6 +293,14 @@ pub enum RaidAction {
         /// The disk or partition
         device: String,
         /// Type the name of the device to confirm that it is erased
+        #[arg(long, value_name = "NAME")]
+        confirm: String,
+    },
+    /// Take an array apart: stop it and erase the RAID signature of its members, which are free again
+    Dissolve {
+        /// The array
+        array: String,
+        /// Type the name of the array to confirm that what it holds is lost
         #[arg(long, value_name = "NAME")]
         confirm: String,
     },
@@ -528,6 +555,12 @@ pub fn main() -> ExitCode {
                 parts,
                 confirm,
             } => disk_partition(&cli, disk, parts, confirm),
+            DiskAction::AddPartition { disk, size, at } => {
+                disk_add_partition(&cli, disk, size, *at)
+            }
+            DiskAction::DeletePartition { partition, confirm } => {
+                partition_delete(&cli, partition, confirm)
+            }
             DiskAction::Format {
                 device,
                 label,
@@ -558,6 +591,7 @@ pub fn main() -> ExitCode {
                 confirm,
                 |s, free, t| s.raid_add(array, free, t),
             ),
+            RaidAction::Dissolve { array, confirm } => raid_dissolve(&cli, array, confirm),
             RaidAction::Stop { array } => storage_command(
                 &cli,
                 &format!("Stop RAID {array}"),
@@ -821,6 +855,16 @@ fn format_disks(disks: &[DiskDto]) -> String {
                 "part",
                 human_size(p.size_sectors.saturating_mul(512)),
                 p.mounted_at.join(" ")
+            );
+        }
+        for r in &d.free_regions {
+            let _ = writeln!(
+                out,
+                "  {:<10} {:<8} {:>10}  unallocated, starts at sector {}",
+                "(room)",
+                "free",
+                human_size(r.size_sectors.saturating_mul(512)),
+                r.start_sector
             );
         }
     }
@@ -1263,7 +1307,8 @@ fn run_task(
     let registry = feroxd_core::tasks::TaskRegistry::new(journal);
     let task = registry.start(title);
     let runner = RealRunner::new();
-    let storage = crate::storage::Storage::standard(&runner);
+    let storage = crate::storage::Storage::standard(&runner)
+        .with_backups(config.state_dir.join("partition-backups"));
     let result = work(&storage, &task);
     let lines = registry
         .list()
@@ -1351,6 +1396,87 @@ fn disk_partition(cli: &Cli, disk: &str, parts: &[String], confirm: &str) -> Exi
         confirm,
         |s, free, t| s.partition(free, &specs, t),
     )
+}
+
+fn disk_add_partition(cli: &Cli, disk: &str, size: &str, at: Option<u64>) -> ExitCode {
+    let size_mib = match size {
+        "rest" => None,
+        n => match n.parse::<u64>() {
+            Ok(mib) if mib > 0 => Some(mib),
+            _ => return report_error(cli, &format!("{n:?} is not a size in MiB (or `rest`)")),
+        },
+    };
+    let summary = match summary_of(cli) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let start = match at {
+        Some(start) => start,
+        None => {
+            let wanted = size_mib.map_or(0, |m| m.saturating_mul(crate::machine::ALIGN_SECTORS));
+            match summary
+                .disks
+                .iter()
+                .find(|d| d.name == disk)
+                .and_then(|d| d.free_regions.iter().find(|r| r.size_sectors >= wanted))
+            {
+                Some(r) => r.start_sector,
+                None => {
+                    return report_error(
+                        cli,
+                        &format!(
+                            "there is no unallocated space on {disk} that is big enough (see `feroxd disks`)"
+                        ),
+                    );
+                }
+            }
+        }
+    };
+    let room = match crate::storage::free_room(&summary, disk, start) {
+        Ok(r) => r,
+        Err(e) => return report_error(cli, &e.message),
+    };
+    run_task(cli, &format!("Add a partition to {disk}"), |s, t| {
+        s.add_partition(&room, size_mib, t)
+    })
+}
+
+fn partition_delete(cli: &Cli, name: &str, confirm: &str) -> ExitCode {
+    if let Err(m) = checked_confirmation(confirm, name) {
+        return report_error(cli, &m);
+    }
+    let summary = match summary_of(cli) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let partition = match crate::storage::free_partition(&summary, name) {
+        Ok(p) => p,
+        Err(e) => return report_error(cli, &e.message),
+    };
+    run_task(cli, &format!("Delete {name}"), |s, t| {
+        s.delete_partition(&partition, t)
+    })
+}
+
+fn raid_dissolve(cli: &Cli, array: &str, confirm: &str) -> ExitCode {
+    if let Err(m) = checked_confirmation(confirm, array) {
+        return report_error(cli, &m);
+    }
+    let summary = match summary_of(cli) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let Some(found) = summary.raids.iter().find(|r| r.name == array) else {
+        return report_error(cli, &format!("there is no array named {array:?}"));
+    };
+    let members: Vec<String> = found.members.iter().map(|m| m.device.clone()).collect();
+    let device = match crate::storage::free_device(&summary, array) {
+        Ok(f) => f,
+        Err(e) => return report_error(cli, &e.message),
+    };
+    run_task(cli, &format!("Take {array} apart"), |s, t| {
+        s.raid_dissolve(&device, &members, t)
+    })
 }
 
 fn raid_create(cli: &Cli, name: &str, level: &str, devices: &[String], confirm: &str) -> ExitCode {
@@ -2282,6 +2408,8 @@ mod tests {
                     protected: true,
                     protected_reasons: vec!["mounted at /srv".to_owned()],
                 }],
+                free_regions: vec![],
+                add_partition_blocked: None,
             },
             DiskDto {
                 name: "sdc".to_owned(),
@@ -2295,6 +2423,8 @@ mod tests {
                 mounted_at: vec![],
                 held_by: vec![],
                 partitions: vec![],
+                free_regions: vec![],
+                add_partition_blocked: None,
             },
         ]
     }

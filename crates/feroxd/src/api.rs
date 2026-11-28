@@ -200,6 +200,18 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/api/raid/{name}/stop", post(raid_stop))
         .route(
+            "/api/raid/{name}/dissolve",
+            post(raid_dissolve).layer(DefaultBodyLimit::max(limit)),
+        )
+        .route(
+            "/api/disks/{name}/partitions",
+            post(partition_add).layer(DefaultBodyLimit::max(limit)),
+        )
+        .route(
+            "/api/partitions/{name}/delete",
+            post(partition_delete).layer(DefaultBodyLimit::max(limit)),
+        )
+        .route(
             "/api/volumes",
             get(volumes_list)
                 .post(volume_create)
@@ -1001,7 +1013,8 @@ fn start_storage_task(
             shared.fstab.clone(),
             shared.volumes_dir.clone(),
             shared.storage_settle,
-        );
+        )
+        .with_backups(shared.state_dir.join("partition-backups"));
         match work(&storage, &task) {
             Ok(()) => task.succeed(),
             Err(e) => {
@@ -1180,6 +1193,94 @@ async fn raid_stop(
             &who,
             format!("Stop RAID {array}"),
             move |s, t| s.raid_stop(&device, t),
+        ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddPartitionBody {
+    /// The first sector of the unallocated space, as the summary gave it.
+    start_sector: u64,
+    /// The size in MiB; missing takes all of the room.
+    size_mib: Option<u64>,
+}
+
+/// Adds a partition in unallocated space of a disk that may carry the system: nothing that exists is touched.
+async fn partition_add(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<AddPartitionBody>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "disks.manage")?;
+    blocking(move || {
+        let room = crate::storage::free_room(&fresh_summary(&state), &name, body.start_sector)
+            .map_err(storage_error)?;
+        let size = body.size_mib;
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Add a partition to {name}"),
+            move |s, t| s.add_partition(&room, size, t),
+        ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmBody {
+    confirm: String,
+}
+
+/// Deletes one partition (nothing else on the disk is touched).
+async fn partition_delete(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "disks.manage")?;
+    blocking(move || {
+        confirmed(&body.confirm, &name)?;
+        let partition =
+            crate::storage::free_partition(&fresh_summary(&state), &name).map_err(storage_error)?;
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Delete {name}"),
+            move |s, t| s.delete_partition(&partition, t),
+        ))
+    })
+    .await
+}
+
+/// Takes an array apart: it is stopped and its members lose their RAID signature, so they are free again.
+async fn raid_dissolve(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(array): Path<String>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "raid.manage")?;
+    blocking(move || {
+        confirmed(&body.confirm, &array)?;
+        let summary = fresh_summary(&state);
+        let Some(found) = summary.raids.iter().find(|r| r.name == array) else {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("there is no array named {array:?}"),
+            ));
+        };
+        let members: Vec<String> = found.members.iter().map(|m| m.device.clone()).collect();
+        let device = crate::storage::free_device(&summary, &array).map_err(storage_error)?;
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Take {array} apart"),
+            move |s, t| s.raid_dissolve(&device, &members, t),
         ))
     })
     .await
