@@ -16,6 +16,7 @@ workspace = true
 testing = []
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }

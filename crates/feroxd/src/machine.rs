@@ -87,6 +87,8 @@ pub struct Summary {
     pub memory: Option<MemoryDto>,
     /// The mounted file systems that hold files, with their room.
     pub volumes: Vec<VolumeDto>,
+    /// The RAID arrays, with what they are doing now.
+    pub raids: Vec<feroxd_sys::raid::Array>,
     /// The places Feroxd will never delete, replace or share.
     pub protected_places: Vec<PlaceDto>,
     pub disks: Vec<DiskDto>,
@@ -259,6 +261,7 @@ pub fn collect_summary(
         load,
         memory,
         volumes,
+        raids: feroxd_sys::raid::read_arrays(src),
         protected_places: anchors
             .iter()
             .map(|a| PlaceDto {

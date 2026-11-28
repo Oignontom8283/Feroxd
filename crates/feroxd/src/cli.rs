@@ -1809,6 +1809,7 @@ mod tests {
                 used_bytes: 250 * 1024 * 1024,
                 available_bytes: 750 * 1024 * 1024,
             }],
+            raids: vec![],
             protected_places: vec![PlaceDto {
                 path: "/".to_owned(),
                 reason: "the running system".to_owned(),
@@ -1834,6 +1835,7 @@ mod tests {
             load: None,
             memory: None,
             volumes: vec![],
+            raids: vec![],
             protected_places: vec![],
             disks: vec![],
             warnings: vec![],

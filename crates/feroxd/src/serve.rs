@@ -99,7 +99,15 @@ pub fn run(config_path: &Path) -> ExitCode {
         Duration::from_secs(u64::from(config.session_hours) * 3600),
         anchors_for(&config, config_path),
     );
+    let sampled = state.clone();
     let result = runtime.block_on(async {
+        // a point of the history every few seconds, for as long as the service runs
+        tokio::spawn(async move {
+            loop {
+                sampled.metrics.sample(sampled.source.as_ref());
+                tokio::time::sleep(crate::metrics::INTERVAL).await;
+            }
+        });
         let listener = tokio::net::TcpListener::bind(addr).await?;
         journal.info("web", &format!("listening on http://{addr}"));
         axum::serve(listener, api::router(state))

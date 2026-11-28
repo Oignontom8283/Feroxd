@@ -51,6 +51,8 @@ pub struct AppState {
     config_path: PathBuf,
     /// The users of the interface and their permissions.
     pub webusers: WebUsers,
+    /// The history of the processor and the memory.
+    pub metrics: crate::metrics::Metrics,
     /// Where machine state is read from.
     pub source: Arc<dyn Source + Send + Sync>,
     /// Runs the programs of the system (Samba...).
@@ -114,6 +116,7 @@ impl AppState {
             credentials: RwLock::new(credentials),
             settings,
             webusers: WebUsers::new(WebUsers::beside(&config_path)),
+            metrics: crate::metrics::Metrics::new(),
             config_path,
             source,
             runner,
@@ -146,6 +149,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/permissions", get(permission_catalog))
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
+        .route("/api/metrics", get(metrics))
         .route("/api/tasks", get(tasks))
         .route("/api/settings", get(settings))
         .route("/api/samba", get(samba_overview))
@@ -486,6 +490,40 @@ async fn summary(State(state): State<Shared>, who: Authed) -> Result<Json<Summar
     }
     drop(last);
     Ok(Json(result))
+}
+
+#[derive(Serialize)]
+struct MetricsView {
+    #[serde(flatten)]
+    history: crate::metrics::Snapshot,
+    temperatures: Vec<feroxd_sys::sensors::Temperature>,
+    fans: Vec<feroxd_sys::sensors::Fan>,
+    /// The last warning or error of the journal, if there is one.
+    last_alert: Option<JournalRow>,
+}
+
+/// What the home page draws: the history, the sensors now, and the last thing that went wrong.
+async fn metrics(State(state): State<Shared>, who: Authed) -> Result<Json<MetricsView>, ApiError> {
+    who.require(&state, "home.view")?;
+    let sensors = feroxd_sys::sensors::read_sensors(state.source.as_ref());
+    let last_alert = state
+        .journal
+        .recent(MAX_JOURNAL_ROWS)
+        .into_iter()
+        .rev()
+        .find(|e| matches!(e.level.as_str(), "WARN" | "ERROR"))
+        .map(|e| JournalRow {
+            time: e.timestamp,
+            level: e.level.as_str(),
+            source: e.source,
+            message: e.message,
+        });
+    Ok(Json(MetricsView {
+        history: state.metrics.snapshot(),
+        temperatures: sensors.temperatures,
+        fans: sensors.fans,
+        last_alert,
+    }))
 }
 
 #[derive(Deserialize)]

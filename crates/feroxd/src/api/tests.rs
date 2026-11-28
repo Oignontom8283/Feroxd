@@ -1513,3 +1513,77 @@ async fn a_user_taken_out_of_the_file_by_another_program_is_logged_out() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+// ------------------------------------------------------------------------------------------ monitoring
+
+fn nas_with_sensors_and_raid() -> FakeFs {
+    reference_nas()
+        .with("/sys/class/hwmon/hwmon0/name", "adt7475\n")
+        .with("/sys/class/hwmon/hwmon0/temp1_input", "41500\n")
+        .with("/sys/class/hwmon/hwmon0/fan1_input", "2310\n")
+        .with("/sys/block/md0/md/level", "raid1\n")
+        .with("/sys/block/md0/md/array_state", "active\n")
+        .with("/sys/block/md0/md/raid_disks", "2\n")
+        .with("/sys/block/md0/md/degraded", "1\n")
+        .with("/sys/block/md0/md/sync_action", "recover\n")
+        .with("/sys/block/md0/md/sync_completed", "1000 / 4000\n")
+        .with("/sys/block/md0/md/sync_speed", "40000\n")
+        .with("/sys/block/md0/md/dev-sda3/slot", "0\n")
+        .with("/sys/block/md0/md/dev-sda3/state", "in_sync\n")
+        .with("/sys/block/md0/md/dev-sdb3/state", "spare\n")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_summary_shows_what_the_raid_is_doing_now() {
+    let app = router(state_with(nas_with_sensors_and_raid(), password()));
+    let cookie = logged_in(&app).await;
+    let (_, _, body) = send(&app, get("/api/summary", Some(&cookie))).await;
+    let raid = &body["raids"][0];
+    assert_eq!(raid["name"], "md0");
+    assert_eq!(raid["level"], "raid1");
+    assert_eq!(raid["degraded"], 1);
+    assert_eq!(raid["activity"]["action"], "recover");
+    assert_eq!(raid["activity"]["percent"], 25.0);
+    assert_eq!(raid["members"][0]["device"], "sda3");
+    assert_eq!(raid["members"][1]["state"], "spare");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_home_page_gets_its_history_sensors_and_last_alert() {
+    let state = state_with(nas_with_sensors_and_raid(), password());
+    let app = router(state.clone());
+    assert_eq!(
+        send(&app, get("/api/metrics", None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let cookie = logged_in(&app).await;
+    state.metrics.sample(state.source.as_ref());
+    state.journal.info("test", "nothing wrong");
+    state.journal.warn("samba", "something odd");
+    state.journal.info("test", "fine again");
+    let (status, _, body) = send(&app, get("/api/metrics", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["interval_seconds"], 5);
+    assert_eq!(body["memory"].as_array().unwrap().len(), 1);
+    assert_eq!(body["temperatures"][0]["celsius"], 41.5);
+    assert_eq!(body["fans"][0]["rpm"], 2310);
+    assert_eq!(body["last_alert"]["level"], "WARN");
+    assert_eq!(body["last_alert"]["message"], "something odd");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_metrics_need_a_permission() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    assert_eq!(
+        send(&app, get("/api/metrics", Some(&anna))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        give(&app, &admin, "anna", &["home.view"]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, get("/api/metrics", Some(&anna))).await.0,
+        StatusCode::OK
+    );
+}
