@@ -8,6 +8,7 @@ mod cli;
 mod config;
 mod fsutil;
 mod machine;
+mod prompt;
 mod samba;
 mod serve;
 mod ui;
