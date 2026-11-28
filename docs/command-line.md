@@ -8,7 +8,10 @@ feroxd [--config FILE] [--json] COMMAND
 ```
 
 - `--config FILE` (or the `FEROXD_CONFIG` environment variable) chooses the [configuration file](configuration.md).
-  The default is `/etc/feroxd/config.toml`. The file can only be read by `root`, so run the commands as `root`.
+  The default is `/etc/feroxd/config.toml`.
+- Every command must be run as `root` (`sudo feroxd ...`): Feroxd changes disks, shares and accounts, and its
+  configuration can only be read by `root`. Any other user is refused, whatever the command. Only `--help` and
+  `--version` work for everybody.
 - `--json` prints the result as JSON instead of text, for scripts. It can be given before or after the command.
 - The exit code is `0` when it worked, `1` when the request was refused or failed, and `2` when the command line
   is wrong.

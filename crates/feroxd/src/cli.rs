@@ -259,9 +259,34 @@ pub fn fail(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The number of the user the program runs as. Without a Unix system (only to develop on another one) it is root.
+fn effective_user() -> u32 {
+    #[cfg(unix)]
+    {
+        rustix::process::geteuid().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Feroxd changes disks, shares and accounts, and reads a configuration only root can read: its commands are for the
+/// administrator of the machine and nobody else.
+fn check_root(user: u32) -> Result<(), String> {
+    if user == 0 {
+        Ok(())
+    } else {
+        Err("this command must be run as root (for example: sudo feroxd ...)".to_owned())
+    }
+}
+
 /// Reads the arguments, runs the command and returns the exit code.
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Err(message) = check_root(effective_user()) {
+        return report_error(&cli, &message);
+    }
     match &cli.command {
         Command::Run => serve::run(&cli.config),
         Command::Status => status(&cli),
@@ -1332,6 +1357,15 @@ mod tests {
             "no group
 "
         );
+    }
+
+    #[test]
+    fn only_root_may_run_the_commands() {
+        assert!(check_root(0).is_ok());
+        for user in [1, 33, 1000, 20_000] {
+            let e = check_root(user).unwrap_err();
+            assert!(e.contains("root") && e.contains("sudo"), "{e}");
+        }
     }
 
     #[test]
