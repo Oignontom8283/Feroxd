@@ -30,7 +30,10 @@ feroxd [--config FILE] [--json] COMMAND
 | `samba enable` | Prepares Samba once: `smb.conf` includes the file of the shares Feroxd manages. |
 | `share list` | The shares Samba serves; the ones created by Feroxd are marked. |
 | `share add NAME PATH` | Shares a directory. |
+| `share set NAME` | Changes who can use a share, its description or its mode. |
 | `share remove NAME` | Stops sharing a directory that Feroxd shared. |
+| `user list`, `user add`, `user passwd`, `user remove` | The users of the shares: see [users.md](users.md). |
+| `group list`, `group add`, `group remove`, `group join`, `group leave` | The groups of users. |
 
 The shares are described in [shares.md](shares.md).
 

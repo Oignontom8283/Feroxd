@@ -24,6 +24,9 @@ argon2 = { version = "0.5", default-features = false, features = ["alloc", "pass
 getrandom = "0.3"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "env"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "termios"] }
+
 [dev-dependencies]
 feroxd-sys = { path = "../feroxd-sys", features = ["testing"] }
 tempfile = "3"

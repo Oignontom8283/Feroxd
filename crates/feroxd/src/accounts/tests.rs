@@ -1,0 +1,380 @@
+#![allow(clippy::unwrap_used)]
+
+use super::testing::{Fake, fake, group, passwd, samba_db};
+use super::*;
+use crate::samba::testing::{include_in, main_in, samba_runner};
+use crate::samba::{NewShare, Samba};
+use feroxd_sys::guard::{Anchor, Guard};
+use feroxd_sys::mounts::parse_mountinfo;
+
+fn samba_of(f: &Fake) -> Samba<'_> {
+    Samba::new(&f.runner, main_in(f.dir.path()), include_in(f.dir.path()))
+}
+
+fn accounts<'a>(f: &'a Fake, samba: &'a Samba<'a>) -> Accounts<'a> {
+    Accounts::new(&f.runner, samba, passwd(f.dir.path()), group(f.dir.path()))
+}
+
+fn text(path: &std::path::Path) -> String {
+    std::fs::read_to_string(path).unwrap()
+}
+
+const PW: &str = "a good password";
+
+#[test]
+fn nothing_is_listed_at_first_and_the_system_accounts_never_are() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let o = accounts(&f, &samba).overview().unwrap();
+    assert!(o.users.is_empty() && o.groups.is_empty(), "{o:?}");
+}
+
+#[test]
+fn a_user_gets_a_linux_account_that_cannot_log_in_and_a_samba_password() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    acc.add_user("anna", PW, &[], false).unwrap();
+
+    let passwd_text = text(&passwd(f.dir.path()));
+    let line = passwd_text
+        .lines()
+        .find(|l| l.starts_with("anna:"))
+        .unwrap();
+    assert!(
+        line.starts_with("anna:x:20000:20000:Feroxd:") && line.ends_with("nologin"),
+        "{line}"
+    );
+    assert!(
+        text(&group(f.dir.path()))
+            .lines()
+            .any(|l| l.starts_with("anna:x:20000:"))
+    );
+    assert!(text(&samba_db(f.dir.path())).lines().any(|l| l == "anna"));
+
+    let o = acc.overview().unwrap();
+    assert_eq!(o.users.len(), 1);
+    assert_eq!(
+        (o.users[0].name.as_str(), o.users[0].uid, o.users[0].samba),
+        ("anna", 20000, Some(true))
+    );
+    assert!(
+        o.groups.is_empty(),
+        "the private group of a user is not a group to manage"
+    );
+}
+
+#[test]
+fn the_password_goes_to_the_standard_input_and_never_to_the_arguments() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    accounts(&f, &samba)
+        .add_user("anna", PW, &[], false)
+        .unwrap();
+    assert!(
+        f.runner.calls().iter().all(|c| !c.contains(PW)),
+        "{:?}",
+        f.runner.calls()
+    );
+    let inputs = f.runner.inputs();
+    assert_eq!(inputs.len(), 1, "{inputs:?}");
+    assert!(inputs[0].0.starts_with("smbpasswd -a -s anna"));
+    assert_eq!(inputs[0].1, format!("{PW}\n{PW}\n"));
+}
+
+#[test]
+fn numbers_are_taken_in_the_range_of_feroxd_one_after_the_other() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    acc.add_user("anna", PW, &[], false).unwrap();
+    acc.add_group("family", false).unwrap();
+    acc.add_user("paul", PW, &[], false).unwrap();
+    let o = acc.overview().unwrap();
+    assert_eq!(
+        o.users.iter().map(|u| u.uid).collect::<Vec<_>>(),
+        vec![20000, 20002]
+    );
+    assert_eq!(o.groups[0].gid, 20001);
+}
+
+#[test]
+fn names_and_passwords_are_checked_before_anything_happens() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    let too_long = "a".repeat(33);
+    for bad in [
+        "", "Anna", "a b", "1abc", "-abc", "a.b", "a/b", "a:b", &too_long,
+    ] {
+        assert_eq!(
+            acc.add_user(bad, PW, &[], false).unwrap_err().kind,
+            ErrorKind::Invalid,
+            "{bad:?}"
+        );
+    }
+    assert_eq!(
+        acc.add_user("anna", "short", &[], false).unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+    // a name used by the system, as a user or as a group
+    for taken in ["root", "maman", "staff", "users"] {
+        assert_eq!(
+            acc.add_user(taken, PW, &[], false).unwrap_err().kind,
+            ErrorKind::Conflict,
+            "{taken}"
+        );
+        assert_eq!(
+            acc.add_group(taken, false).unwrap_err().kind,
+            ErrorKind::Conflict,
+            "{taken}"
+        );
+    }
+    assert_eq!(text(&passwd(f.dir.path())), super::testing::PASSWD);
+    assert_eq!(text(&group(f.dir.path())), super::testing::GROUP);
+    assert!(
+        f.runner
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("useradd") && !c.starts_with("groupadd"))
+    );
+}
+
+#[test]
+fn users_belong_to_groups_and_groups_list_their_members() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    acc.add_group("family", false).unwrap();
+    acc.add_user("anna", PW, &["family".to_owned()], false)
+        .unwrap();
+    acc.add_user("paul", PW, &[], false).unwrap();
+    acc.set_member("family", "paul", true, false).unwrap();
+    acc.set_member("family", "paul", true, false).unwrap();
+    let o = acc.overview().unwrap();
+    assert_eq!(o.groups.len(), 1);
+    assert_eq!(o.groups[0].members, vec!["anna", "paul"]);
+    assert_eq!(o.users[0].groups, vec!["family"]);
+    acc.set_member("family", "anna", false, false).unwrap();
+    assert_eq!(acc.overview().unwrap().groups[0].members, vec!["paul"]);
+    assert_eq!(
+        acc.overview().unwrap().users[0].groups,
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_group_that_does_not_exist_stops_the_creation() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let e = accounts(&f, &samba)
+        .add_user("anna", PW, &["nothing".to_owned()], false)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound);
+    assert_eq!(text(&passwd(f.dir.path())), super::testing::PASSWD);
+}
+
+#[test]
+fn what_a_failed_creation_made_is_undone() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    // Samba refuses the password after the Linux account exists
+    let e = acc.add_user("failsmb", PW, &[], false).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Failed);
+    assert!(e.message.contains("nothing was created"), "{e}");
+    assert_eq!(text(&passwd(f.dir.path())), super::testing::PASSWD);
+    assert_eq!(text(&group(f.dir.path())), super::testing::GROUP);
+    assert_eq!(text(&samba_db(f.dir.path())).trim(), "");
+    // useradd itself refuses after the group exists
+    assert!(acc.add_user("failadd", PW, &[], false).is_err());
+    assert_eq!(text(&group(f.dir.path())), super::testing::GROUP);
+    // and the next one still works with the first number
+    acc.add_user("anna", PW, &[], false).unwrap();
+    assert_eq!(acc.overview().unwrap().users[0].uid, 20000);
+}
+
+#[test]
+fn the_password_of_a_user_can_be_changed_but_not_the_one_of_a_system_user() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    acc.add_user("anna", PW, &[], false).unwrap();
+    acc.set_password("anna", "another password", false).unwrap();
+    assert!(
+        f.runner
+            .inputs()
+            .iter()
+            .any(|(_, i)| i == "another password\nanother password\n")
+    );
+    assert_eq!(
+        acc.set_password("anna", "short", false).unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+    assert_eq!(
+        acc.set_password("maman", PW, false).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        acc.set_password("root", PW, false).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        acc.set_password("ghost", PW, false).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn a_user_goes_with_its_samba_password_and_its_private_group() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    acc.add_group("family", false).unwrap();
+    acc.add_user("anna", PW, &["family".to_owned()], false)
+        .unwrap();
+    acc.remove_user("anna", false).unwrap();
+    assert_eq!(text(&passwd(f.dir.path())), super::testing::PASSWD);
+    assert!(!text(&group(f.dir.path())).contains("anna"));
+    assert_eq!(text(&samba_db(f.dir.path())).trim(), "");
+    assert_eq!(
+        acc.overview().unwrap().groups[0].members,
+        Vec::<String>::new()
+    );
+    assert!(
+        text(&group(f.dir.path())).contains("family"),
+        "the group stays"
+    );
+}
+
+#[test]
+fn the_accounts_of_the_system_are_left_alone() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    for system in ["root", "maman", "nobody"] {
+        assert_eq!(
+            acc.remove_user(system, false).unwrap_err().kind,
+            ErrorKind::Conflict,
+            "{system}"
+        );
+    }
+    for system in ["staff", "users", "root"] {
+        assert_eq!(
+            acc.remove_group(system, false).unwrap_err().kind,
+            ErrorKind::Conflict,
+            "{system}"
+        );
+    }
+    acc.add_user("anna", PW, &[], false).unwrap();
+    assert_eq!(
+        acc.set_member("staff", "anna", true, false)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    acc.add_group("family", false).unwrap();
+    assert_eq!(
+        acc.set_member("family", "maman", true, false)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    // the private group of a user is not a group to delete by hand
+    assert_eq!(
+        acc.remove_group("anna", false).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        acc.remove_user("ghost", false).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    assert!(
+        f.runner
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("userdel maman") && !c.starts_with("groupdel staff"))
+    );
+}
+
+#[test]
+fn a_user_or_a_group_named_by_a_share_cannot_be_removed() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    samba.enable(false).unwrap();
+    acc.add_group("family", false).unwrap();
+    acc.add_user("anna", PW, &[], false).unwrap();
+
+    let mounts = parse_mountinfo("22 1 9:0 / / rw - ext4 /dev/md0 rw\n").unwrap();
+    let place = Guard::new(&mounts, &[], &[Anchor::system("/", "the running system")])
+        .authorize_path(&mounts, "/srv/photos")
+        .unwrap();
+    let share = NewShare {
+        name: "Photos".to_owned(),
+        valid_users: vec!["anna".to_owned(), "@family".to_owned()],
+        ..NewShare::default()
+    };
+    samba.add_share(&place, &share, false).unwrap();
+
+    let e = acc.remove_user("anna", false).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Conflict);
+    assert!(e.message.contains("Photos"), "{e}");
+    let e = acc.remove_group("family", false).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Conflict);
+    assert!(e.message.contains("Photos"), "{e}");
+
+    samba.remove_share("Photos", false).unwrap();
+    acc.remove_user("anna", false).unwrap();
+    acc.remove_group("family", false).unwrap();
+}
+
+#[test]
+fn a_samba_that_is_not_supported_stops_every_change() {
+    let f = fake("5.0.1");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    assert_eq!(
+        acc.add_user("anna", PW, &[], false).unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    assert_eq!(
+        acc.add_group("family", false).unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    assert_eq!(text(&passwd(f.dir.path())), super::testing::PASSWD);
+    // listing is only reading the files of the system
+    assert!(acc.overview().is_ok());
+}
+
+#[test]
+fn a_machine_without_the_account_tools_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(passwd(dir.path()), super::testing::PASSWD).unwrap();
+    std::fs::write(group(dir.path()), super::testing::GROUP).unwrap();
+    std::fs::write(main_in(dir.path()), crate::samba::testing::SMB_CONF).unwrap();
+    let runner = samba_runner(dir.path(), "4.17.12");
+    let samba = Samba::new(&runner, main_in(dir.path()), include_in(dir.path()));
+    let acc = Accounts::new(&runner, &samba, passwd(dir.path()), group(dir.path()));
+    let e = acc.add_user("anna", PW, &[], false).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unavailable);
+    assert!(e.message.contains("groupadd is not installed"), "{e}");
+}
+
+#[test]
+fn an_unreadable_list_of_users_stops_everything() {
+    let f = fake("4.17.12");
+    std::fs::write(
+        passwd(f.dir.path()),
+        "root:x:0:0:root:/root:/bin/bash\nthis is not a line\n",
+    )
+    .unwrap();
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    assert!(acc.overview().is_err());
+    assert!(acc.add_user("anna", PW, &[], false).is_err());
+    assert!(
+        f.runner.calls().iter().all(|c| !c.starts_with("groupadd")),
+        "no id is chosen on a list that cannot be read"
+    );
+}

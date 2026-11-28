@@ -4,18 +4,18 @@
 //! Results are printed for people, or as JSON with `--json`. The exit code is 0 on success, 1 when the request
 //! was understood but refused or failed, and 2 when the command line itself is wrong.
 
+use crate::accounts::{Accounts, GroupInfo, UserInfo};
 use crate::config::{self, Config, ConfigError, DEFAULT_CONFIG_PATH};
 use crate::machine::{
     DiskDto, PlaceError, Summary, anchors_for, authorize_place, authorize_share_directory,
     collect_summary,
 };
-use crate::samba::{NewShare, Samba, Share};
+use crate::samba::{NewShare, Samba, Share, ShareChanges};
 use crate::{auth, serve};
 use clap::{Parser, Subcommand};
 use feroxd_sys::exec::RealRunner;
 use feroxd_sys::source::RealFs;
 use serde::Serialize;
-use std::io::{BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -72,6 +72,93 @@ pub enum Command {
         #[command(subcommand)]
         action: ShareAction,
     },
+    /// The users who can use the shares
+    User {
+        #[command(subcommand)]
+        action: UserAction,
+    },
+    /// The groups of users
+    Group {
+        #[command(subcommand)]
+        action: GroupAction,
+    },
+}
+
+/// What to do with users.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum UserAction {
+    /// List the users Feroxd created
+    List,
+    /// Create a user (the password is asked, or read on the standard input)
+    Add {
+        /// The name: lowercase letters, digits, - and _
+        name: String,
+        /// A group to put the user in (repeat for several)
+        #[arg(long = "group", value_name = "GROUP")]
+        groups: Vec<String>,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Change the password of a user (asked, or read on the standard input)
+    Passwd {
+        /// The user
+        name: String,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Delete a user and its password (its files are not touched)
+    Remove {
+        /// The user
+        name: String,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
+}
+
+/// What to do with groups.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum GroupAction {
+    /// List the groups Feroxd created and who is in them
+    List,
+    /// Create a group
+    Add {
+        /// The name: lowercase letters, digits, - and _
+        name: String,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Delete a group
+    Remove {
+        /// The group
+        name: String,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Put a user in a group
+    Join {
+        /// The group
+        group: String,
+        /// The user
+        user: String,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Take a user out of a group
+    Leave {
+        /// The group
+        group: String,
+        /// The user
+        user: String,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 /// What to do with Samba itself.
@@ -110,6 +197,35 @@ pub enum ShareAction {
         /// Who may use it: a user, or @group (repeat for several; default: every Samba user)
         #[arg(long = "user", value_name = "USER")]
         users: Vec<String>,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Change who can use a share Feroxd created, its description or its mode
+    Set {
+        /// The name of the share
+        name: String,
+        /// The description (empty to remove it)
+        #[arg(long)]
+        comment: Option<String>,
+        /// Clients cannot write
+        #[arg(long, conflicts_with = "read_write")]
+        read_only: bool,
+        /// Clients can write
+        #[arg(long)]
+        read_write: bool,
+        /// Clients need no password
+        #[arg(long, conflicts_with = "no_guest")]
+        guest: bool,
+        /// Clients need a password
+        #[arg(long)]
+        no_guest: bool,
+        /// Who may use it: a user or @group (repeat for several)
+        #[arg(long = "user", value_name = "USER", conflicts_with = "all_users")]
+        users: Vec<String>,
+        /// Every Samba user may use it
+        #[arg(long)]
+        all_users: bool,
         /// Accept to change a Samba newer than the tested versions
         #[arg(long)]
         confirm: bool,
@@ -185,7 +301,69 @@ pub fn main() -> ExitCode {
                 };
                 share_add(&cli, path, &share, *confirm)
             }
+            ShareAction::Set {
+                name,
+                comment,
+                read_only,
+                read_write,
+                guest,
+                no_guest,
+                users,
+                all_users,
+                confirm,
+            } => {
+                let changes = ShareChanges {
+                    comment: comment.clone(),
+                    read_only: (*read_only || *read_write).then_some(*read_only),
+                    guest_ok: (*guest || *no_guest).then_some(*guest),
+                    valid_users: (*all_users || !users.is_empty()).then(|| users.clone()),
+                };
+                share_set(&cli, name, &changes, *confirm)
+            }
             ShareAction::Remove { name, confirm } => share_remove(&cli, name, *confirm),
+        },
+        Command::User { action } => match action {
+            UserAction::List => user_list(&cli),
+            UserAction::Add {
+                name,
+                groups,
+                confirm,
+            } => user_add(&cli, name, groups, *confirm),
+            UserAction::Passwd { name, confirm } => user_passwd(&cli, name, *confirm),
+            UserAction::Remove { name, confirm } => {
+                account_change(&cli, &format!("user {name} removed"), |a| {
+                    a.remove_user(name, *confirm)
+                })
+            }
+        },
+        Command::Group { action } => match action {
+            GroupAction::List => group_list(&cli),
+            GroupAction::Add { name, confirm } => {
+                account_change(&cli, &format!("group {name} created"), |a| {
+                    a.add_group(name, *confirm)
+                })
+            }
+            GroupAction::Remove { name, confirm } => {
+                account_change(&cli, &format!("group {name} removed"), |a| {
+                    a.remove_group(name, *confirm)
+                })
+            }
+            GroupAction::Join {
+                group,
+                user,
+                confirm,
+            } => account_change(&cli, &format!("user {user} added to group {group}"), |a| {
+                a.set_member(group, user, true, *confirm)
+            }),
+            GroupAction::Leave {
+                group,
+                user,
+                confirm,
+            } => account_change(
+                &cli,
+                &format!("user {user} removed from group {group}"),
+                |a| a.set_member(group, user, false, *confirm),
+            ),
         },
     }
 }
@@ -313,10 +491,6 @@ fn format_status(s: &Summary) -> String {
         s.disks.len(),
         s.disks.len() - protected
     );
-    let _ = writeln!(out, "Places Feroxd never alters:");
-    for place in &s.protected_places {
-        let _ = writeln!(out, "  {}  ({})", place.path, place.reason);
-    }
     if !s.warnings.is_empty() {
         let _ = writeln!(out, "Warnings:");
         for w in &s.warnings {
@@ -614,6 +788,162 @@ fn share_remove(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
     }
 }
 
+// ---------------------------------------------------------------------------------------------- accounts
+
+fn print_tables<T: Serialize>(cli: &Cli, value: &T, text: &str) {
+    if cli.json {
+        print_json(value);
+    } else {
+        print!("{text}");
+    }
+}
+
+fn format_users(users: &[UserInfo]) -> String {
+    use std::fmt::Write;
+    if users.is_empty() {
+        return "no user\n".to_owned();
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{:<20} {:>7}  {:<8} GROUPS", "NAME", "NUMBER", "SAMBA");
+    for u in users {
+        let samba = match u.samba {
+            Some(true) => "yes",
+            Some(false) => "NO",
+            None => "?",
+        };
+        let _ = writeln!(
+            out,
+            "{:<20} {:>7}  {:<8} {}",
+            u.name,
+            u.uid,
+            samba,
+            u.groups.join(", ")
+        );
+    }
+    out
+}
+
+fn format_groups(groups: &[GroupInfo]) -> String {
+    use std::fmt::Write;
+    if groups.is_empty() {
+        return "no group\n".to_owned();
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "{:<20} {:>7}  MEMBERS", "NAME", "NUMBER");
+    for g in groups {
+        let _ = writeln!(out, "{:<20} {:>7}  {}", g.name, g.gid, g.members.join(", "));
+    }
+    out
+}
+
+fn user_list(cli: &Cli) -> ExitCode {
+    let runner = RealRunner::new();
+    let samba = Samba::standard(&runner);
+    match Accounts::standard(&runner, &samba).overview() {
+        Ok(o) => {
+            print_tables(cli, &o.users, &format_users(&o.users));
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e.message),
+    }
+}
+
+fn group_list(cli: &Cli) -> ExitCode {
+    let runner = RealRunner::new();
+    let samba = Samba::standard(&runner);
+    match Accounts::standard(&runner, &samba).overview() {
+        Ok(o) => {
+            print_tables(cli, &o.groups, &format_groups(&o.groups));
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e.message),
+    }
+}
+
+/// Runs one change of the accounts, records it in the journal and says what was done.
+fn account_change(
+    cli: &Cli,
+    done: &str,
+    change: impl FnOnce(&Accounts<'_>) -> Result<(), crate::samba::SambaError>,
+) -> ExitCode {
+    let runner = RealRunner::new();
+    let samba = Samba::standard(&runner);
+    let accounts = Accounts::standard(&runner, &samba);
+    let journal = journal_of(cli);
+    match change(&accounts) {
+        Ok(()) => {
+            if let Some(j) = &journal {
+                j.info("accounts", done);
+            }
+            print_applied(cli, done, None, serde_json::json!({}));
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            if let Some(j) = &journal {
+                j.warn("accounts", &format!("not done ({done}): {e}"));
+            }
+            report_error(cli, &e.message)
+        }
+    }
+}
+
+fn user_add(cli: &Cli, name: &str, groups: &[String], confirm: bool) -> ExitCode {
+    let password = match crate::prompt::new_password(&format!(
+        "Password of {name} (at least {} characters): ",
+        auth::MIN_PASSWORD_LEN
+    )) {
+        Ok(p) => p,
+        Err(e) => return report_error(cli, &e),
+    };
+    account_change(cli, &format!("user {name} created"), |a| {
+        a.add_user(name, &password, groups, confirm)
+    })
+}
+
+fn user_passwd(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
+    let password = match crate::prompt::new_password(&format!(
+        "New password of {name} (at least {} characters): ",
+        auth::MIN_PASSWORD_LEN
+    )) {
+        Ok(p) => p,
+        Err(e) => return report_error(cli, &e),
+    };
+    account_change(cli, &format!("password of user {name} changed"), |a| {
+        a.set_password(name, &password, confirm)
+    })
+}
+
+fn share_set(cli: &Cli, name: &str, changes: &ShareChanges, confirm: bool) -> ExitCode {
+    if *changes == ShareChanges::default() {
+        return report_error(
+            cli,
+            "nothing to change: give --user, --all-users, --comment, --read-only, --read-write, --guest or --no-guest",
+        );
+    }
+    let runner = RealRunner::new();
+    let journal = journal_of(cli);
+    match Samba::standard(&runner).update_share(name, changes, confirm) {
+        Ok(applied) => {
+            if let Some(j) = &journal {
+                j.info("samba", &format!("share {name:?} changed"));
+            }
+            print_applied(
+                cli,
+                &format!("share {name} changed"),
+                applied.warning.as_ref(),
+                serde_json::json!({ "name": name }),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            if let Some(j) = &journal {
+                j.warn("samba", &format!("share {name:?} not changed: {e}"));
+            }
+            report_error(cli, &e.message)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------- configuration
 
 fn set_password(config_path: &Path) -> ExitCode {
@@ -621,20 +951,15 @@ fn set_password(config_path: &Path) -> ExitCode {
     if let Err(e) = Config::load(config_path) {
         return fail(&describe(&e));
     }
-    let stdin = std::io::stdin();
-    if stdin.is_terminal() {
-        eprint!(
-            "New administrator password (at least {} characters): ",
-            auth::MIN_PASSWORD_LEN
-        );
-    }
-    let mut line = String::new();
-    if stdin.lock().read_line(&mut line).is_err() {
-        return fail("cannot read the password");
-    }
-    let password = line.trim_end_matches(['\r', '\n']);
-    let result = auth::check_new_password(password)
-        .and_then(|()| auth::hash_password(password))
+    let password = match crate::prompt::new_password(&format!(
+        "New administrator password (at least {} characters): ",
+        auth::MIN_PASSWORD_LEN
+    )) {
+        Ok(p) => p,
+        Err(e) => return fail(&e),
+    };
+    let result = auth::check_new_password(&password)
+        .and_then(|()| auth::hash_password(&password))
         .map_err(|e| e.to_string())
         .and_then(|hash| {
             config::store_hashed_password(config_path, &hash).map_err(|e| describe(&e))
@@ -898,6 +1223,118 @@ mod tests {
     }
 
     #[test]
+    fn user_group_and_share_set_commands_are_understood() {
+        assert_eq!(
+            parse(&[
+                "user", "add", "anna", "--group", "family", "--group", "kids"
+            ])
+            .unwrap()
+            .command,
+            Command::User {
+                action: UserAction::Add {
+                    name: "anna".to_owned(),
+                    groups: vec!["family".to_owned(), "kids".to_owned()],
+                    confirm: false
+                }
+            }
+        );
+        assert_eq!(
+            parse(&["user", "passwd", "anna"]).unwrap().command,
+            Command::User {
+                action: UserAction::Passwd {
+                    name: "anna".to_owned(),
+                    confirm: false
+                }
+            }
+        );
+        assert_eq!(
+            parse(&["group", "join", "family", "anna"]).unwrap().command,
+            Command::Group {
+                action: GroupAction::Join {
+                    group: "family".to_owned(),
+                    user: "anna".to_owned(),
+                    confirm: false
+                }
+            }
+        );
+        assert!(parse(&["group", "leave", "family"]).is_err());
+        assert!(parse(&["user", "list"]).is_ok() && parse(&["group", "list"]).is_ok());
+        assert!(parse(&["share", "set", "Photos", "--user", "anna", "--all-users"]).is_err());
+        assert!(parse(&["share", "set", "Photos", "--read-only", "--read-write"]).is_err());
+        assert!(parse(&["share", "set", "Photos", "--guest", "--no-guest"]).is_err());
+        assert!(
+            parse(&[
+                "share",
+                "set",
+                "Photos",
+                "--user",
+                "anna",
+                "--user",
+                "@family",
+                "--read-only"
+            ])
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_account_tables_say_who_is_in_what() {
+        let users = vec![
+            UserInfo {
+                name: "anna".to_owned(),
+                uid: 20000,
+                groups: vec!["family".to_owned()],
+                samba: Some(true),
+            },
+            UserInfo {
+                name: "paul".to_owned(),
+                uid: 20001,
+                groups: vec![],
+                samba: Some(false),
+            },
+            UserInfo {
+                name: "zoe".to_owned(),
+                uid: 20002,
+                groups: vec![],
+                samba: None,
+            },
+        ];
+        let text = format_users(&users);
+        assert!(text.starts_with("NAME"), "{text}");
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("anna") && l.contains("yes") && l.ends_with("family")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("paul") && l.contains("NO")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("zoe") && l.contains('?')),
+            "{text}"
+        );
+        assert_eq!(
+            format_users(&[]),
+            "no user
+"
+        );
+        let groups = vec![GroupInfo {
+            name: "family".to_owned(),
+            gid: 20003,
+            members: vec!["anna".to_owned(), "paul".to_owned()],
+        }];
+        assert!(format_groups(&groups).contains("anna, paul"));
+        assert_eq!(
+            format_groups(&[]),
+            "no group
+"
+        );
+    }
+
+    #[test]
     fn the_configuration_file_and_json_can_be_given_anywhere() {
         let cli = parse(&["status"]).unwrap();
         assert_eq!(cli.config, PathBuf::from(DEFAULT_CONFIG_PATH));
@@ -1023,7 +1460,6 @@ mod tests {
             "512.0 KiB used of 1.0 MiB",
             "/media/md0 (ext4) 250.0 MiB used of 1000.0 MiB (25%)",
             "2 (1 protected, 1 free)",
-            "/  (the running system)",
             "- mounts: unreadable",
         ] {
             assert!(text.contains(expected), "{expected:?} missing from\n{text}");

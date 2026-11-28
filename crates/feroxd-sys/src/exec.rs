@@ -62,11 +62,26 @@ impl Output {
 
 /// Runs programs.
 pub trait Runner: Send + Sync {
-    /// Runs `program` (a bare name such as `testparm`) with `args`.
+    /// Runs `program` (a bare name such as `testparm`) with `args`. `input`, if any, is written to its standard
+    /// input (for passwords, which must never appear in the arguments, where every user could read them).
     ///
     /// # Errors
     /// If the program does not exist, cannot be started, or does not end before `timeout`.
-    fn run(&self, program: &str, args: &[&str], timeout: Duration) -> io::Result<Output>;
+    fn run_with_input(
+        &self,
+        program: &str,
+        args: &[&str],
+        input: Option<&str>,
+        timeout: Duration,
+    ) -> io::Result<Output>;
+
+    /// Runs `program` with `args` and nothing on its standard input.
+    ///
+    /// # Errors
+    /// As [`Runner::run_with_input`].
+    fn run(&self, program: &str, args: &[&str], timeout: Duration) -> io::Result<Output> {
+        self.run_with_input(program, args, None, timeout)
+    }
 }
 
 /// The real programs of the machine.
@@ -110,7 +125,13 @@ fn read_limited(mut stream: impl Read + Send + 'static) -> std::thread::JoinHand
 }
 
 impl Runner for RealRunner {
-    fn run(&self, program: &str, args: &[&str], timeout: Duration) -> io::Result<Output> {
+    fn run_with_input(
+        &self,
+        program: &str,
+        args: &[&str],
+        input: Option<&str>,
+        timeout: Duration,
+    ) -> io::Result<Output> {
         let path = Self::find(program).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -122,10 +143,22 @@ impl Runner for RealRunner {
             .env_clear()
             .env("LC_ALL", "C")
             .env("PATH", PROGRAM_DIRECTORIES.join(":"))
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
+        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+            use std::io::Write;
+            let text = text.to_owned();
+            // written from another thread so a program that does not read cannot block us; closed when done
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(text.as_bytes());
+            });
+        }
         let stdout = child.stdout.take().map(read_limited);
         let stderr = child.stderr.take().map(read_limited);
         let deadline = Instant::now() + timeout;
@@ -167,6 +200,7 @@ pub mod fake {
     pub struct FakeRunner {
         rules: Vec<(String, Answer)>,
         calls: Mutex<Vec<String>>,
+        inputs: Mutex<Vec<(String, String)>>,
     }
 
     impl FakeRunner {
@@ -198,6 +232,15 @@ pub mod fake {
             self
         }
 
+        /// What was written to the standard input of each program that got something: (command line, input).
+        #[must_use]
+        pub fn inputs(&self) -> Vec<(String, String)> {
+            self.inputs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+
         /// The command lines that were run, in order.
         #[must_use]
         pub fn calls(&self) -> Vec<String> {
@@ -209,7 +252,13 @@ pub mod fake {
     }
 
     impl Runner for FakeRunner {
-        fn run(&self, program: &str, args: &[&str], _timeout: Duration) -> io::Result<Output> {
+        fn run_with_input(
+            &self,
+            program: &str,
+            args: &[&str],
+            input: Option<&str>,
+            _timeout: Duration,
+        ) -> io::Result<Output> {
             let line = std::iter::once(program)
                 .chain(args.iter().copied())
                 .collect::<Vec<_>>()
@@ -218,6 +267,12 @@ pub mod fake {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(line.clone());
+            if let Some(text) = input {
+                self.inputs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((line.clone(), text.to_owned()));
+            }
             for (pattern, answer) in &self.rules {
                 if line.contains(pattern.as_str()) {
                     return Ok(answer(&line));
@@ -267,6 +322,27 @@ mod tests {
         };
         assert!(silent.explanation().contains("code 3"));
         assert!(!silent.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_reaches_the_program_and_not_its_arguments() {
+        let out = RealRunner::new()
+            .run_with_input(
+                "cat",
+                &[],
+                Some(
+                    "secret text
+",
+                ),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        assert_eq!(
+            out.stdout,
+            "secret text
+"
+        );
     }
 
     #[cfg(unix)]

@@ -4,11 +4,11 @@
 import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { panel, properties, grid, field, button, toast, notice, pageBar } from "../components.js";
+import { panel, properties, field, button, toast, notice, pageBar } from "../components.js";
 
 export async function load() {
-  const [settings, samba, summary] = await Promise.all([api.settings(), api.samba(), api.summary()]);
-  return { settings, samba, summary };
+  const [settings, samba] = await Promise.all([api.settings(), api.samba()]);
+  return { settings, samba };
 }
 
 function configPanel(info, version) {
@@ -42,19 +42,6 @@ function sambaPanel(samba) {
           [t("settings.samba.include"), `${st.include_enabled ? t("settings.samba.included") : t("settings.samba.not_included")} (${st.include_file})`],
         ])
       : h("p", { class: "muted" }, t("shares.not_installed")),
-  );
-}
-
-function protectionPanel(summary) {
-  return panel(
-    t("dash.places"),
-    grid(
-      [
-        { title: t("shares.path"), cell: (p) => h("code", {}, p.path) },
-        { title: t("journal.message"), cell: (p) => p.reason },
-      ],
-      summary.protected_places,
-    ),
   );
 }
 
@@ -109,7 +96,7 @@ export function render(data) {
       "div",
       { class: "cols" },
       h("div", { class: "col" }, configPanel(data.settings, data.settings.version), passwordPanel(data.settings)),
-      h("div", { class: "col" }, sambaPanel(data.samba), protectionPanel(data.summary)),
+      h("div", { class: "col" }, sambaPanel(data.samba)),
     ),
   );
   return root;

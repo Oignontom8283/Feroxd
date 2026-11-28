@@ -3,13 +3,13 @@
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { notice, field, checkbox, openDialog, toast, button, grid, pageBar } from "../components.js";
+import { notice, field, checkbox, openDialog, toast, button, grid, pageBar, accessPicker } from "../components.js";
 
 let selectedName = null;
 
 export async function load() {
-  const [samba, summary] = await Promise.all([api.samba(), api.summary()]);
-  return { samba, summary };
+  const [samba, summary, accounts] = await Promise.all([api.samba(), api.summary(), api.accounts().catch(() => null)]);
+  return { samba, summary, accounts };
 }
 
 /** Folders worth suggesting: where something is mounted. */
@@ -22,8 +22,8 @@ function suggestions(summary) {
   return [...found].filter((m) => m !== "/").sort();
 }
 
-function splitUsers(text) {
-  return text.split(/[\s,]+/).filter(Boolean);
+function pickerLabels() {
+  return { help: t("shares.f.access_help"), other: t("shares.f.other"), otherHelp: t("shares.f.other_help") };
 }
 
 function accessOf(share) {
@@ -38,7 +38,7 @@ function addDialog(data, reload) {
   const path = h("input", { id: "f-path", type: "text", list: "f-path-list", autocomplete: "off", required: true, placeholder: "/srv/photos", "aria-describedby": "f-path-help" });
   const list = h("datalist", { id: "f-path-list" }, suggestions(data.summary).map((m) => h("option", { value: m })));
   const comment = h("input", { id: "f-comment", type: "text", maxlength: "200", autocomplete: "off" });
-  const users = h("input", { id: "f-users", type: "text", autocomplete: "off", "aria-describedby": "f-users-help" });
+  const access = accessPicker(data.accounts, [], pickerLabels());
   const readOnly = checkbox("f-readonly", t("shares.f.read_only"), false);
   const guest = checkbox("f-guest", t("shares.f.guest"), false);
   const confirm = cautious ? checkbox("f-confirm", t("shares.f.confirm"), false) : null;
@@ -49,7 +49,7 @@ function addDialog(data, reload) {
     field("f-name", t("shares.f.name"), name, t("shares.f.name_help")),
     field("f-path", t("shares.f.path"), h("span", {}, path, list), t("shares.f.path_help")),
     field("f-comment", t("shares.f.comment"), comment),
-    field("f-users", t("shares.f.users"), users, t("shares.f.users_help")),
+    field("f-access", t("shares.f.access"), access.node),
     readOnly.row,
     guest.row,
     confirm ? confirm.row : null,
@@ -70,11 +70,49 @@ function addDialog(data, reload) {
             comment: comment.value.trim() || null,
             read_only: readOnly.input.checked,
             guest_ok: guest.input.checked,
-            valid_users: splitUsers(users.value),
+            valid_users: access.value(),
             confirm: confirm ? confirm.input.checked : false,
           });
           selectedName = shareName;
           toast(t("shares.created", { name: shareName }));
+          reload();
+        },
+      },
+    ],
+  });
+}
+
+function editDialog(share, data, cautious, reload) {
+  const comment = h("input", { id: "e-comment", type: "text", maxlength: "200", autocomplete: "off" });
+  comment.value = share.comment || "";
+  const access = accessPicker(data.accounts, share.valid_users, pickerLabels());
+  const readOnly = checkbox("e-readonly", t("shares.f.read_only"), share.read_only);
+  const guest = checkbox("e-guest", t("shares.f.guest"), share.guest_ok);
+  const confirm = cautious ? checkbox("e-confirm", t("shares.f.confirm"), false) : null;
+  openDialog({
+    title: t("shares.edit_title", { name: share.name }),
+    body: h(
+      "form",
+      { onsubmit: (e) => e.preventDefault() },
+      field("e-comment", t("shares.f.comment"), comment),
+      field("e-access", t("shares.f.access"), access.node),
+      readOnly.row,
+      guest.row,
+      confirm ? confirm.row : null,
+    ),
+    actions: [
+      {
+        label: t("shares.save"),
+        kind: "primary",
+        run: async () => {
+          await api.updateShare(share.name, {
+            comment: comment.value.trim(),
+            read_only: readOnly.input.checked,
+            guest_ok: guest.input.checked,
+            valid_users: access.value(),
+            confirm: confirm ? confirm.input.checked : false,
+          });
+          toast(t("shares.saved", { name: share.name }));
           reload();
         },
       },
@@ -139,12 +177,14 @@ export function render(data, { reload }) {
   const cautious = status.support === "cautious";
 
   const add = button(t("app.add"), { iconName: "plus", disabled: !ready, onClick: () => addDialog(data, reload) });
+  const canEdit = ready && selected && selected.managed;
+  const edit = button(t("shares.edit"), { iconName: "gear", disabled: !canEdit, onClick: () => editDialog(selected, data, cautious, reload) });
   const remove = button(t("app.remove"), {
     iconName: "trash",
     disabled: !(ready && selected && selected.managed),
     onClick: () => removeDialog(selected, cautious, reload),
   });
-  root.append(pageBar(t("shares.title"), add, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
+  root.append(pageBar(t("shares.title"), add, edit, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
 
   if (!status.installed) {
     root.append(notice("warn", "", t("shares.not_installed")));

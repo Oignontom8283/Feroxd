@@ -1,0 +1,633 @@
+//! The users and groups of the shares.
+//!
+//! Samba needs, for everybody who uses a share, a Linux account (the files belong to it) and a Samba password,
+//! which is separate from the Linux one and kept by Samba. So a "NAS user" is both: a Linux account that cannot log
+//! in (no shell, no home) and a Samba password. Groups are plain Linux groups, which is what `valid users = @group`
+//! means.
+//!
+//! Feroxd only ever creates, changes or deletes the accounts it created itself. They are recognised by their
+//! numbers, which Feroxd takes from a range of its own ([`ID_START`] to [`ID_END`]): the accounts of the system and
+//! the ones made by hand are never touched, and Feroxd keeps no list of its own. Every operation is checked by what
+//! the system says afterwards.
+
+use crate::samba::{ErrorKind, Samba, SambaError};
+use feroxd_sys::exec::Runner;
+use serde::Serialize;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// The first number Feroxd gives to the users and groups it creates.
+pub const ID_START: u32 = 20_000;
+/// The last one.
+pub const ID_END: u32 = 29_999;
+/// Where the Linux accounts are.
+pub const DEFAULT_PASSWD: &str = "/etc/passwd";
+/// Where the Linux groups are.
+pub const DEFAULT_GROUP: &str = "/etc/group";
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_NAME_LEN: usize = 32;
+const NO_LOGIN_SHELLS: [&str; 3] = ["/usr/sbin/nologin", "/sbin/nologin", "/bin/false"];
+
+/// Only one change of the accounts at a time in this program.
+static CHANGE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Why an operation did not happen (same kinds as for the shares).
+pub type AccountError = SambaError;
+
+// ------------------------------------------------------------------------------------------------- model
+
+/// A user created by Feroxd.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UserInfo {
+    /// The name.
+    pub name: String,
+    /// The number.
+    pub uid: u32,
+    /// The groups of Feroxd the user belongs to.
+    pub groups: Vec<String>,
+    /// Has a Samba password (`None` when Samba could not be asked).
+    pub samba: Option<bool>,
+}
+
+/// A group created by Feroxd.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GroupInfo {
+    /// The name.
+    pub name: String,
+    /// The number.
+    pub gid: u32,
+    /// Who belongs to it.
+    pub members: Vec<String>,
+}
+
+/// Users and groups.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Overview {
+    /// The users.
+    pub users: Vec<UserInfo>,
+    /// The groups.
+    pub groups: Vec<GroupInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PasswdLine {
+    name: String,
+    uid: u32,
+    gid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupLine {
+    name: String,
+    gid: u32,
+    members: Vec<String>,
+}
+
+fn parse_passwd(text: &str) -> Result<Vec<PasswdLine>, AccountError> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim_end();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with('+')
+            || line.starts_with('-')
+        {
+            continue;
+        }
+        let f: Vec<&str> = line.split(':').collect();
+        let number = |s: &str| s.parse::<u32>().ok();
+        match (
+            f.len() >= 4,
+            f.first(),
+            f.get(2).and_then(|s| number(s)),
+            f.get(3).and_then(|s| number(s)),
+        ) {
+            (true, Some(name), Some(uid), Some(gid)) if !name.is_empty() => out.push(PasswdLine {
+                name: (*name).to_owned(),
+                uid,
+                gid,
+            }),
+            _ => {
+                return Err(AccountError::new(
+                    ErrorKind::Failed,
+                    format!(
+                        "the list of users has a line Feroxd cannot read (line {})",
+                        i + 1
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_group(text: &str) -> Result<Vec<GroupLine>, AccountError> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim_end();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with('+')
+            || line.starts_with('-')
+        {
+            continue;
+        }
+        let f: Vec<&str> = line.split(':').collect();
+        match (
+            f.len() >= 4,
+            f.first(),
+            f.get(2).and_then(|s| s.parse::<u32>().ok()),
+        ) {
+            (true, Some(name), Some(gid)) if !name.is_empty() => out.push(GroupLine {
+                name: (*name).to_owned(),
+                gid,
+                members: f[3]
+                    .split(',')
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+            }),
+            _ => {
+                return Err(AccountError::new(
+                    ErrorKind::Failed,
+                    format!(
+                        "the list of groups has a line Feroxd cannot read (line {})",
+                        i + 1
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn in_range(id: u32) -> bool {
+    (ID_START..=ID_END).contains(&id)
+}
+
+/// Checks the name of a user or a group.
+///
+/// # Errors
+/// If it is empty, too long, or has anything but lowercase letters, digits, `_` and `-` (starting with a letter).
+pub fn validate_name(name: &str) -> Result<(), AccountError> {
+    let ok = !name.is_empty()
+        && name.len() <= MAX_NAME_LEN
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-');
+    if ok {
+        Ok(())
+    } else {
+        Err(AccountError::new(
+            ErrorKind::Invalid,
+            format!(
+                "the name {name:?} must have 1 to {MAX_NAME_LEN} characters: lowercase letters, digits, - and _, starting with a letter"
+            ),
+        ))
+    }
+}
+
+// ----------------------------------------------------------------------------------------------- service
+
+/// The accounts of the NAS.
+pub struct Accounts<'a> {
+    runner: &'a dyn Runner,
+    samba: &'a Samba<'a>,
+    passwd: PathBuf,
+    group: PathBuf,
+}
+
+impl<'a> Accounts<'a> {
+    /// Accounts in the given files (`/etc/passwd` and `/etc/group` in real life).
+    #[must_use]
+    pub fn new(
+        runner: &'a dyn Runner,
+        samba: &'a Samba<'a>,
+        passwd: PathBuf,
+        group: PathBuf,
+    ) -> Self {
+        Self {
+            runner,
+            samba,
+            passwd,
+            group,
+        }
+    }
+
+    /// Accounts at their usual places.
+    #[must_use]
+    pub fn standard(runner: &'a dyn Runner, samba: &'a Samba<'a>) -> Self {
+        Self::new(
+            runner,
+            samba,
+            PathBuf::from(DEFAULT_PASSWD),
+            PathBuf::from(DEFAULT_GROUP),
+        )
+    }
+
+    fn read(&self) -> Result<(Vec<PasswdLine>, Vec<GroupLine>), AccountError> {
+        let read = |path: &PathBuf| {
+            fs::read_to_string(path).map_err(|e| {
+                AccountError::new(
+                    ErrorKind::Failed,
+                    format!("cannot read {}: {e}", path.display()),
+                )
+            })
+        };
+        Ok((
+            parse_passwd(&read(&self.passwd)?)?,
+            parse_group(&read(&self.group)?)?,
+        ))
+    }
+
+    fn run(&self, program: &str, args: &[&str], input: Option<&str>) -> Result<(), AccountError> {
+        match self.runner.run_with_input(program, args, input, TIMEOUT) {
+            Ok(out) if out.success() => Ok(()),
+            Ok(out) => Err(AccountError::new(
+                ErrorKind::Failed,
+                format!("{program} refused: {}", out.explanation()),
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(AccountError::new(
+                ErrorKind::Unavailable,
+                format!("{program} is not installed"),
+            )),
+            Err(e) => Err(AccountError::new(
+                ErrorKind::Failed,
+                format!("{program}: {e}"),
+            )),
+        }
+    }
+
+    /// The users created by Feroxd and the groups it created.
+    ///
+    /// # Errors
+    /// If the lists of the system cannot be read.
+    pub fn overview(&self) -> Result<Overview, AccountError> {
+        let (passwd, group) = self.read()?;
+        let samba_users = self.samba_users();
+        let private = |g: &GroupLine| passwd.iter().any(|u| u.name == g.name && u.gid == g.gid);
+        let mut users: Vec<UserInfo> = passwd
+            .iter()
+            .filter(|u| in_range(u.uid))
+            .map(|u| UserInfo {
+                name: u.name.clone(),
+                uid: u.uid,
+                groups: group
+                    .iter()
+                    .filter(|g| in_range(g.gid) && !private(g) && g.members.contains(&u.name))
+                    .map(|g| g.name.clone())
+                    .collect(),
+                samba: samba_users.as_ref().map(|l| l.contains(&u.name)),
+            })
+            .collect();
+        users.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut groups: Vec<GroupInfo> = group
+            .iter()
+            .filter(|g| in_range(g.gid) && !private(g))
+            .map(|g| GroupInfo {
+                name: g.name.clone(),
+                gid: g.gid,
+                members: g.members.clone(),
+            })
+            .collect();
+        groups.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Overview { users, groups })
+    }
+
+    /// The names Samba has a password for (`pdbedit -L` prints `name:number:full name`).
+    fn samba_users(&self) -> Option<Vec<String>> {
+        let out = self
+            .runner
+            .run("pdbedit", &["-L"], TIMEOUT)
+            .ok()
+            .filter(|o| o.success())?;
+        Some(
+            out.stdout
+                .lines()
+                .filter_map(|l| l.split(':').next())
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        )
+    }
+
+    /// The shares that name this user, or this group (`@name`).
+    fn shares_using(&self, who: &str, group: bool) -> Vec<String> {
+        let wanted = if group {
+            format!("@{who}")
+        } else {
+            who.to_owned()
+        };
+        self.samba
+            .shares()
+            .map(|shares| {
+                shares
+                    .into_iter()
+                    .filter(|s| s.valid_users.contains(&wanted))
+                    .map(|s| s.name)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn free_id(passwd: &[PasswdLine], group: &[GroupLine]) -> Result<u32, AccountError> {
+        (ID_START..=ID_END)
+            .find(|id| {
+                !passwd.iter().any(|u| u.uid == *id || u.gid == *id)
+                    && !group.iter().any(|g| g.gid == *id)
+            })
+            .ok_or_else(|| {
+                AccountError::new(
+                    ErrorKind::Failed,
+                    "no free number is left for a new account",
+                )
+            })
+    }
+
+    fn require(&self, confirmed: bool) -> Result<(), AccountError> {
+        self.samba.require_changes(confirmed)
+    }
+
+    /// A managed user, or why it cannot be used.
+    fn managed_user(passwd: &[PasswdLine], name: &str) -> Result<PasswdLine, AccountError> {
+        match passwd.iter().find(|u| u.name == name) {
+            Some(u) if in_range(u.uid) => Ok(u.clone()),
+            Some(_) => Err(AccountError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "{name} is an account of the system, not one made by Feroxd: Feroxd leaves it alone"
+                ),
+            )),
+            None => Err(AccountError::new(
+                ErrorKind::NotFound,
+                format!("there is no user named {name:?}"),
+            )),
+        }
+    }
+
+    fn managed_group(
+        passwd: &[PasswdLine],
+        group: &[GroupLine],
+        name: &str,
+    ) -> Result<GroupLine, AccountError> {
+        match group.iter().find(|g| g.name == name) {
+            Some(g)
+                if in_range(g.gid)
+                    && !passwd.iter().any(|u| u.name == g.name && u.gid == g.gid) =>
+            {
+                Ok(g.clone())
+            }
+            Some(g) if in_range(g.gid) => Err(AccountError::new(
+                ErrorKind::Conflict,
+                format!("{name} is the private group of a user: it goes away with the user"),
+            )),
+            Some(_) => Err(AccountError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "{name} is a group of the system, not one made by Feroxd: Feroxd leaves it alone"
+                ),
+            )),
+            None => Err(AccountError::new(
+                ErrorKind::NotFound,
+                format!("there is no group named {name:?}"),
+            )),
+        }
+    }
+
+    /// Creates a user: a Linux account that cannot log in, a Samba password, and the groups asked for.
+    ///
+    /// # Errors
+    /// If the name or the password is not acceptable, the name is taken, a group does not exist, Samba is not
+    /// usable, or a tool of the system refuses (what was done is then undone).
+    pub fn add_user(
+        &self,
+        name: &str,
+        password: &str,
+        groups: &[String],
+        confirmed: bool,
+    ) -> Result<(), AccountError> {
+        validate_name(name)?;
+        crate::auth::check_new_password(password)
+            .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.require(confirmed)?;
+        let (passwd, group) = self.read()?;
+        if passwd.iter().any(|u| u.name == name) || group.iter().any(|g| g.name == name) {
+            return Err(AccountError::new(
+                ErrorKind::Conflict,
+                format!("the name {name:?} is already used on this machine"),
+            ));
+        }
+        for g in groups {
+            Self::managed_group(&passwd, &group, g)?;
+        }
+        let id = Self::free_id(&passwd, &group)?;
+        let number = id.to_string();
+        let shell = NO_LOGIN_SHELLS
+            .iter()
+            .find(|s| std::path::Path::new(s).exists())
+            .copied()
+            .unwrap_or(NO_LOGIN_SHELLS[0]);
+
+        self.run("groupadd", &["-g", &number, name], None)?;
+        let created = self
+            .run(
+                "useradd",
+                &[
+                    "-u",
+                    &number,
+                    "-g",
+                    &number,
+                    "-M",
+                    "-d",
+                    "/nonexistent",
+                    "-s",
+                    shell,
+                    "-c",
+                    "Feroxd",
+                    name,
+                ],
+                None,
+            )
+            .and_then(|()| {
+                self.run(
+                    "smbpasswd",
+                    &["-a", "-s", name],
+                    Some(&format!("{password}\n{password}\n")),
+                )
+            })
+            .and_then(|()| {
+                for g in groups {
+                    self.run("gpasswd", &["-a", name, g], None)?;
+                }
+                Ok(())
+            });
+        if let Err(e) = created {
+            self.undo_user(name);
+            return Err(AccountError::new(
+                e.kind,
+                format!("nothing was created: {e}"),
+            ));
+        }
+        // what the system says now is what counts
+        let (passwd, _) = self.read()?;
+        match passwd.iter().find(|u| u.name == name) {
+            Some(u) if u.uid == id => Ok(()),
+            _ => {
+                self.undo_user(name);
+                Err(AccountError::new(
+                    ErrorKind::Failed,
+                    "the system did not create the account as asked",
+                ))
+            }
+        }
+    }
+
+    /// Best effort to remove what a failed creation left.
+    fn undo_user(&self, name: &str) {
+        let _ = self.runner.run("smbpasswd", &["-x", name], TIMEOUT);
+        let _ = self.runner.run("userdel", &[name], TIMEOUT);
+        let _ = self.runner.run("groupdel", &[name], TIMEOUT);
+    }
+
+    /// Sets the Samba password of a user created by Feroxd.
+    ///
+    /// # Errors
+    /// If the user does not exist or is not one of Feroxd's, the password is too short, or Samba refuses.
+    pub fn set_password(
+        &self,
+        name: &str,
+        password: &str,
+        confirmed: bool,
+    ) -> Result<(), AccountError> {
+        crate::auth::check_new_password(password)
+            .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.require(confirmed)?;
+        let (passwd, _) = self.read()?;
+        Self::managed_user(&passwd, name)?;
+        self.run(
+            "smbpasswd",
+            &["-a", "-s", name],
+            Some(&format!("{password}\n{password}\n")),
+        )?;
+        self.run("smbpasswd", &["-e", name], None)
+    }
+
+    /// Deletes a user created by Feroxd, its Samba password and its private group. Its files are not touched.
+    ///
+    /// # Errors
+    /// If the user does not exist or is not one of Feroxd's, a share still names it, or a tool refuses.
+    pub fn remove_user(&self, name: &str, confirmed: bool) -> Result<(), AccountError> {
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.require(confirmed)?;
+        let (passwd, _) = self.read()?;
+        Self::managed_user(&passwd, name)?;
+        let used = self.shares_using(name, false);
+        if !used.is_empty() {
+            return Err(AccountError::new(
+                ErrorKind::Conflict,
+                format!("{name} is still named by the shares: {}", used.join(", ")),
+            ));
+        }
+        // a user Samba does not know is not a problem
+        let _ = self.runner.run("smbpasswd", &["-x", name], TIMEOUT);
+        self.run("userdel", &[name], None)?;
+        // the private group goes with the user, unless somebody else still has it as primary group
+        let (passwd, group) = self.read()?;
+        let leftover = group
+            .iter()
+            .find(|g| g.name == name && in_range(g.gid))
+            .filter(|g| !passwd.iter().any(|u| u.gid == g.gid));
+        if leftover.is_some() {
+            self.run("groupdel", &[name], None)?;
+        }
+        Ok(())
+    }
+
+    /// Creates a group.
+    ///
+    /// # Errors
+    /// If the name is not acceptable or already used, or `groupadd` refuses.
+    pub fn add_group(&self, name: &str, confirmed: bool) -> Result<(), AccountError> {
+        validate_name(name)?;
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.require(confirmed)?;
+        let (passwd, group) = self.read()?;
+        if passwd.iter().any(|u| u.name == name) || group.iter().any(|g| g.name == name) {
+            return Err(AccountError::new(
+                ErrorKind::Conflict,
+                format!("the name {name:?} is already used on this machine"),
+            ));
+        }
+        let id = Self::free_id(&passwd, &group)?;
+        self.run("groupadd", &["-g", &id.to_string(), name], None)
+    }
+
+    /// Deletes a group created by Feroxd.
+    ///
+    /// # Errors
+    /// If it is not one of Feroxd's, a share still names it, or `groupdel` refuses.
+    pub fn remove_group(&self, name: &str, confirmed: bool) -> Result<(), AccountError> {
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.require(confirmed)?;
+        let (passwd, group) = self.read()?;
+        Self::managed_group(&passwd, &group, name)?;
+        let used = self.shares_using(name, true);
+        if !used.is_empty() {
+            return Err(AccountError::new(
+                ErrorKind::Conflict,
+                format!("@{name} is still named by the shares: {}", used.join(", ")),
+            ));
+        }
+        self.run("groupdel", &[name], None)
+    }
+
+    /// Puts a user in a group, or takes it out. Both must be Feroxd's.
+    ///
+    /// # Errors
+    /// If either is not one of Feroxd's, or `gpasswd` refuses.
+    pub fn set_member(
+        &self,
+        group_name: &str,
+        user: &str,
+        member: bool,
+        confirmed: bool,
+    ) -> Result<(), AccountError> {
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.require(confirmed)?;
+        let (passwd, group) = self.read()?;
+        Self::managed_user(&passwd, user)?;
+        let g = Self::managed_group(&passwd, &group, group_name)?;
+        if g.members.iter().any(|m| m == user) == member {
+            return Ok(());
+        }
+        self.run(
+            "gpasswd",
+            &[if member { "-a" } else { "-d" }, user, group_name],
+            None,
+        )
+    }
+}
+
+#[cfg(test)]
+pub mod testing;
+#[cfg(test)]
+mod tests;

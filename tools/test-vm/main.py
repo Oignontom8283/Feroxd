@@ -60,7 +60,7 @@ PROFILES = {
     "server": {
         "arch": "host", "layout": "root", "disk_mb": 3072, "system_mb": 2048, "ram_mb": 1024,
         "uuid": "7d2c91a4:5be0f6d3:92c4a1f8:03b7e65a", "md_meta": "1.2",
-        "extra_packages": "samba smartmontools quota",
+        "extra_packages": "samba smbclient smartmontools quota",
     },
     "ts219": {
         "arch": "armhf", "layout": "subdir", "disk_mb": 2048, "system_mb": 0, "ram_mb": 512,

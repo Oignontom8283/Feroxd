@@ -23,7 +23,8 @@ the page; and a panel of tasks and logs at the bottom (the arrow at its right hi
 |---|---|
 | Home | The NAS at a glance: name, uptime, load, memory, how full each volume is, the disks, and anything Feroxd could not read. Refreshes by itself. |
 | Disks | A grid of the disks and their partitions with their usage, and for the selected one its layout as a bar of partitions (free space between them included) and its details. When it is protected, it says why (the system lives on it, something is mounted from it, a RAID array uses it...). Changing disks is not available yet. |
-| Shares | The shares Samba serves. **Add** creates one on an existing folder, **Remove** stops sharing one that Feroxd created; the ones written in `smb.conf` are shown but not changed. When Samba has not been prepared yet, a button does it. See [shares.md](shares.md). |
+| Shares | The shares Samba serves. **Add** creates one on an existing folder, **Edit** changes who can use it, **Remove** stops sharing one that Feroxd created; the ones written in `smb.conf` are shown but not changed. When Samba has not been prepared yet, a button does it. See [shares.md](shares.md). |
+| Users | The users and groups that can be given access to shares: create them, change a password, put users in groups. See [users.md](users.md). |
 | Logs | What Feroxd recorded since it started, with a filter by level and by text. |
 | Settings | What the [configuration](configuration.md) says (to change it, edit the file and restart Feroxd), the Samba version and what Feroxd allows with it, the places Feroxd never alters, and the form to change the administrator password. |
 

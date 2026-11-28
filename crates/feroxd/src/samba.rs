@@ -79,7 +79,7 @@ pub struct SambaError {
 }
 
 impl SambaError {
-    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -137,6 +137,19 @@ pub struct NewShare {
     pub guest_ok: bool,
     /// Who may use it (empty: every user of Samba).
     pub valid_users: Vec<String>,
+}
+
+/// What to change in a share Feroxd created. What is `None` stays as it is.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShareChanges {
+    /// The description (an empty text removes it).
+    pub comment: Option<String>,
+    /// Clients cannot write.
+    pub read_only: Option<bool>,
+    /// Clients need no password.
+    pub guest_ok: Option<bool>,
+    /// Who may use it (an empty list means every user of Samba).
+    pub valid_users: Option<Vec<String>>,
 }
 
 /// What is known about Samba on this machine.
@@ -399,6 +412,19 @@ fn section_of(share: &NewShare, path: &str) -> Section {
     }
 }
 
+/// Sets a parameter of a section, keeping its place if it is there already; `None` removes it.
+fn set_param(section: &mut Section, key: &str, value: Option<&str>) {
+    let at = section.params.iter().position(|(k, _)| k == key);
+    match (at, value) {
+        (Some(i), Some(v)) => section.params[i].1 = v.to_owned(),
+        (Some(i), None) => {
+            section.params.remove(i);
+        }
+        (None, Some(v)) => section.params.push((key.to_owned(), v.to_owned())),
+        (None, None) => {}
+    }
+}
+
 /// The text of the managed file.
 #[must_use]
 pub fn render(sections: &[Section]) -> String {
@@ -496,7 +522,7 @@ impl<'a> Samba<'a> {
         }
     }
 
-    fn require_changes(&self, confirmed: bool) -> Result<(), SambaError> {
+    pub(crate) fn require_changes(&self, confirmed: bool) -> Result<(), SambaError> {
         match self.support()? {
             Support::Full => Ok(()),
             Support::Cautious if confirmed => Ok(()),
@@ -707,6 +733,77 @@ impl<'a> Samba<'a> {
             });
         }
         self.write_checked(&managed, name, false)
+    }
+
+    /// Changes a share that Feroxd created.
+    ///
+    /// # Errors
+    /// If a value is not acceptable, there is no such share, it was not created by Feroxd, Samba is not usable, or
+    /// Samba refuses the result (nothing is then changed).
+    pub fn update_share(
+        &self,
+        name: &str,
+        changes: &ShareChanges,
+        confirmed: bool,
+    ) -> Result<Applied, SambaError> {
+        if let Some(comment) = &changes.comment {
+            validate_text("the comment", comment, MAX_COMMENT_LEN)?;
+        }
+        for user in changes.valid_users.iter().flatten() {
+            validate_user(user)?;
+        }
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.require_changes(confirmed)?;
+        self.require_enabled()?;
+        let mut managed = self.read_managed()?;
+        let Some(section) = managed
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(name))
+        else {
+            let elsewhere = self
+                .effective()?
+                .iter()
+                .any(|s| s.name.eq_ignore_ascii_case(name));
+            return Err(if elsewhere {
+                SambaError::new(
+                    ErrorKind::Conflict,
+                    format!(
+                        "the share {name:?} is defined in {}, not by Feroxd: Feroxd leaves it alone",
+                        self.main_config.display()
+                    ),
+                )
+            } else {
+                SambaError::new(
+                    ErrorKind::NotFound,
+                    format!("there is no share named {name:?}"),
+                )
+            });
+        };
+        let share_name = section.name.clone();
+        if let Some(comment) = &changes.comment {
+            set_param(
+                section,
+                "comment",
+                Some(comment.as_str()).filter(|c| !c.is_empty()),
+            );
+        }
+        if let Some(read_only) = changes.read_only {
+            set_param(section, "read only", Some(yes_no(read_only)));
+        }
+        if let Some(guest) = changes.guest_ok {
+            set_param(section, "guest ok", Some(yes_no(guest)));
+        }
+        if let Some(users) = &changes.valid_users {
+            let joined = users.join(" ");
+            set_param(
+                section,
+                "valid users",
+                Some(joined.as_str()).filter(|u| !u.is_empty()),
+            );
+        }
+        self.write_checked(&managed, &share_name, true)
     }
 
     fn require_enabled(&self) -> Result<(), SambaError> {

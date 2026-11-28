@@ -1,12 +1,14 @@
 //! The Feroxd program: the web interface (`feroxd run`) and the command line that does everything the
 //! interface does.
 
+mod accounts;
 mod api;
 mod auth;
 mod cli;
 mod config;
 mod fsutil;
 mod machine;
+mod prompt;
 mod samba;
 mod serve;
 mod ui;

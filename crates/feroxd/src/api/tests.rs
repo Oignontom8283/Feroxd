@@ -851,3 +851,271 @@ async fn a_volume_whose_room_cannot_be_read_is_reported_not_invented() {
             .starts_with("volumes: room on /media/md0")
     }));
 }
+
+// ------------------------------------------------------------------------------------------- accounts
+
+fn accounts_app() -> (Router, Shared, tempfile::TempDir) {
+    use crate::accounts::testing::{fake, group, passwd};
+    use crate::samba::testing::{include_in, main_in};
+    let f = fake("4.17.12");
+    let dir = f.dir;
+    let source = reference_nas().with("/media/md0/Public/readme.txt", "");
+    let mut state = state_with(source, password());
+    {
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.runner = Arc::new(f.runner);
+        inner.samba_files = (main_in(dir.path()), include_in(dir.path()));
+        inner.account_files = (passwd(dir.path()), group(dir.path()));
+    }
+    samba_of(&state).enable(false).unwrap();
+    (router(state.clone()), state, dir)
+}
+
+fn post_json(uri: &str, cookie: &str, body: Value) -> Request<Body> {
+    request("POST", uri, Some(cookie), Some(body))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_account_endpoints_need_a_session() {
+    let (app, _, _dir) = accounts_app();
+    for (method, uri) in [
+        ("GET", "/api/accounts"),
+        ("POST", "/api/users"),
+        ("DELETE", "/api/users/anna"),
+        ("POST", "/api/groups"),
+        ("PUT", "/api/groups/family/members/anna"),
+        ("PATCH", "/api/shares/Photos"),
+    ] {
+        let body = (method == "POST" || method == "PATCH").then(|| serde_json::json!({}));
+        let (status, _, _) = send(&app, request(method, uri, None, body)).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn users_and_groups_are_created_listed_and_removed() {
+    let (app, state, _dir) = accounts_app();
+    let cookie = logged_in(&app).await;
+
+    let (status, _, body) = send(
+        &app,
+        post_json(
+            "/api/groups",
+            &cookie,
+            serde_json::json!({ "name": "family" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let user =
+        serde_json::json!({ "name": "anna", "password": "a good password", "groups": ["family"] });
+    let (status, _, body) = send(&app, post_json("/api/users", &cookie, user)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.to_string().contains("a good password"));
+
+    let (_, _, overview) = send(&app, get("/api/accounts", Some(&cookie))).await;
+    assert_eq!(overview["users"][0]["name"], "anna");
+    assert_eq!(overview["users"][0]["samba"], true);
+    assert_eq!(overview["users"][0]["groups"][0], "family");
+    assert_eq!(overview["groups"][0]["name"], "family");
+    assert_eq!(overview["groups"][0]["members"][0], "anna");
+
+    let path = "/api/users/anna/password";
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            path,
+            &cookie,
+            serde_json::json!({ "password": "another password" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send(
+        &app,
+        request(
+            "DELETE",
+            "/api/groups/family/members/anna",
+            Some(&cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &app,
+        request(
+            "PUT",
+            "/api/groups/family/members/anna",
+            Some(&cookie),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _, _) = send(
+        &app,
+        request("DELETE", "/api/users/anna", Some(&cookie), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &app,
+        request("DELETE", "/api/groups/family", Some(&cookie), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, overview) = send(&app, get("/api/accounts", Some(&cookie))).await;
+    assert!(
+        overview["users"].as_array().unwrap().is_empty()
+            && overview["groups"].as_array().unwrap().is_empty()
+    );
+
+    let journal: String = state
+        .journal
+        .recent(50)
+        .iter()
+        .map(|e| e.message.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        journal.contains("user anna created") && journal.contains("group family removed"),
+        "{journal}"
+    );
+    assert!(
+        !journal.contains("a good password") && !journal.contains("another password"),
+        "no password in the journal"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn account_mistakes_get_the_right_status() {
+    let (app, _, _dir) = accounts_app();
+    let cookie = logged_in(&app).await;
+    let create = |name: &str, password: &str| {
+        post_json(
+            "/api/users",
+            &cookie,
+            serde_json::json!({ "name": name, "password": password }),
+        )
+    };
+    assert_eq!(
+        send(&app, create("Anna", "a good password")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send(&app, create("anna", "short")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send(&app, create("maman", "a good password")).await.0,
+        StatusCode::CONFLICT,
+        "a user of the system"
+    );
+    assert_eq!(
+        send(&app, create("failsmb", "a good password")).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let unknown = post_json(
+        "/api/users",
+        &cookie,
+        serde_json::json!({ "name": "anna", "password": "a good password", "admin": true }),
+    );
+    assert!(send(&app, unknown).await.0.is_client_error());
+    assert_eq!(
+        send(
+            &app,
+            request("DELETE", "/api/users/maman", Some(&cookie), None)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        send(
+            &app,
+            request("DELETE", "/api/users/ghost", Some(&cookie), None)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &app,
+            request("DELETE", "/api/groups/staff", Some(&cookie), None)
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let (_, _, overview) = send(&app, get("/api/accounts", Some(&cookie))).await;
+    assert!(
+        overview["users"].as_array().unwrap().is_empty(),
+        "nothing was left by the refused requests"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn who_can_use_a_share_can_be_changed_and_blocks_the_removal_of_its_users() {
+    let (app, _, _dir) = accounts_app();
+    let cookie = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "a good password" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &cookie, user)).await.0,
+        StatusCode::OK
+    );
+    let share = photos_body("/media/md0/Public");
+    assert_eq!(
+        send(&app, post_json("/api/shares", &cookie, share)).await.0,
+        StatusCode::OK
+    );
+
+    let patch = request(
+        "PATCH",
+        "/api/shares/Photos",
+        Some(&cookie),
+        Some(serde_json::json!({ "valid_users": ["anna"], "read_only": false })),
+    );
+    let (status, _, body) = send(&app, patch).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
+    let photos = overview["shares"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Photos")
+        .unwrap()
+        .clone();
+    assert_eq!(photos["valid_users"][0], "anna");
+    assert_eq!(photos["read_only"], false);
+
+    let (status, _, body) = send(
+        &app,
+        request("DELETE", "/api/users/anna", Some(&cookie), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(body["error"].as_str().unwrap().contains("Photos"), "{body}");
+
+    let bad = request(
+        "PATCH",
+        "/api/shares/Photos",
+        Some(&cookie),
+        Some(serde_json::json!({ "valid_users": ["a b"] })),
+    );
+    assert_eq!(send(&app, bad).await.0, StatusCode::BAD_REQUEST);
+    let other = request(
+        "PATCH",
+        "/api/shares/Public",
+        Some(&cookie),
+        Some(serde_json::json!({ "read_only": true })),
+    );
+    assert_eq!(
+        send(&app, other).await.0,
+        StatusCode::CONFLICT,
+        "a share of smb.conf"
+    );
+}

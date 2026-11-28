@@ -136,7 +136,8 @@ input[type="text"], input[type="password"] { width: 100%; }
 .panel-box { background: var(--panel); border: 1px solid var(--line); }
 .panel-box > header { padding: 5px 10px; font-weight: 700; background: var(--bar); border-bottom: 1px solid var(--line); }
 .panel-body-box { padding: 8px 10px; min-width: 0; }
-.panel-body-box:has(> .grid-wrap:only-child) { padding: 0; }
+.panel-body-box:has(> .grid-wrap:only-child), .panel-body-box:has(> .toolbar) { padding: 0; }
+.panel-body-box > .toolbar { border-width: 0 0 1px; }
 .panel-body-box ul { margin: 2px 0 0; padding-left: 18px; }
 .props { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 6px 10px; margin: 0; align-items: center; }
 .props dt { color: var(--ink-soft); }
@@ -222,6 +223,10 @@ tr.lvl-warn td { background: var(--msg-warn-bg); }
 .win-close:hover { border-color: var(--line); background: var(--hover); }
 .win-body { padding: 12px; }
 .win > footer { display: flex; justify-content: flex-end; gap: 6px; padding: 8px 12px; background: var(--bar); border-top: 1px solid var(--line); }
+
+.access-list { max-height: 150px; overflow: auto; padding: 4px 8px; border: 1px solid var(--field-line); background: var(--panel); margin-bottom: 4px; }
+.access .check { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+.access-other { display: block; margin: 8px 0 3px; }
 
 /* ---- login */
 .login-bg { min-height: 100vh; display: grid; place-items: center; background: var(--page); padding: 12px; }
