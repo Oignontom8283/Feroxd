@@ -239,6 +239,9 @@ dependencies = [
 [[package]]
 name = "feroxd-sys"
 version = "0.1.0"
+dependencies = [
+ "rustix",
+]
 
 [[package]]
 name = "form_urlencoded"
