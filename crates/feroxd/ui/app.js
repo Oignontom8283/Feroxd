@@ -261,7 +261,13 @@ async function openRoute() {
       if (token !== routeToken) return;
       if (data && data.disks) remember(data);
       if (data && data.summary) remember(data.summary);
+      // a page that refreshes by itself keeps the keyboard focus on the same thing
+      const keep = page.contains(document.activeElement) && document.activeElement.dataset ? document.activeElement.dataset.focusKey : null;
       page.replaceChildren(route.render(data, { reload: () => show(false) }));
+      if (keep) {
+        const again = [...page.querySelectorAll("[data-focus-key]")].find((el) => el.dataset.focusKey === keep);
+        if (again) again.focus({ preventScroll: true });
+      }
       if (first) document.title = `${t(route.label)} – Feroxd`;
     } catch (e) {
       if (token !== routeToken || (e instanceof ApiError && e.status === 401)) return;

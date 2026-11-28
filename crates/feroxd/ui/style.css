@@ -29,6 +29,13 @@
   --seg-mounted: #5a9bd0;
   --seg-free: #62b062;
   --seg-unalloc: #ffffff;
+  --dm-bg: #f0f0f0;
+  --dm-label: #ececec;
+  --dm-edge: #8a8a8a;
+  --dm-part: #000080;
+  --dm-raid: #8a2f1a;
+  --dm-member: #6c737a;
+  --dm-unalloc: #000000;
   --msg-info-bg: #eef5fb;
   --msg-warn-bg: #fff8e1;
   --msg-error-bg: #fcebea;
@@ -55,6 +62,13 @@
     --seg-mounted: #3d79aa;
     --seg-free: #3f8a3f;
     --seg-unalloc: #26292c;
+    --dm-bg: #1d1f21;
+    --dm-label: #2d3033;
+    --dm-edge: #5a5f64;
+    --dm-part: #3151a6;
+    --dm-raid: #b0502f;
+    --dm-member: #6c737a;
+    --dm-unalloc: #000000;
     --msg-info-bg: #22343f;
     --msg-warn-bg: #413817;
     --msg-error-bg: #482423;
@@ -208,21 +222,69 @@ input[type="text"], input[type="password"] { width: 100%; }
 tr.lvl-error td { background: var(--msg-error-bg); }
 tr.lvl-warn td { background: var(--msg-warn-bg); }
 
-/* ---- disks */
-.legend { display: flex; flex-wrap: wrap; gap: 14px; list-style: none; padding: 0; margin: 0 0 8px; color: var(--ink-soft); }
-.legend li { display: flex; align-items: center; gap: 5px; }
-.swatch { width: 14px; height: 10px; }
-.swatch.protected, .seg.protected { background: var(--seg-protected); }
-.swatch.mounted, .seg.mounted { background: var(--seg-mounted); }
-.swatch.free, .seg.free { background: var(--seg-free); }
-.swatch.unalloc, .seg.unalloc { background: var(--seg-unalloc); border: 1px dashed var(--ink-soft); }
-.diskbar { display: flex; gap: 2px; min-height: 56px; padding: 0; }
-.seg { display: flex; flex-direction: column; justify-content: center; min-width: 44px; padding: 4px 8px; color: #fff; overflow: hidden; }
-.seg.unalloc { color: var(--ink-soft); }
-.seg.selected { outline: 2px solid var(--ink); outline-offset: -2px; }
-.seg-name { font-weight: 700; }
-.seg-label, .seg-size { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.disks-below { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 8px; align-items: start; }
+/* ---- disks: like the disk manager of Windows. Square, flat, close together. */
+.view:has(.diskmgr) { padding: 0; overflow: hidden; }
+.page.diskmgr { display: flex; flex-direction: column; height: 100%; gap: 0; }
+.diskmgr > .toolbar { border-width: 0 0 1px 0; }
+.dm-actions { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.panes { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--panel); }
+.vol-pane { position: relative; flex: none; height: var(--vol-h, 170px); border-bottom: 1px solid var(--line); }
+.vol-pane .splitter-y { top: auto; bottom: -4px; }
+.vol-scroll { height: 100%; overflow: auto; }
+.vol-grid { width: 100%; border-collapse: collapse; }
+.vol-grid th { padding: 2px 8px; }
+.vol-grid td { padding: 1px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 280px; word-break: normal; }
+.vol-grid td.num, .vol-grid th.num { text-align: right; }
+.vol-grid td.empty { white-space: normal; }
+.dm-cell { display: inline-flex; align-items: center; gap: 6px; }
+.graph-pane { flex: 1; min-height: 0; overflow: auto; background: var(--dm-bg); padding-bottom: 2px; }
+.drow { display: flex; align-items: stretch; min-width: min-content; margin: 3px 3px 0; min-height: 84px; }
+.dlabel { flex: 0 0 136px; padding: 5px 8px; line-height: 1.35; background: var(--dm-label); border: 1px solid; border-color: #fff var(--dm-edge) var(--dm-edge) #fff; cursor: default; overflow: hidden; }
+.dlabel.selected { background: var(--select); }
+.dlname { display: flex; align-items: center; gap: 4px; font-weight: 700; }
+.dblocks { flex: 1; display: flex; gap: 2px; margin-left: 2px; min-width: 0; }
+.dblock { display: flex; flex-direction: column; min-width: 64px; background: var(--panel); cursor: default; }
+.dhead { flex: none; display: flex; align-items: center; height: 14px; padding-left: 3px; color: #fff; background: var(--dm-part); }
+.dhead .icon { width: 11px; height: 11px; }
+.dblock.unalloc .dhead { background: var(--dm-unalloc); }
+.dblock.blank .dhead { background: var(--dm-unalloc); }
+.dblock.raid .dhead { background: var(--dm-raid); }
+.dblock.member .dhead { background: var(--dm-member); }
+.dbody { flex: 1; min-height: 0; padding: 5px 8px; overflow: hidden; border: 1px solid var(--dm-edge); border-top: 0; }
+.dname, .dline { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dname { font-weight: 700; }
+.dblock.member .dbody { background-image: repeating-linear-gradient(135deg, transparent 0 4px, #00000014 4px 5px); }
+.dblock.selected .dbody { background-image: repeating-linear-gradient(135deg, transparent 0 3px, #00000030 3px 4px); }
+.dblock:focus-visible, .dlabel:focus-visible { outline: 1px dotted var(--ink); outline-offset: -3px; }
+.dm-legend { display: flex; flex-wrap: wrap; gap: 4px 18px; padding: 6px 6px 2px; font-size: 12px; color: var(--ink); }
+.dm-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.dm-legend .sw { display: inline-block; width: 11px; height: 11px; }
+.sw.unalloc { background: var(--dm-unalloc); }
+.sw.part { background: var(--dm-part); }
+.sw.raid { background: var(--dm-raid); }
+.sw.member { background: var(--dm-member); }
+.dm-info { flex: none; padding: 3px 8px; font-size: 12px; background: var(--bar); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* ---- the menu of a right click */
+.ctxmenu { position: fixed; z-index: 60; min-width: 240px; max-width: min(92vw, 420px); padding: 2px; background: var(--panel); color: var(--ink); border: 1px solid #8c8c8c; box-shadow: 2px 3px 6px #0004; }
+.ctxmenu:focus { outline: 0; }
+.ctx-item { display: flex; align-items: flex-start; gap: 8px; width: 100%; padding: 4px 14px 4px 6px; font: inherit; color: inherit; text-align: left; background: none; border: 0; cursor: pointer; }
+.ctx-item:hover:not(.disabled), .ctx-item:focus-visible { background: var(--select); outline: 0; }
+.ctx-item.disabled { color: var(--ink-soft); cursor: default; }
+.ctx-item.danger:not(.disabled) .ctx-label { color: var(--bad); }
+.ctx-item .icon, .ctx-noicon { flex: none; width: 15px; height: 15px; margin-top: 1px; }
+.ctx-text { display: flex; flex-direction: column; min-width: 0; }
+.ctx-reason { font-size: 11px; font-style: italic; white-space: normal; }
+.ctx-sep { height: 1px; margin: 3px 2px; background: var(--line); }
+
+/* ---- the steps of an operation in a window */
+.wiz-h { margin: 12px 0 4px; }
+.wiz-steps { margin: 0; padding: 0; list-style: none; }
+.wiz-step { display: flex; gap: 8px; padding: 2px 0; color: var(--ink-soft); }
+.wiz-step.run { color: var(--ink); font-weight: 700; }
+.wiz-step.done { color: var(--ok); }
+.wiz-mark { width: 14px; text-align: center; }
+.wiz-props .props { margin-bottom: 10px; }
 
 /* ---- forms and windows */
 .frow { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 10px; align-items: start; margin-bottom: 10px; }

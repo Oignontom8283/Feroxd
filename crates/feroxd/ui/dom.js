@@ -55,6 +55,7 @@ const ICONS = {
   refresh: "M17.65 6.35A8 8 0 1 0 19.73 14h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z",
   logout: "M10 17l1.4-1.4-2.6-2.6H20v-2H8.8l2.6-2.6L10 7l-5 5 5 5zM4 5h8V3H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h8v-2H4V5z",
   server: "M4 3h16a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zm0 10h16a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM6 6v2h2V6H6zm0 10v2h2v-2H6z",
+  raid: "M3 3h18v7H3V3zm2 2v3h14V5H5zM3 13h18v8H3v-8zm2 2v4h14v-4H5zM7 6h2v1H7V6zm0 10h2v2H7v-2zm4 0h2v2h-2v-2z",
   part: "M3 6h18v12H3V6zm2 2v8h14V8H5z",
   user: "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-3.3 0-8 1.7-8 5v1h16v-1c0-3.3-4.7-5-8-5z",
   home: "M12 3 2 12h3v8h5v-6h4v6h5v-8h3L12 3z",

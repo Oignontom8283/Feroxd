@@ -6,11 +6,10 @@ import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
 import * as fmt from "../format.js";
-import { can } from "../perm.js";
-import { notice, field, openDialog, toast, button, grid, panel } from "../components.js";
+import { notice, field, openDialog, toast, button } from "../components.js";
 
 /** A text box to type the name of what will be erased. Returns {row, check(): throws if it is not typed}. */
-function confirmField(name, id = "confirm-name") {
+export function confirmField(name, id = "confirm-name") {
   const input = h("input", { id, type: "text", autocomplete: "off", spellcheck: "false", "aria-describedby": `${id}-help` });
   return {
     row: field(id, t("storage.confirm", { name }), input, t("storage.confirm_help")),
@@ -37,7 +36,7 @@ export function freeDevices(summary) {
   return list;
 }
 
-function partitionDialog(disk, reload) {
+export function partitionDialog(disk, reload) {
   const confirm = confirmField(disk.name);
   const rows = h("div", { class: "part-rows" });
   const sizes = [""];
@@ -86,7 +85,7 @@ function partitionDialog(disk, reload) {
   });
 }
 
-function formatDialog(device, reload) {
+export function formatDialog(device, reload) {
   const confirm = confirmField(device.name);
   const label = h("input", { id: "fmt-label", type: "text", maxlength: "16", autocomplete: "off" });
   openDialog({
@@ -137,7 +136,7 @@ function raidDialog(summary, reload, preselected) {
   });
 }
 
-function raidAddDialog(summary, device, reload) {
+export function raidAddDialog(summary, device, reload) {
   const confirm = confirmField(device.name);
   const array = h("select", { id: "add-array" }, summary.raids.map((r) => h("option", { value: r.name }, `${r.name} (${r.level || "?"})`)));
   openDialog({
@@ -147,7 +146,7 @@ function raidAddDialog(summary, device, reload) {
   });
 }
 
-function raidStopDialog(array, reload) {
+export function raidStopDialog(array, reload) {
   openDialog({
     title: t("storage.raid_stop_title", { name: array.name }),
     body: h("p", {}, t("storage.raid_stop_text", { name: array.name })),
@@ -155,7 +154,7 @@ function raidStopDialog(array, reload) {
   });
 }
 
-function volumeDialog(device, reload) {
+export function volumeDialog(device, reload) {
   const confirm = confirmField(device.name);
   const name = h("input", { id: "vol-name", type: "text", maxlength: "16", autocomplete: "off" });
   openDialog({
@@ -163,51 +162,4 @@ function volumeDialog(device, reload) {
     body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.format_warn", { name: device.name })), field("vol-name", t("storage.volume_name"), name, t("storage.volume_help")), confirm.row),
     actions: [{ label: t("storage.volume_create"), kind: "danger", run: async () => { confirm.check(); await api.createVolume(name.value.trim(), device.name, confirm.value()); started(reload); } }],
   });
-}
-
-/** The buttons for the item selected in the grid of the disks page ({kind: "disk"|"part", item, disk}). */
-export function actionButtons(summary, selected, reload) {
-  const item = selected && selected.item;
-  const free = Boolean(item && !item.protected);
-  const isDisk = Boolean(selected && selected.kind === "disk");
-  const isArray = Boolean(isDisk && item.kind === "raid");
-  const buttons = [];
-  if (can("disks.manage")) {
-    buttons.push(button(t("storage.partition"), { iconName: "disk", disabled: !(free && isDisk && !isArray), onClick: () => partitionDialog(item, reload) }));
-    buttons.push(button(t("storage.format"), { iconName: "trash", disabled: !free, onClick: () => formatDialog(item, reload) }));
-  }
-  if (can("raid.manage")) {
-    buttons.push(button(t("storage.raid_create"), { iconName: "plus", onClick: () => raidDialog(summary, reload, free && !isArray ? item.name : null) }));
-    buttons.push(button(t("storage.raid_add"), { iconName: "plus", disabled: !(free && !isArray && summary.raids.length), onClick: () => raidAddDialog(summary, item, reload) }));
-    const array = isArray ? summary.raids.find((r) => r.name === item.name) : null;
-    buttons.push(button(t("storage.raid_stop"), { iconName: "close", disabled: !(free && array), onClick: () => raidStopDialog(array, reload) }));
-  }
-  if (can("volumes.manage")) {
-    buttons.push(button(t("storage.volume_create"), { iconName: "folder", disabled: !free, onClick: () => volumeDialog(item, reload) }));
-  }
-  return buttons;
-}
-
-/** The volumes of Feroxd, with a button to remove one. */
-export function volumesPanel(volumes, reload) {
-  const remove = (v) =>
-    openDialog({
-      title: t("storage.volume_remove_title", { name: v.name }),
-      body: h("p", {}, t("storage.volume_remove_text", { path: v.mount_point })),
-      actions: [{ label: t("app.remove"), kind: "danger", run: async () => { await api.removeVolume(v.name); started(reload); } }],
-    });
-  return panel(
-    t("storage.volumes"),
-    grid(
-      [
-        { title: t("shares.name"), cell: (v) => h("strong", {}, v.name) },
-        { title: t("disks.col.device"), cell: (v) => h("code", {}, v.device) },
-        { title: t("disks.col.mounted"), cell: (v) => h("code", {}, v.mount_point) },
-        { title: t("disks.col.state"), cell: (v) => (v.mounted ? t("disks.mounted") : h("span", { class: "muted" }, t("storage.not_mounted"))) },
-        { title: "", cell: (v) => (can("volumes.manage") ? button(t("app.remove"), { iconName: "trash", onClick: () => remove(v) }) : ""), class: "actions" },
-      ],
-      volumes,
-      { empty: t("storage.no_volumes") },
-    ),
-  );
 }
