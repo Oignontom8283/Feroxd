@@ -99,7 +99,6 @@ const TEXTS = {
     "dash.disks_count": "{n} disks and volumes",
     "dash.protected_count": "Protected: {n}",
     "dash.free_count": "Free: {n}",
-    "dash.places": "Places Feroxd never alters",
     "dash.warnings": "Feroxd could not read everything",
 
     "disks.title": "Disks",
@@ -292,7 +291,6 @@ const TEXTS = {
     "dash.disks_count": "{n} disques et volumes",
     "dash.protected_count": "Protégés : {n}",
     "dash.free_count": "Libres : {n}",
-    "dash.places": "Endroits que Feroxd ne modifie jamais",
     "dash.warnings": "Feroxd n'a pas pu tout lire",
 
     "disks.title": "Disques",

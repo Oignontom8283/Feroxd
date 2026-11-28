@@ -313,10 +313,6 @@ fn format_status(s: &Summary) -> String {
         s.disks.len(),
         s.disks.len() - protected
     );
-    let _ = writeln!(out, "Places Feroxd never alters:");
-    for place in &s.protected_places {
-        let _ = writeln!(out, "  {}  ({})", place.path, place.reason);
-    }
     if !s.warnings.is_empty() {
         let _ = writeln!(out, "Warnings:");
         for w in &s.warnings {
@@ -1023,7 +1019,6 @@ mod tests {
             "512.0 KiB used of 1.0 MiB",
             "/media/md0 (ext4) 250.0 MiB used of 1000.0 MiB (25%)",
             "2 (1 protected, 1 free)",
-            "/  (the running system)",
             "- mounts: unreadable",
         ] {
             assert!(text.contains(expected), "{expected:?} missing from\n{text}");
