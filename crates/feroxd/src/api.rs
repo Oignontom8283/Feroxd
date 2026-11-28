@@ -14,7 +14,7 @@ use crate::samba::{
 use crate::webusers::{ADMIN, WebUsers};
 use axum::Json;
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::map_response;
@@ -26,6 +26,7 @@ use feroxd_sys::exec::Runner;
 use feroxd_sys::guard::Anchor;
 use feroxd_sys::source::Source;
 use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -318,6 +319,40 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, v)| v.to_owned())
 }
 
+/// The address a request comes from, as the connection says it (never a header). Without one (the tests, which do
+/// not open a connection) it is the machine itself.
+struct Client(IpAddr);
+
+impl<S: Send + Sync> FromRequestParts<S> for Client {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            parts
+                .extensions
+                .get::<ConnectInfo<crate::limits::Peer>>()
+                .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |c| c.0.0),
+        ))
+    }
+}
+
+/// A user name as it is written in the journal: no control characters, not too long.
+fn printable(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .take(64)
+        .collect()
+}
+
+/// Writes a failed login in the journal in the form that `fail2ban` reads (see `docs/fail2ban.md`). The address comes
+/// first and the user name, which anybody can choose, comes last: it cannot pass for another address.
+fn log_failed_login(state: &AppState, ip: IpAddr, user: &str) {
+    state.journal.warn(
+        "login",
+        &format!("login failed from {ip} user \"{}\"", printable(user)),
+    );
+}
+
 /// Who is making a request, once their session is checked.
 struct Authed {
     token: String,
@@ -403,12 +438,14 @@ static DUMMY_HASH: OnceLock<String> = OnceLock::new();
 
 async fn login(
     State(state): State<Shared>,
+    Client(ip): Client,
     Json(body): Json<LoginBody>,
 ) -> Result<Response, ApiError> {
-    if let Err(wait) = state.limiter.check() {
-        state
-            .journal
-            .warn("login", "too many wrong passwords: logins are paused");
+    if let Err(wait) = state.limiter.check(ip) {
+        state.journal.warn(
+            "login",
+            &format!("login blocked from {ip}: too many wrong passwords"),
+        );
         let mut err = ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many attempts, try again later",
@@ -451,12 +488,12 @@ async fn login(
     .await
     .unwrap_or(false);
     if !ok {
-        state.limiter.failure();
-        state.journal.warn("login", "wrong user name or password");
+        state.limiter.failure(ip);
+        log_failed_login(&state, ip, &username);
         tokio::time::sleep(Duration::from_millis(300)).await;
         return Err(ApiError::unauthorized());
     }
-    state.limiter.success();
+    state.limiter.success(ip);
     let token = state.sessions.create(&username).map_err(|e| {
         state.journal.error("login", &e.to_string());
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "cannot open a session")
@@ -780,6 +817,7 @@ struct OwnPasswordBody {
 async fn change_own_password(
     State(state): State<Shared>,
     who: Authed,
+    Client(ip): Client,
     Json(body): Json<OwnPasswordBody>,
 ) -> Result<Json<Changed>, ApiError> {
     if state.credentials() == Credentials::Open {
@@ -788,7 +826,7 @@ async fn change_own_password(
             "login is disabled (auth = \"none\"): there is no password to change",
         ));
     }
-    if let Err(wait) = state.limiter.check() {
+    if let Err(wait) = state.limiter.check(ip) {
         let mut err = ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many attempts, try again later",
@@ -814,16 +852,14 @@ async fn change_own_password(
                 .unwrap_or_default()
         };
         if !verify_password(&current_hash, &body.current) {
-            state.limiter.failure();
-            state
-                .journal
-                .warn("settings", &format!("{}: wrong current password", who.user));
+            state.limiter.failure(ip);
+            log_failed_login(&state, ip, &who.user);
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "the current password is not right",
             ));
         }
-        state.limiter.success();
+        state.limiter.success(ip);
         if who.user == ADMIN {
             let hash = auth::hash_password(&body.password).map_err(|e| {
                 state.journal.error("settings", &e.to_string());

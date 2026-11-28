@@ -1,0 +1,10 @@
+# Feroxd: ban an address that keeps giving wrong passwords (see docs/fail2ban.md).
+[feroxd]
+enabled  = true
+filter   = feroxd
+logpath  = /var/log/feroxd/feroxd-*.log
+# the port of `bind` in the configuration of Feroxd
+port     = 8080
+maxretry = 5
+findtime = 10m
+bantime  = 1h

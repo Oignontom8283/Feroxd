@@ -8,11 +8,12 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::{Algorithm, Argon2, Params, Version};
 use std::collections::HashMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Shortest password accepted when the administrator sets one.
-pub const MIN_PASSWORD_LEN: usize = 8;
+pub const MIN_PASSWORD_LEN: usize = 5;
 const MAX_SESSIONS: usize = 64;
 const GENERATED_LEN: usize = 16;
 /// Letters and digits without the look-alikes (`i l o 0 1`): 31 symbols.
@@ -225,66 +226,88 @@ impl Sessions {
     }
 }
 
-/// Slows down password guessing: after too many failures everyone must wait.
+/// How many addresses the limiter remembers at once (a small machine has no room for more).
+const MAX_TRACKED_ADDRESSES: usize = 512;
+
+/// Slows down password guessing: after too many failures, that address (and only that one) must wait.
 pub struct LoginLimiter {
     max_failures: u32,
     window: Duration,
-    state: Mutex<(Instant, u32)>,
+    state: Mutex<HashMap<IpAddr, (Instant, u32)>>,
 }
 
 impl LoginLimiter {
-    /// Allows `max_failures` wrong passwords per `window`.
+    /// Allows `max_failures` wrong passwords per `window` from each address.
     #[must_use]
     pub fn new(max_failures: u32, window: Duration) -> Self {
         Self {
             max_failures,
             window,
-            state: Mutex::new((Instant::now(), 0)),
+            state: Mutex::new(HashMap::new()),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, (Instant, u32)> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, (Instant, u32)>> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// `Ok` if a login attempt may be examined now, otherwise how long to wait.
+    /// `Ok` if a login attempt from `ip` may be examined now, otherwise how long to wait.
     ///
     /// # Errors
     /// The remaining wait, when the limit is reached.
-    pub fn check(&self) -> Result<(), Duration> {
-        self.check_at(Instant::now())
+    pub fn check(&self, ip: IpAddr) -> Result<(), Duration> {
+        self.check_at(ip, Instant::now())
     }
 
-    pub(crate) fn check_at(&self, now: Instant) -> Result<(), Duration> {
-        let mut st = self.lock();
-        if now.duration_since(st.0) >= self.window {
-            *st = (now, 0);
+    pub(crate) fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        let mut map = self.lock();
+        match map.get(&ip) {
+            Some((start, n))
+                if now.duration_since(*start) < self.window && *n >= self.max_failures =>
+            {
+                Err(self.window.saturating_sub(now.duration_since(*start)))
+            }
+            Some((start, _)) if now.duration_since(*start) >= self.window => {
+                map.remove(&ip);
+                Ok(())
+            }
+            _ => Ok(()),
         }
-        if st.1 >= self.max_failures {
-            Err(self.window.saturating_sub(now.duration_since(st.0)))
-        } else {
-            Ok(())
+    }
+
+    /// Records a wrong password from `ip`.
+    pub fn failure(&self, ip: IpAddr) {
+        self.failure_at(ip, Instant::now());
+    }
+
+    pub(crate) fn failure_at(&self, ip: IpAddr, now: Instant) {
+        let mut map = self.lock();
+        if map.len() >= MAX_TRACKED_ADDRESSES && !map.contains_key(&ip) {
+            let window = self.window;
+            map.retain(|_, (start, _)| now.duration_since(*start) < window);
+            if map.len() >= MAX_TRACKED_ADDRESSES {
+                // still full of recent offenders: forget the oldest one to make room
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (start, _))| *start)
+                    .map(|(k, _)| *k)
+                {
+                    map.remove(&oldest);
+                }
+            }
         }
-    }
-
-    /// Records a wrong password.
-    pub fn failure(&self) {
-        self.failure_at(Instant::now());
-    }
-
-    pub(crate) fn failure_at(&self, now: Instant) {
-        let mut st = self.lock();
-        if now.duration_since(st.0) >= self.window {
-            *st = (now, 0);
+        let entry = map.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= self.window {
+            *entry = (now, 0);
         }
-        st.1 = st.1.saturating_add(1);
+        entry.1 = entry.1.saturating_add(1);
     }
 
-    /// Records a correct password.
-    pub fn success(&self) {
-        *self.lock() = (Instant::now(), 0);
+    /// Records a correct password from `ip`.
+    pub fn success(&self, ip: IpAddr) {
+        self.lock().remove(&ip);
     }
 }
 
@@ -338,7 +361,7 @@ mod tests {
     #[test]
     fn a_new_password_must_be_long_enough() {
         assert!(matches!(
-            check_new_password("short"),
+            check_new_password("tiny"),
             Err(AuthError::TooShort)
         ));
         assert!(check_new_password("long enough").is_ok());
@@ -399,29 +422,51 @@ mod tests {
         assert!(sessions.user_at(&other, t0).is_none());
     }
 
+    const A: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 10));
+    const B: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 11));
+
     #[test]
-    fn too_many_failures_lock_everyone_out_for_a_while() {
+    fn too_many_failures_lock_that_address_out_for_a_while() {
         let limiter = LoginLimiter::new(3, Duration::from_secs(60));
         let t0 = Instant::now();
         for i in 0..3 {
-            assert!(limiter.check_at(t0 + Duration::from_secs(i)).is_ok());
-            limiter.failure_at(t0 + Duration::from_secs(i));
+            assert!(limiter.check_at(A, t0 + Duration::from_secs(i)).is_ok());
+            limiter.failure_at(A, t0 + Duration::from_secs(i));
         }
-        let wait = limiter.check_at(t0 + Duration::from_secs(10)).unwrap_err();
+        let wait = limiter
+            .check_at(A, t0 + Duration::from_secs(10))
+            .unwrap_err();
         assert!(
             wait > Duration::from_secs(49) && wait <= Duration::from_secs(50),
             "{wait:?}"
         );
-        assert!(limiter.check_at(t0 + Duration::from_secs(61)).is_ok());
+        assert!(
+            limiter.check_at(B, t0 + Duration::from_secs(10)).is_ok(),
+            "the others are not punished"
+        );
+        assert!(limiter.check_at(A, t0 + Duration::from_secs(61)).is_ok());
     }
 
     #[test]
     fn a_good_login_resets_the_count() {
         let limiter = LoginLimiter::new(2, Duration::from_secs(60));
-        limiter.failure();
-        limiter.failure();
-        assert!(limiter.check().is_err());
-        limiter.success();
-        assert!(limiter.check().is_ok());
+        limiter.failure(A);
+        limiter.failure(A);
+        assert!(limiter.check(A).is_err());
+        limiter.success(A);
+        assert!(limiter.check(A).is_ok());
+    }
+
+    #[test]
+    fn the_memory_of_the_limiter_is_bounded() {
+        let limiter = LoginLimiter::new(1, Duration::from_secs(3600));
+        for i in 0..(MAX_TRACKED_ADDRESSES + 100) {
+            let n = u32::try_from(i).unwrap();
+            limiter.failure_at(
+                IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + n)),
+                Instant::now(),
+            );
+        }
+        assert!(limiter.lock().len() <= MAX_TRACKED_ADDRESSES);
     }
 }

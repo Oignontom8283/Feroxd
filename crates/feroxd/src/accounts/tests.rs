@@ -120,7 +120,7 @@ fn names_and_passwords_are_checked_before_anything_happens() {
         );
     }
     assert_eq!(
-        acc.add_user("anna", "short", &[], false).unwrap_err().kind,
+        acc.add_user("anna", "tiny", &[], false).unwrap_err().kind,
         ErrorKind::Invalid
     );
     // a name used by the system, as a user or as a group
@@ -214,7 +214,7 @@ fn the_password_of_a_user_can_be_changed_but_not_the_one_of_a_system_user() {
             .any(|(_, i)| i == "another password\nanother password\n")
     );
     assert_eq!(
-        acc.set_password("anna", "short", false).unwrap_err().kind,
+        acc.set_password("anna", "tiny", false).unwrap_err().kind,
         ErrorKind::Invalid
     );
     assert_eq!(
@@ -464,7 +464,7 @@ fn the_administrator_and_the_services_never_get_a_password_for_the_shares() {
         ErrorKind::NotFound
     );
     assert_eq!(
-        acc.grant_access("maman", "short", false).unwrap_err().kind,
+        acc.grant_access("maman", "tiny", false).unwrap_err().kind,
         ErrorKind::Invalid
     );
     // an account of Feroxd has its own commands

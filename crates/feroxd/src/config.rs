@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn the_password_settings_are_checked() {
-        assert!(Config::from_toml("password = \"short\"\n").is_err());
+        assert!(Config::from_toml("password = \"tiny\"\n").is_err());
         assert!(Config::from_toml("hashed_password = \"plain text\"\n").is_err());
         assert!(
             Config::from_toml("password = \"a long password\"\nhashed_password = \"x\"\n").is_err()

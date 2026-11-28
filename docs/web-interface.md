@@ -11,8 +11,8 @@ Log in with a user name and a password: `admin` and the administrator password, 
 see only the pages they have a permission for ([permissions.md](permissions.md)), and always **My account**, where they
 change their password.
 
-With `auth = "password"` the interface asks for the administrator password. After five wrong passwords in a minute,
-logins are paused for a while. A login lasts `session_hours` hours; restarting Feroxd logs everybody out.
+With `auth = "password"` the interface asks for the administrator password. After five wrong passwords in a minute from
+the same address, logins from it are paused for a while; see [fail2ban.md](fail2ban.md) to ban such addresses. A login lasts `session_hours` hours; restarting Feroxd logs everybody out.
 
 With `auth = "none"` there is no login screen. Only do that on a machine that nobody else can reach.
 

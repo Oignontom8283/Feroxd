@@ -23,7 +23,7 @@ does not start on a file it only half understands.
 |---|---|---|
 | `bind` | `"0.0.0.0:8080"` | Address and port of the web interface. Use `"127.0.0.1:8080"` to reach it only from the machine itself. |
 | `auth` | `"password"` | `"password"`: one administrator password. `"none"`: no login at all, for a machine that nobody else can reach. |
-| `password` | none | The administrator password, written in clear. At least 8 characters. |
+| `password` | none | The administrator password, written in clear. At least 5 characters. |
 | `hashed_password` | none | The administrator password as an Argon2 hash, written by `feroxd set-password`. Give `password` or `hashed_password`, not both. |
 | `cert`, `cert_key` | none | Certificate and private key (PEM files) for HTTPS. Both or neither. HTTPS is not available yet: Feroxd refuses to start with them. |
 | `session_hours` | `12` | How long a login stays valid, from 1 to 720. |

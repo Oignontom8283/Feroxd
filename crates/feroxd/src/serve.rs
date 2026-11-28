@@ -146,9 +146,12 @@ pub fn run(config_path: &Path) -> ExitCode {
             crate::limits::MAX_PER_ADDRESS,
             crate::limits::IDLE_TIMEOUT,
         );
-        axum::serve(listener, api::router(state))
-            .with_graceful_shutdown(shutdown_signal())
-            .await
+        axum::serve(
+            listener,
+            api::router(state).into_make_service_with_connect_info::<crate::limits::Peer>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await
     });
     match result {
         Ok(()) => {

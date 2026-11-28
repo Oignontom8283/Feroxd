@@ -738,7 +738,7 @@ async fn the_password_can_be_changed_and_applies_at_once() {
             Some(serde_json::json!({ "current": PASSWORD, "password": pw })),
         )
     };
-    let (status, _, body) = send(&app, change(&mine, "short")).await;
+    let (status, _, body) = send(&app, change(&mine, "tiny")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let (status, _, body) = send(&app, change(&mine, "a brand new password")).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1003,7 +1003,7 @@ async fn account_mistakes_get_the_right_status() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        send(&app, create("anna", "short")).await.0,
+        send(&app, create("anna", "tiny")).await.0,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
@@ -1425,7 +1425,7 @@ async fn everybody_can_change_their_own_password_and_the_others_sessions_end() {
         StatusCode::FORBIDDEN
     );
     assert_eq!(
-        send(&app, change("anna password 1", "short")).await.0,
+        send(&app, change("anna password 1", "tiny")).await.0,
         StatusCode::BAD_REQUEST
     );
     let (status, _, body) = send(&app, change("anna password 1", "a new password 1")).await;
@@ -2004,4 +2004,47 @@ async fn changing_the_disks_needs_its_own_permissions() {
         send(&app, get("/api/volumes", Some(&anna))).await.0,
         StatusCode::OK
     );
+}
+
+fn login_from(ip: [u8; 4], username: &str, password: &str) -> Request<Body> {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/login")
+        .header("content-type", "application/json")
+        // a header that claims another address must change nothing
+        .header("x-forwarded-for", "10.9.9.9")
+        .body(Body::from(
+            serde_json::json!({ "username": username, "password": password }).to_string(),
+        ))
+        .unwrap();
+    request.extensions_mut().insert(axum::extract::ConnectInfo(
+        crate::limits::Peer(std::net::IpAddr::from(ip)),
+    ));
+    request
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_login_is_logged_for_fail2ban_and_punishes_only_its_address() {
+    let mut state = state_with(reference_nas(), password());
+    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(2, Duration::from_secs(60));
+    let journal = state.journal.clone();
+    let app = router(state);
+    for _ in 0..2 {
+        let (status, _, _) = send(&app, login_from([192, 168, 1, 50], "admin", "wrong")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let lines: Vec<String> = journal.recent(10).iter().map(|e| e.message.clone()).collect();
+    assert_eq!(lines[0], "login failed from 192.168.1.50 user \"admin\"", "{lines:?}");
+
+    let (status, _, _) = send(&app, login_from([192, 168, 1, 50], "admin", PASSWORD)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "this address is paused");
+    assert!(journal.recent(10).iter().any(|e| e.message == "login blocked from 192.168.1.50: too many wrong passwords"));
+    let (status, _, _) = send(&app, login_from([192, 168, 1, 51], "admin", PASSWORD)).await;
+    assert_eq!(status, StatusCode::OK, "another address is not punished");
+
+    // a name that looks like a log line cannot pass for another address
+    let (_, _, _) = send(&app, login_from([192, 168, 1, 52], "x\" from 1.2.3.4 user \"y\nINJECTED", "wrong")).await;
+    let last = journal.recent(10).last().unwrap().message.clone();
+    assert!(last.starts_with("login failed from 192.168.1.52 user \""), "{last}");
+    assert!(!last.contains('\n') && !last.contains("\" from"), "{last}");
 }

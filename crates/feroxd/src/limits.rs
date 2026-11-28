@@ -5,7 +5,8 @@
 //! at most [`MAX_PER_ADDRESS`] to the same address (the others are closed at once, so that one machine cannot take all
 //! the places). A connection that neither sends nor receives anything for [`IDLE_TIMEOUT`] is closed.
 
-use axum::serve::Listener;
+use axum::extract::connect_info::Connected;
+use axum::serve::{IncomingStream, Listener};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -26,6 +27,16 @@ pub const MAX_PER_ADDRESS: usize = 16;
 
 /// A connection that does nothing for this long is closed.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The address a request comes from: the one of the connection itself, never a header that a client could write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer(pub IpAddr);
+
+impl Connected<IncomingStream<'_, Limited>> for Peer {
+    fn connect_info(stream: IncomingStream<'_, Limited>) -> Self {
+        Self(stream.remote_addr().ip())
+    }
+}
 
 /// A listener with a limit on the number of connections.
 pub struct Limited {
