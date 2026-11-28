@@ -236,9 +236,12 @@ pub enum ShareAction {
         /// Clients need no password
         #[arg(long)]
         guest: bool,
-        /// Who may use it: a user, or @group (repeat for several; default: every Samba user)
-        #[arg(long = "user", value_name = "USER")]
+        /// Who may use it: a user, or @group (repeat for several). Without --user and --everyone, nobody can yet.
+        #[arg(long = "user", value_name = "USER", conflicts_with = "everyone")]
         users: Vec<String>,
+        /// Every user who has a password for the shares may use it
+        #[arg(long)]
+        everyone: bool,
         /// Accept to change a Samba newer than the tested versions
         #[arg(long)]
         confirm: bool,
@@ -263,11 +266,14 @@ pub enum ShareAction {
         #[arg(long)]
         no_guest: bool,
         /// Who may use it: a user or @group (repeat for several)
-        #[arg(long = "user", value_name = "USER", conflicts_with = "all_users")]
+        #[arg(long = "user", value_name = "USER", conflicts_with_all = ["everyone", "nobody"])]
         users: Vec<String>,
-        /// Every Samba user may use it
+        /// Every user who has a password for the shares may use it
+        #[arg(long, conflicts_with = "nobody")]
+        everyone: bool,
+        /// Nobody may use it (the share is not served)
         #[arg(long)]
-        all_users: bool,
+        nobody: bool,
         /// Accept to change a Samba newer than the tested versions
         #[arg(long)]
         confirm: bool,
@@ -357,6 +363,7 @@ pub fn main() -> ExitCode {
                 read_only,
                 guest,
                 users,
+                everyone,
                 confirm,
             } => {
                 let share = NewShare {
@@ -365,6 +372,7 @@ pub fn main() -> ExitCode {
                     read_only: *read_only,
                     guest_ok: *guest,
                     valid_users: users.clone(),
+                    everyone: *everyone,
                 };
                 share_add(&cli, path, &share, *confirm)
             }
@@ -376,14 +384,26 @@ pub fn main() -> ExitCode {
                 guest,
                 no_guest,
                 users,
-                all_users,
+                everyone,
+                nobody,
                 confirm,
             } => {
                 let changes = ShareChanges {
                     comment: comment.clone(),
                     read_only: (*read_only || *read_write).then_some(*read_only),
                     guest_ok: (*guest || *no_guest).then_some(*guest),
-                    valid_users: (*all_users || !users.is_empty()).then(|| users.clone()),
+                    valid_users: if *nobody {
+                        Some(Vec::new())
+                    } else {
+                        (!users.is_empty()).then(|| users.clone())
+                    },
+                    everyone: if *everyone {
+                        Some(true)
+                    } else if *nobody || !users.is_empty() {
+                        Some(false)
+                    } else {
+                        None
+                    },
                 };
                 share_set(&cli, name, &changes, *confirm)
             }
@@ -799,9 +819,14 @@ fn format_shares(shares: &[Share]) -> String {
             access.join(", "),
             if s.managed { "yes" } else { "no (smb.conf)" }
         );
-        if !s.valid_users.is_empty() {
-            let _ = writeln!(out, "    users: {}", s.valid_users.join(", "));
-        }
+        let who = if s.everyone {
+            "everyone".to_owned()
+        } else if s.valid_users.is_empty() || !s.available {
+            "nobody (not served until a user or everyone is chosen)".to_owned()
+        } else {
+            s.valid_users.join(", ")
+        };
+        let _ = writeln!(out, "    may use it: {who}");
         if let Some(comment) = &s.comment {
             let _ = writeln!(out, "    {comment}");
         }
@@ -1137,7 +1162,7 @@ fn share_set(cli: &Cli, name: &str, changes: &ShareChanges, confirm: bool) -> Ex
     if *changes == ShareChanges::default() {
         return report_error(
             cli,
-            "nothing to change: give --user, --all-users, --comment, --read-only, --read-write, --guest or --no-guest",
+            "nothing to change: give --user, --everyone, --nobody, --comment, --read-only, --read-write, --guest or --no-guest",
         );
     }
     let runner = RealRunner::new();
@@ -1386,6 +1411,7 @@ mod tests {
                     read_only: true,
                     guest: false,
                     users: vec!["maman".to_owned(), "@family".to_owned()],
+                    everyone: false,
                     confirm: false,
                 }
             }
@@ -1414,6 +1440,8 @@ mod tests {
                 read_only: false,
                 guest_ok: true,
                 valid_users: vec![],
+                everyone: true,
+                available: true,
                 managed: false,
             },
             Share {
@@ -1423,6 +1451,8 @@ mod tests {
                 read_only: true,
                 guest_ok: false,
                 valid_users: vec!["maman".to_owned()],
+                everyone: false,
+                available: true,
                 managed: true,
             },
         ];
@@ -1438,7 +1468,8 @@ mod tests {
             photos.contains("read-only") && photos.ends_with("yes"),
             "{photos}"
         );
-        assert!(text.contains("users: maman") && text.contains("Family"));
+        assert!(text.contains("may use it: maman") && text.contains("Family"));
+        assert!(text.contains("may use it: everyone"), "{text}");
         assert_eq!(format_shares(&[]), "no share\n");
     }
 
@@ -1525,7 +1556,21 @@ mod tests {
             parse(&["permissions"]).unwrap().command,
             Command::Permissions
         );
-        assert!(parse(&["share", "set", "Photos", "--user", "anna", "--all-users"]).is_err());
+        assert!(parse(&["share", "set", "Photos", "--user", "anna", "--everyone"]).is_err());
+        assert!(parse(&["share", "set", "Photos", "--nobody", "--everyone"]).is_err());
+        assert!(parse(&["share", "set", "Photos", "--nobody"]).is_ok());
+        assert!(
+            parse(&[
+                "share",
+                "add",
+                "P",
+                "/srv/p",
+                "--user",
+                "anna",
+                "--everyone"
+            ])
+            .is_err()
+        );
         assert!(parse(&["share", "set", "Photos", "--read-only", "--read-write"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--guest", "--no-guest"]).is_err());
         assert!(

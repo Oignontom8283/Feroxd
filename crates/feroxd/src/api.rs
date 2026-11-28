@@ -786,6 +786,9 @@ struct ShareBody {
     guest_ok: bool,
     #[serde(default)]
     valid_users: Vec<String>,
+    /// Every user of Samba may use it. Without this and without users, nobody may.
+    #[serde(default)]
+    everyone: bool,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
@@ -817,6 +820,7 @@ async fn share_add(
             read_only: body.read_only,
             guest_ok: body.guest_ok,
             valid_users: body.valid_users,
+            everyone: body.everyone,
         };
         let applied = samba_of(&state)
             .add_share(&place, &share, body.confirm)
@@ -904,6 +908,7 @@ struct ShareUpdateBody {
     read_only: Option<bool>,
     guest_ok: Option<bool>,
     valid_users: Option<Vec<String>>,
+    everyone: Option<bool>,
     #[serde(default)]
     confirm: bool,
 }
@@ -921,6 +926,7 @@ async fn share_update(
             read_only: body.read_only,
             guest_ok: body.guest_ok,
             valid_users: body.valid_users,
+            everyone: body.everyone,
         };
         let applied = samba_of(&state)
             .update_share(&name, &changes, body.confirm)
