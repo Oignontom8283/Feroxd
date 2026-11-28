@@ -33,6 +33,9 @@ const ASSETS: &[Asset] = &[
     asset!("/dom.js", JS, "dom.js"),
     asset!("/format.js", JS, "format.js"),
     asset!("/perm.js", JS, "perm.js"),
+    asset!("/splitter.js", JS, "splitter.js"),
+    asset!("/contextmenu.js", JS, "contextmenu.js"),
+    asset!("/disk-model.js", JS, "disk-model.js"),
     asset!("/widgets.js", JS, "widgets.js"),
     asset!("/i18n.js", JS, "i18n.js"),
     asset!("/pages/account.js", JS, "pages/account.js"),
@@ -42,6 +45,7 @@ const ASSETS: &[Asset] = &[
     asset!("/pages/settings.js", JS, "pages/settings.js"),
     asset!("/pages/shares.js", JS, "pages/shares.js"),
     asset!("/pages/storage-actions.js", JS, "pages/storage-actions.js"),
+    asset!("/pages/storage-wizards.js", JS, "pages/storage-wizards.js"),
     asset!("/pages/users.js", JS, "pages/users.js"),
 ];
 

@@ -1,0 +1,452 @@
+// What the entries of the menu of the disks page do. Some open one of the windows of `storage-actions.js` (they erase
+// what is on a device, so they ask to type its name); the others chain several operations, for example "new volume" in
+// the room next to the system: add a partition there, format it, mount it. Each step is a task of the server and the
+// window shows where it is. The server checks everything again; nothing here is a protection.
+
+import { h } from "../dom.js";
+import { t } from "../i18n.js";
+import { api, ApiError } from "../api.js";
+import * as fmt from "../format.js";
+import { notice, field, openDialog, toast, properties } from "../components.js";
+import { raidCard } from "../widgets.js";
+import { findBlock, raidCandidates, SECTOR, MIB } from "../disk-model.js";
+import { partitionDialog, formatDialog, raidAddDialog, raidStopDialog, volumeDialog, confirmField, freeDevices } from "./storage-actions.js";
+
+export const ACTION_ICON = {
+  newVolume: "folder",
+  newSimpleVolume: "part",
+  createRaid: "raid",
+  prepareDisk: "disk",
+  format: "trash",
+  deletePartition: "trash",
+  addToRaid: "plus",
+  dissolveRaid: "close",
+  stopRaid: "close",
+  removeVolume: "trash",
+};
+
+/** The fewest members each level needs. */
+const MIN_MEMBERS = { 0: 2, 1: 2, 5: 3, 6: 4, 10: 4 };
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Waits for the task the server started to end; throws what went wrong. */
+async function waitTask(started) {
+  const id = started.task;
+  for (let i = 0; i < 400; i += 1) {
+    await sleep(600);
+    let list;
+    try {
+      list = await api.tasks();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 403) {
+        // not allowed to read the tasks: give it time, the next step reports a failure of its own
+        await sleep(3000);
+        return;
+      }
+      throw e;
+    }
+    const task = list.find((x) => x.id === id);
+    if (!task || task.state === "running") continue;
+    if (task.state === "succeeded") return;
+    throw new Error(task.detail || t("err.generic"));
+  }
+  throw new Error(t("wiz.timeout"));
+}
+
+/** A list of the steps, each marked while it runs and when it is done. Returns {node, run(steps)}. */
+function stepList(labels) {
+  const items = labels.map((text) => h("li", { class: "wiz-step" }, h("span", { class: "wiz-mark" }, "·"), h("span", {}, text)));
+  const mark = (i, state) => {
+    const el = items[i];
+    el.className = `wiz-step ${state}`;
+    el.firstChild.textContent = state === "done" ? "✔" : state === "run" ? "…" : "·";
+  };
+  return {
+    node: h("ol", { class: "wiz-steps" }, items),
+    async run(steps) {
+      for (let i = 0; i < steps.length; i += 1) {
+        mark(i, "run");
+        await steps[i]();
+        mark(i, "done");
+      }
+    },
+  };
+}
+
+function number(value, name, min, max) {
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < min || n > max) throw new Error(t("wiz.bad_number", { name, min, max }));
+  return n;
+}
+
+function finish(ctx, text) {
+  toast(text);
+  setTimeout(ctx.reload, 600);
+}
+
+function unusedName(base, taken) {
+  let n = 1;
+  let name = base;
+  while (taken.has(name)) {
+    n += 1;
+    name = `${base}${n}`;
+  }
+  return name;
+}
+
+/** The disk named in the summary. */
+function diskNamed(summary, name) {
+  return summary.disks.find((d) => d.name === name);
+}
+
+/** The partition that now starts where the room did, found after the task that made it. */
+async function partitionAt(disk, start) {
+  for (let i = 0; i < 20; i += 1) {
+    const summary = await api.summary();
+    const d = diskNamed(summary, disk);
+    const p = d && d.partitions.find((x) => x.start_sector === start);
+    if (p) return p.name;
+    await sleep(500);
+  }
+  throw new Error(t("wiz.not_shown"));
+}
+
+// -------------------------------------------------------------------------------------------- volumes in the room
+
+function roomWizard(block, ctx, mode) {
+  const { summary, volumes } = ctx;
+  const disk = diskNamed(summary, block.disk);
+  const region = block.region;
+  const maxMib = Math.floor(region.size_sectors / MIB);
+  const taken = new Set(volumes.map((v) => v.name));
+  const size = h("input", { id: "wiz-size", type: "text", inputmode: "numeric", value: String(maxMib), autocomplete: "off" });
+  const name = h("input", { id: "wiz-name", type: "text", maxlength: "16", value: unusedName("data", taken), autocomplete: "off" });
+  const label = h("input", { id: "wiz-label", type: "text", maxlength: "16", autocomplete: "off" });
+  const feroxd = mode === "feroxd";
+  const others = disk.partitions.map((p) => p.name).join(", ");
+  const steps = stepList([
+    t("wiz.step.partition", { disk: block.disk }),
+    t("wiz.step.format"),
+    ...(feroxd ? [t("wiz.step.mount", { path: `/srv/volumes/${name.value}` })] : []),
+  ]);
+  name.addEventListener("input", () => {
+    const last = steps.node.lastChild;
+    if (feroxd && last) last.lastChild.textContent = t("wiz.step.mount", { path: `/srv/volumes/${name.value.trim()}` });
+  });
+  openDialog({
+    title: feroxd ? t("wiz.volume_title", { disk: block.disk }) : t("wiz.simple_title", { disk: block.disk }),
+    body: h(
+      "form",
+      { onsubmit: (e) => e.preventDefault() },
+      notice("info", "", t("wiz.untouched", { disk: block.disk, parts: others })),
+      field("wiz-size", t("wiz.size"), size, t("wiz.size_help", { max: maxMib, total: fmt.size(region.size_sectors * SECTOR) })),
+      feroxd ? field("wiz-name", t("wiz.volume_name"), name, t("wiz.volume_name_help")) : field("wiz-label", t("storage.label"), label, t("storage.label_help")),
+      h("h4", { class: "wiz-h" }, t("wiz.will_do")),
+      steps.node,
+    ),
+    actions: [
+      {
+        label: t("wiz.create"),
+        kind: "primary",
+        run: async () => {
+          const mib = number(size.value, t("wiz.size"), 1, maxMib);
+          const volumeName = name.value.trim();
+          const text = label.value.trim();
+          let device = "";
+          await steps.run([
+            async () => {
+              await waitTask(await api.addPartition(block.disk, region.start_sector, mib));
+              device = await partitionAt(block.disk, region.start_sector);
+            },
+            async () => {
+              if (feroxd) await waitTask(await api.createVolume(volumeName, device, device));
+              else await waitTask(await api.formatDevice(device, text, device));
+            },
+            ...(feroxd ? [async () => {}] : []),
+          ]);
+          finish(ctx, t("wiz.done"));
+        },
+      },
+    ],
+  });
+}
+
+/** A blank disk: it gets a table with one partition, then the volume. Erases the disk, so its name is typed. */
+function blankDiskWizard(block, ctx) {
+  const confirm = confirmField(block.disk, "wiz-confirm");
+  const name = h("input", { id: "wiz-name", type: "text", maxlength: "16", value: unusedName("data", new Set(ctx.volumes.map((v) => v.name))), autocomplete: "off" });
+  const steps = stepList([t("wiz.step.table", { disk: block.disk }), t("wiz.step.format"), t("wiz.step.mount", { path: "/srv/volumes/…" })]);
+  openDialog({
+    title: t("wiz.volume_title", { disk: block.disk }),
+    body: h(
+      "form",
+      { onsubmit: (e) => e.preventDefault() },
+      notice("warn", "", t("storage.partition_warn", { name: block.disk, size: fmt.size(block.sizeSectors * SECTOR) })),
+      field("wiz-name", t("wiz.volume_name"), name, t("wiz.volume_name_help")),
+      confirm.row,
+      h("h4", { class: "wiz-h" }, t("wiz.will_do")),
+      steps.node,
+    ),
+    actions: [
+      {
+        label: t("wiz.create"),
+        kind: "danger",
+        run: async () => {
+          confirm.check();
+          const volumeName = name.value.trim();
+          let device = "";
+          await steps.run([
+            async () => {
+              await waitTask(await api.partitionDisk(block.disk, [{}], confirm.value()));
+              device = await partitionAt(block.disk, 2048);
+            },
+            async () => {},
+            async () => waitTask(await api.createVolume(volumeName, device, device)),
+          ]);
+          finish(ctx, t("wiz.done"));
+        },
+      },
+    ],
+  });
+}
+
+// ----------------------------------------------------------------------------------------------------- RAID arrays
+
+function raidWizard(ctx) {
+  const { summary, volumes, selection } = ctx;
+  const rooms = raidCandidates(summary);
+  const existing = freeDevices(summary);
+  const picked = new Set();
+  for (const id of selection) {
+    const found = findBlock(summary, id, volumes);
+    if (!found) continue;
+    const { row, block } = found;
+    if (!block || block.type === "free" || block.type === "blank") {
+      if (rooms.some((r) => r.disk === row.name)) picked.add(`room:${row.name}`);
+      else picked.add(`dev:${row.name}`);
+    } else if (block.type === "partition") picked.add(`dev:${block.name}`);
+  }
+  // a RAID needs at least two members: the clicked room is joined by the biggest other one
+  for (const room of [...rooms].sort((a, b) => b.largest - a.largest)) {
+    if (picked.size >= 2) break;
+    picked.add(`room:${room.disk}`);
+  }
+  const level = h("select", { id: "wiz-level" }, ["1", "0", "5", "6", "10"].map((l) => h("option", { value: l }, `RAID ${l}`)));
+  const taken = new Set([...summary.raids.map((r) => r.name), ...summary.disks.map((d) => d.name)]);
+  let index = 0;
+  while (taken.has(`md${index}`)) index += 1;
+  const array = h("input", { id: "wiz-array", type: "text", value: `md${index}`, autocomplete: "off" });
+  const size = h("input", { id: "wiz-size", type: "text", inputmode: "numeric", autocomplete: "off" });
+  const makeVolume = h("input", { id: "wiz-mkvol", type: "checkbox" });
+  makeVolume.checked = true;
+  const volName = h("input", { id: "wiz-name", type: "text", maxlength: "16", value: unusedName("data", new Set(volumes.map((v) => v.name))), autocomplete: "off" });
+  const typed = h("input", { id: "wiz-confirm", type: "text", autocomplete: "off", spellcheck: "false" });
+
+  const boxes = [
+    ...rooms.map((r) => ({ key: `room:${r.disk}`, text: t("wiz.member_room", { disk: r.disk, size: fmt.size(r.largest * SECTOR) }), room: r })),
+    ...existing.map((d) => ({ key: `dev:${d.name}`, text: t("wiz.member_device", { name: d.name, size: fmt.size(d.size) }), device: d })),
+  ].map((b, i) => {
+    const input = h("input", { type: "checkbox", id: `wiz-m-${i}` });
+    input.checked = picked.has(b.key);
+    return { ...b, input, row: h("div", { class: "check" }, input, h("label", { for: `wiz-m-${i}` }, b.text)) };
+  });
+
+  const chosen = () => boxes.filter((b) => b.input.checked);
+  function refreshSize() {
+    const rs = chosen().filter((b) => b.room);
+    const most = rs.length ? Math.min(...rs.map((b) => Math.floor(b.room.largest / MIB))) : 0;
+    size.disabled = !rs.length;
+    if (rs.length && (!size.value || Number(size.value) > most)) size.value = String(most);
+    if (!rs.length) size.value = "";
+  }
+  boxes.forEach((b) => b.input.addEventListener("change", refreshSize));
+  refreshSize();
+
+  openDialog({
+    title: t("wiz.raid_title"),
+    body: h(
+      "form",
+      { onsubmit: (e) => e.preventDefault() },
+      notice("info", "", t("wiz.raid_info")),
+      field("wiz-level", t("raid.level"), level),
+      h("div", { class: "frow" }, h("span", {}, t("raid.members")), h("div", { class: "fcontrol access-list" }, boxes.length ? boxes.map((b) => b.row) : h("span", { class: "muted" }, t("storage.no_free")))),
+      field("wiz-size", t("wiz.member_size"), size, t("wiz.member_size_help")),
+      field("wiz-array", t("storage.raid_name"), array),
+      h("div", { class: "frow check" }, h("span", {}), h("div", { class: "fcontrol" }, makeVolume, h("label", { for: "wiz-mkvol" }, t("wiz.then_volume")))),
+      field("wiz-name", t("wiz.volume_name"), volName, t("wiz.volume_name_help")),
+      field("wiz-confirm", t("wiz.confirm_raid"), typed, t("wiz.confirm_raid_help")),
+    ),
+    actions: [
+      {
+        label: t("storage.raid_create"),
+        kind: "primary",
+        run: async () => {
+          const members = chosen();
+          const name = array.value.trim();
+          const fewest = MIN_MEMBERS[level.value];
+          if (members.length < fewest) throw new Error(t("wiz.need_members", { level: level.value, n: fewest }));
+          const erases = members.some((b) => b.device);
+          if (erases && typed.value.trim() !== name) throw new Error(t("storage.confirm_wrong", { name }));
+          const mib = members.some((b) => b.room) ? number(size.value, t("wiz.member_size"), 1, 1_000_000_000) : 0;
+          const devices = [];
+          const made = [];
+          try {
+          for (const b of members) {
+            if (b.device) {
+              devices.push(b.device.name);
+              continue;
+            }
+            const region = b.room.regions.reduce((a, r) => (r.size_sectors > a.size_sectors ? r : a));
+            if (mib * MIB > region.size_sectors) throw new Error(t("wiz.too_big", { disk: b.room.disk, max: Math.floor(region.size_sectors / MIB) }));
+            await waitTask(await api.addPartition(b.room.disk, region.start_sector, mib));
+            const created = await partitionAt(b.room.disk, region.start_sector);
+            devices.push(created);
+            made.push(created);
+          }
+          await waitTask(await api.createRaid(name, level.value, devices, name));
+          if (makeVolume.checked) {
+            await sleep(1500);
+            await waitTask(await api.createVolume(volName.value.trim(), name, name));
+          }
+          } catch (e) {
+            // what was made before the problem stays: say so, so that nothing is left unexplained
+            if (made.length) {
+              ctx.reload();
+              throw new Error(`${e.message} ${t("wiz.partial", { parts: made.join(", ") })}`);
+            }
+            throw e;
+          }
+          finish(ctx, t("wiz.done"));
+        },
+      },
+    ],
+  });
+}
+
+function dissolveDialog(block, ctx) {
+  const confirm = confirmField(block.name, "wiz-confirm");
+  openDialog({
+    title: t("wiz.dissolve_title", { name: block.name }),
+    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("wiz.dissolve_warn", { name: block.name })), confirm.row),
+    actions: [
+      {
+        label: t("act.dissolveRaid"),
+        kind: "danger",
+        run: async () => {
+          confirm.check();
+          await api.dissolveRaid(block.name, confirm.value());
+          toast(t("storage.started"));
+          setTimeout(ctx.reload, 1500);
+        },
+      },
+    ],
+  });
+}
+
+function deletePartitionDialog(block, ctx) {
+  const confirm = confirmField(block.name, "wiz-confirm");
+  openDialog({
+    title: t("wiz.delete_title", { name: block.name }),
+    body: h(
+      "form",
+      { onsubmit: (e) => e.preventDefault() },
+      notice("warn", "", t("wiz.delete_warn", { name: block.name, disk: block.disk })),
+      confirm.row,
+    ),
+    actions: [
+      {
+        label: t("act.deletePartition"),
+        kind: "danger",
+        run: async () => {
+          confirm.check();
+          await api.deletePartition(block.name, confirm.value());
+          toast(t("storage.started"));
+          setTimeout(ctx.reload, 1500);
+        },
+      },
+    ],
+  });
+}
+
+function removeVolumeDialog(volume, ctx) {
+  openDialog({
+    title: t("storage.volume_remove_title", { name: volume.name }),
+    body: h("p", {}, t("storage.volume_remove_text", { path: volume.mount_point })),
+    actions: [
+      {
+        label: t("app.remove"),
+        kind: "danger",
+        run: async () => {
+          await api.removeVolume(volume.name);
+          toast(t("storage.started"));
+          setTimeout(ctx.reload, 1500);
+        },
+      },
+    ],
+  });
+}
+
+// ------------------------------------------------------------------------------------------------------ properties
+
+function propertiesDialog(ctx) {
+  const found = ctx.selection.map((id) => findBlock(ctx.summary, id, ctx.volumes)).filter(Boolean);
+  if (found.length !== 1) return;
+  const { row, block } = found[0];
+  const item = block ? block.item : row.item;
+  const isDisk = !block || block.type === "array" || block.type === "blank" || block.type === "whole";
+  const size = block ? block.sizeSectors * SECTOR : row.sizeBytes;
+  const rows = [
+    [t("disks.name"), item.name],
+    [t("disks.size"), fmt.size(size)],
+    isDisk && item.model ? [t("disks.model"), item.model] : null,
+    block && block.type === "partition" ? [t("disks.part", { n: item.number }), block.disk] : null,
+    block && block.type === "partition" ? [t("disks.start"), String(item.start_sector)] : null,
+    block && block.fs ? [t("disks.col.fs"), block.fs.type] : null,
+    item.mounted_at && item.mounted_at.length ? [t("disks.mounted_at"), item.mounted_at.map((m) => h("code", {}, m)).flatMap((c) => [c, " "])] : null,
+    item.held_by && item.held_by.length ? [t("disks.used_by"), item.held_by.join(", ")] : null,
+    block && block.volume ? [t("wiz.volume_of_feroxd"), block.volume.name] : null,
+  ];
+  const why = item.protected_reasons && item.protected_reasons.length
+    ? h("div", {}, h("h4", {}, t("disks.reasons")), h("ul", {}, item.protected_reasons.map((r) => h("li", {}, r))))
+    : h("p", { class: "muted" }, t("disks.nothing_protects"));
+  const array = block && block.array ? raidCard(block.array) : null;
+  openDialog({ title: item.name, body: h("div", { class: "wiz-props" }, properties(rows), array, why), actions: [] });
+}
+
+// ---------------------------------------------------------------------------------------------------- the entries
+
+/** Does what the entry says. `ctx`: {summary, volumes, reload, selection}. */
+export function runAction(id, ctx) {
+  if (id === "properties") return propertiesDialog(ctx);
+  if (id === "createRaid") return raidWizard(ctx);
+  const found = ctx.selection.map((x) => findBlock(ctx.summary, x, ctx.volumes)).filter(Boolean);
+  if (found.length !== 1 || !found[0].block) return undefined;
+  const { block } = found[0];
+  const device = { name: block.name, size_bytes: block.sizeSectors * SECTOR };
+  switch (id) {
+    case "newVolume":
+      if (block.type === "free") return roomWizard(block, ctx, "feroxd");
+      if (block.type === "blank") return blankDiskWizard(block, ctx);
+      return volumeDialog(device, ctx.reload);
+    case "newSimpleVolume":
+      return roomWizard(block, ctx, "simple");
+    case "prepareDisk":
+      return partitionDialog({ name: block.name, size_bytes: block.sizeSectors * SECTOR }, ctx.reload);
+    case "format":
+      return formatDialog(device, ctx.reload);
+    case "deletePartition":
+      return deletePartitionDialog(block, ctx);
+    case "addToRaid":
+      return raidAddDialog(ctx.summary, device, ctx.reload);
+    case "dissolveRaid":
+      return dissolveDialog(block, ctx);
+    case "stopRaid":
+      return raidStopDialog(block.array || { name: block.name }, ctx.reload);
+    case "removeVolume":
+      return block.volume ? removeVolumeDialog(block.volume, ctx) : undefined;
+    default:
+      return undefined;
+  }
+}
+

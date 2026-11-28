@@ -20,13 +20,13 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Instant, Sleep};
 
 /// How many connections are served at once.
-pub const MAX_CONNECTIONS: usize = 128;
+pub const MAX_CONNECTIONS: usize = 256;
 
 /// How many connections one address may hold.
-pub const MAX_PER_ADDRESS: usize = 16;
+pub const MAX_PER_ADDRESS: usize = 64;
 
 /// A connection that does nothing for this long is closed.
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The address a request comes from: the one of the connection itself, never a header that a client could write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -12,7 +12,7 @@ use feroxd_core::tasks::TaskHandle;
 use feroxd_core::tools::{TestedRange, ToolPolicy, Version};
 use feroxd_sys::exec::Runner;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Where the volumes of Feroxd are mounted.
@@ -68,6 +68,97 @@ impl Free {
     fn path(&self) -> String {
         format!("/dev/{}", self.name)
     }
+}
+
+/// Proof that a stretch of a disk is unallocated and that a partition can be added there: only [`free_room`] builds
+/// it. Adding a partition touches nothing that exists, so the disk may carry the system.
+#[derive(Debug)]
+#[must_use]
+pub struct Room {
+    disk: String,
+    start_sector: u64,
+    size_sectors: u64,
+}
+
+/// Finds the unallocated stretch of `disk` that starts at `start_sector`.
+///
+/// # Errors
+/// If the disk does not exist, no partition can be added to it (the reason is told), or no room starts there.
+pub fn free_room(summary: &Summary, disk: &str, start_sector: u64) -> Result<Room, StorageError> {
+    if !valid_device_name(disk) {
+        return Err(StorageError::new(
+            ErrorKind::Invalid,
+            format!("{disk:?} is not a device name"),
+        ));
+    }
+    let Some(found) = summary.disks.iter().find(|d| d.name == disk) else {
+        return Err(StorageError::new(
+            ErrorKind::NotFound,
+            format!("there is no disk named {disk:?}"),
+        ));
+    };
+    if let Some(why) = &found.add_partition_blocked {
+        return Err(StorageError::new(
+            ErrorKind::Forbidden,
+            format!("no partition can be added to {disk}: {why}"),
+        ));
+    }
+    found
+        .free_regions
+        .iter()
+        .find(|r| r.start_sector == start_sector)
+        .map(|r| Room {
+            disk: disk.to_owned(),
+            start_sector: r.start_sector,
+            size_sectors: r.size_sectors,
+        })
+        .ok_or_else(|| {
+            StorageError::new(
+                ErrorKind::Conflict,
+                format!("there is no unallocated space on {disk} starting at sector {start_sector}: the disk changed, look again"),
+            )
+        })
+}
+
+/// A partition that is free to be deleted, with the disk it is on and its number in the table.
+#[derive(Debug)]
+#[must_use]
+pub struct FreePartition {
+    free: Free,
+    disk: String,
+    number: u32,
+}
+
+impl FreePartition {
+    /// Its name (`sdc1`).
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.free.name()
+    }
+}
+
+/// Finds a partition and checks that nothing uses it.
+///
+/// # Errors
+/// If it does not exist, is a whole disk, or anything protects it (the reasons are told).
+pub fn free_partition(summary: &Summary, name: &str) -> Result<FreePartition, StorageError> {
+    let free = free_device(summary, name)?;
+    summary
+        .disks
+        .iter()
+        .find_map(|d| {
+            d.partitions
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| (d.name.clone(), p.number))
+        })
+        .map(|(disk, number)| FreePartition { free, disk, number })
+        .ok_or_else(|| {
+            StorageError::new(
+                ErrorKind::Invalid,
+                format!("{name} is not a partition: only a partition can be deleted"),
+            )
+        })
 }
 
 fn valid_device_name(name: &str) -> bool {
@@ -235,6 +326,8 @@ pub struct Storage<'a> {
     volumes_dir: PathBuf,
     /// How long to wait for the kernel to show what a tool just made.
     settle: Duration,
+    /// Where a copy of a partition table is kept before it is changed (none: no copy is made).
+    backups: Option<PathBuf>,
 }
 
 impl<'a> Storage<'a> {
@@ -262,7 +355,16 @@ impl<'a> Storage<'a> {
             fstab,
             volumes_dir,
             settle,
+            backups: None,
         }
+    }
+
+    /// The same, keeping a copy of every partition table in `dir` before changing it. A change that cannot be backed
+    /// up is refused.
+    #[must_use]
+    pub fn with_backups(mut self, dir: PathBuf) -> Self {
+        self.backups = Some(dir);
+        self
     }
 
     fn version_of(&self, program: &str, args: &[&str]) -> Result<Option<Version>, StorageError> {
@@ -393,6 +495,241 @@ impl<'a> Storage<'a> {
         Ok(())
     }
 
+    /// Reads the partition table with `sfdisk --json`: the kind of table and the partitions in it.
+    fn read_table(&self, disk: &str) -> Result<Table, StorageError> {
+        let path = format!("/dev/{disk}");
+        let out = self
+            .runner
+            .run("sfdisk", &["--json", &path], SHORT)
+            .map_err(|e| StorageError::new(ErrorKind::Failed, format!("sfdisk: {e}")))?;
+        if !out.success() {
+            return Err(StorageError::new(
+                ErrorKind::Failed,
+                format!(
+                    "sfdisk cannot read the partition table of {disk}: {}",
+                    out.explanation()
+                ),
+            ));
+        }
+        Table::parse(&out.stdout).ok_or_else(|| {
+            StorageError::new(
+                ErrorKind::Failed,
+                format!("the partition table of {disk} is not in a form Feroxd understands: it is left alone"),
+            )
+        })
+    }
+
+    /// Keeps a copy of the partition table of `disk` that `sfdisk` can restore. Returns where it is.
+    fn back_up_table(
+        &self,
+        disk: &str,
+        task: &TaskHandle,
+    ) -> Result<Option<PathBuf>, StorageError> {
+        let Some(dir) = &self.backups else {
+            return Ok(None);
+        };
+        let path = format!("/dev/{disk}");
+        let out = self
+            .runner
+            .run("sfdisk", &["--dump", &path], SHORT)
+            .map_err(|e| StorageError::new(ErrorKind::Failed, format!("sfdisk: {e}")))?;
+        if !out.success() || out.stdout.trim().is_empty() {
+            return Err(StorageError::new(
+                ErrorKind::Failed,
+                format!(
+                    "cannot save a copy of the partition table of {disk}, so it is not changed"
+                ),
+            ));
+        }
+        let when = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let file = dir.join(format!("{disk}-{when}.sfdisk"));
+        std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(&file, &out.stdout))
+            .map_err(|e| {
+                StorageError::new(
+                    ErrorKind::Failed,
+                    format!(
+                        "cannot save a copy of the partition table in {}: {e}",
+                        dir.display()
+                    ),
+                )
+            })?;
+        prune_backups(dir, disk);
+        task.log(&format!(
+            "a copy of the partition table is in {} (restore it with: sfdisk /dev/{disk} < {})",
+            file.display(),
+            file.display()
+        ));
+        Ok(Some(file))
+    }
+
+    /// Changes the partition table of a disk that carries other partitions, and checks afterwards that every other
+    /// partition is exactly as it was.
+    fn change_table(
+        &self,
+        task: &TaskHandle,
+        disk: &str,
+        change: Change<'_>,
+        run: impl FnOnce() -> Result<(), StorageError>,
+    ) -> Result<Table, StorageError> {
+        let before = self.read_table(disk)?;
+        let backup = self.back_up_table(disk, task)?;
+        let ran = run();
+        // sfdisk may report that the kernel is still using the old table (the disk carries partitions in use) while
+        // the table on the disk is right: the table decides, and the kernel is told partition by partition below
+        let after = self.read_table(disk)?;
+        if let Err(why) = before.check_after(&after, &change) {
+            let restore = backup.map_or(String::new(), |b| {
+                format!(
+                    " (a copy of the old table is in {}: sfdisk /dev/{disk} < {})",
+                    b.display(),
+                    b.display()
+                )
+            });
+            return Err(StorageError::new(
+                ErrorKind::Failed,
+                format!(
+                    "the partition table of {disk} is not what was expected after the change: {why}{restore}"
+                ),
+            ));
+        }
+        if let Err(e) = ran {
+            task.log(&format!(
+                "sfdisk reported a problem, but the table is right: {e}"
+            ));
+        }
+        Ok(after)
+    }
+
+    /// Adds a partition in unallocated space, **without touching the partitions that exist**. The partition table is
+    /// copied first and compared afterwards. `size_mib` of `None` takes all of the room.
+    ///
+    /// # Errors
+    /// If the size does not fit, a tool is missing or not in a tested version, the table cannot be backed up, a tool
+    /// fails, or the table is not as expected afterwards.
+    pub fn add_partition(
+        &self,
+        room: &Room,
+        size_mib: Option<u64>,
+        task: &TaskHandle,
+    ) -> Result<(), StorageError> {
+        let size = match size_mib {
+            Some(0) => {
+                return Err(StorageError::new(
+                    ErrorKind::Invalid,
+                    "a partition needs a size",
+                ));
+            }
+            Some(mib) => mib.saturating_mul(crate::machine::ALIGN_SECTORS),
+            None => room.size_sectors,
+        };
+        if size > room.size_sectors {
+            return Err(StorageError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "the room is {} MiB: a partition of {} MiB does not fit",
+                    room.size_sectors / crate::machine::ALIGN_SECTORS,
+                    size / crate::machine::ALIGN_SECTORS
+                ),
+            ));
+        }
+        self.require_tool("sfdisk", "sfdisk", &["--version"])?;
+        let disk = room.disk.clone();
+        let path = format!("/dev/{disk}");
+        // an MBR table holds four primary partitions: say so before anything is attempted
+        let current = self.read_table(&disk)?;
+        if current.label == "dos" && current.entries.len() >= 4 {
+            return Err(StorageError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "the partition table of {disk} (MBR) already holds its four primary partitions: delete one, or use a disk with a GPT table"
+                ),
+            ));
+        }
+        let script = format!("start={}, size={}, type=L\n", room.start_sector, size);
+        task.log(&format!(
+            "adding a partition of {} MiB to {disk} at sector {}",
+            size / crate::machine::ALIGN_SECTORS,
+            room.start_sector
+        ));
+        let after = self.change_table(task, &disk, Change::Add, || {
+            self.run(
+                task,
+                "sfdisk",
+                &["--append", "--no-reread", &path],
+                Some(&script),
+            )
+        })?;
+        // the disk carries partitions in use, so the kernel keeps its old table: it is told about the new partition
+        // alone, which touches none of the others
+        let _ = self.runner.run("udevadm", &["settle"], SHORT);
+        let created: Vec<(String, String)> = after
+            .entries
+            .iter()
+            .filter(|e| e.start == room.start_sector)
+            .filter_map(|e| {
+                let name = e.node.strip_prefix("/dev/")?.to_owned();
+                let number = trailing_number(&name)?;
+                Some((name, number))
+            })
+            .collect();
+        for (_, number) in &created {
+            self.wait_for(|| {
+                self.runner
+                    .run("partx", &["--add", "--nr", number, &path], SHORT)
+                    .is_ok_and(|o| o.success())
+            });
+        }
+        let shown = self.wait_for(|| {
+            created
+                .iter()
+                .all(|(n, _)| Path::new(&format!("/sys/block/{disk}/{n}")).exists())
+        });
+        if !shown {
+            task.log("the kernel has not shown the new partition yet; it appears in a moment");
+        }
+        Ok(())
+    }
+
+    /// Deletes one partition and nothing else; the others are compared before and after.
+    ///
+    /// # Errors
+    /// If a tool is missing or not in a tested version, the table cannot be backed up, a tool fails, or the table is
+    /// not as expected afterwards.
+    pub fn delete_partition(
+        &self,
+        partition: &FreePartition,
+        task: &TaskHandle,
+    ) -> Result<(), StorageError> {
+        self.require_tool("sfdisk", "sfdisk", &["--version"])?;
+        let disk = partition.disk.clone();
+        let path = format!("/dev/{disk}");
+        let number = partition.number.to_string();
+        let node = partition.free.path();
+        task.log(&format!("deleting {} from {disk}", partition.name()));
+        self.change_table(task, &disk, Change::Remove(&node), || {
+            self.run(
+                task,
+                "sfdisk",
+                &["--delete", "--no-reread", &path, &number],
+                None,
+            )
+        })?;
+        // the kernel keeps its old table while the disk carries partitions in use: this one is dropped alone, once
+        // nothing (udev, for a moment) holds it open
+        let _ = self.runner.run("udevadm", &["settle"], SHORT);
+        let name = partition.name().to_owned();
+        self.wait_for(|| {
+            self.runner
+                .run("partx", &["--delete", "--nr", &number, &path], SHORT)
+                .is_ok_and(|o| o.success())
+                || !Path::new(&format!("/sys/block/{disk}/{name}")).exists()
+        });
+        Ok(())
+    }
+
     /// Makes a file system (ext4) on a free disk or partition, erasing what was there.
     ///
     /// # Errors
@@ -496,6 +833,36 @@ impl<'a> Storage<'a> {
         }
         self.require_tool("mdadm", "mdadm", &["--version"])?;
         self.run(task, "mdadm", &["--stop", &array.path()], None)
+    }
+
+    /// Takes an array apart: stops it and erases the RAID signature of every member, so that they are free again. What
+    /// the array held is gone.
+    ///
+    /// # Errors
+    /// If the array is in use, a member is not a plain device name, a tool is missing or not in a tested version, or a
+    /// tool fails.
+    pub fn raid_dissolve(
+        &self,
+        array: &Free,
+        members: &[String],
+        task: &TaskHandle,
+    ) -> Result<(), StorageError> {
+        if let Some(bad) = members.iter().find(|m| !valid_device_name(m)) {
+            return Err(StorageError::new(
+                ErrorKind::Invalid,
+                format!("{bad:?} is not a device name"),
+            ));
+        }
+        self.raid_stop(array, task)?;
+        for member in members {
+            self.run(
+                task,
+                "mdadm",
+                &["--zero-superblock", &format!("/dev/{member}")],
+                None,
+            )?;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------------------------------ volumes
@@ -690,6 +1057,126 @@ impl<'a> Storage<'a> {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+}
+
+/// What to expect of a partition table after a change.
+enum Change<'a> {
+    /// One partition more.
+    Add,
+    /// This one fewer (`/dev/sdc1`).
+    Remove(&'a str),
+}
+
+/// One partition as `sfdisk` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Entry {
+    node: String,
+    start: u64,
+    size: u64,
+    kind: String,
+}
+
+/// A partition table as `sfdisk --json` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Table {
+    label: String,
+    entries: Vec<Entry>,
+}
+
+impl Table {
+    fn parse(json: &str) -> Option<Self> {
+        let doc: serde_json::Value = serde_json::from_str(json).ok()?;
+        let table = doc.get("partitiontable")?;
+        let label = table.get("label")?.as_str()?.to_owned();
+        let mut entries = Vec::new();
+        if let Some(list) = table.get("partitions") {
+            for p in list.as_array()? {
+                entries.push(Entry {
+                    node: p.get("node")?.as_str()?.to_owned(),
+                    start: p.get("start")?.as_u64()?,
+                    size: p.get("size")?.as_u64()?,
+                    kind: p
+                        .get("type")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                });
+            }
+        }
+        Some(Self { label, entries })
+    }
+
+    /// Is `after` this table with the expected change and nothing else?
+    fn check_after(&self, after: &Self, change: &Change<'_>) -> Result<(), String> {
+        if self.label != after.label {
+            return Err(format!(
+                "the kind of table changed from {} to {}",
+                self.label, after.label
+            ));
+        }
+        let removed = match change {
+            Change::Remove(node) => Some(*node),
+            Change::Add => None,
+        };
+        for old in self
+            .entries
+            .iter()
+            .filter(|e| Some(e.node.as_str()) != removed)
+        {
+            match after.entries.iter().find(|e| e.node == old.node) {
+                Some(now) if now == old => {}
+                Some(_) => return Err(format!("{} was changed", old.node)),
+                None => return Err(format!("{} has disappeared", old.node)),
+            }
+        }
+        let expected = match change {
+            Change::Add => self.entries.len() + 1,
+            Change::Remove(_) => self.entries.len().saturating_sub(1),
+        };
+        if after.entries.len() != expected {
+            return Err(format!(
+                "{} partitions instead of {expected}",
+                after.entries.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The number a partition name ends with (`sdc2` is 2, `nvme0n1p3` is 3), as text.
+fn trailing_number(name: &str) -> Option<String> {
+    let digits: String = name
+        .chars()
+        .rev()
+        .take_while(char::is_ascii_digit)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
+/// Keeps the newest copies of the partition table of a disk, and removes the older ones.
+fn prune_backups(dir: &Path, disk: &str) {
+    const KEEP: usize = 10;
+    let prefix = format!("{disk}-");
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = read
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".sfdisk"))
+        })
+        .collect();
+    files.sort();
+    let extra = files.len().saturating_sub(KEEP);
+    for old in files.into_iter().take(extra) {
+        let _ = std::fs::remove_file(old);
     }
 }
 

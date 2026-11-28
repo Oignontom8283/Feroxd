@@ -24,6 +24,23 @@ feroxd disk format sdc2 --label photos --confirm sdc2
 for what is left (only the last one). Without `--part` the disk gets one partition. `disk format` makes an ext4 file
 system on a disk or a partition; the label is optional (16 letters, digits, `-` and `_`).
 
+## Using the room that is left on a disk
+
+A disk often has unallocated space after its partitions, even a disk that carries the system. `feroxd disks` shows it
+(`unallocated, starts at sector ...`).
+
+```
+feroxd disk add-partition vda --size 512            # 512 MiB in the first room that is big enough
+feroxd disk add-partition vda --size rest --at 4196352
+feroxd disk delete-partition vda2 --confirm vda2
+```
+
+Adding a partition **touches nothing that exists**: the system partition stays as it is. Feroxd copies the partition
+table to `partition-backups` in its state directory first (the command to restore it is written in the task), checks
+afterwards that every other partition is exactly the same, and reports it if not. A partition can only be deleted when
+nothing uses it. Only disks that already have a partition table of ordinary partitions are handled this way; a blank
+disk is prepared as a whole with `disk partition`.
+
 ## RAID arrays
 
 ```
@@ -34,7 +51,8 @@ feroxd raid stop md1
 
 Levels 0, 1, 5, 6 and 10. `raid add` adds a disk as a spare, or as the replacement of a failed disk (the array
 rebuilds by itself). `raid stop` stops an array that nothing uses; the disks and their data stay as they are. The
-array that carries the system cannot be stopped.
+array that carries the system cannot be stopped. `raid dissolve md1 --confirm md1` goes further: it stops the array and
+erases the RAID signature of its members, which are free again (what the array held is lost).
 
 The disks page shows every property of an array (level, state, size, chunk, members and which ones failed), and,
 while it checks, rebuilds or resyncs, the action with its percentage, speed and remaining time, refreshed every few
@@ -55,6 +73,20 @@ feroxd volume remove data
 `/etc/fstab` (by UUID, with `nofail` so a missing disk never stops the machine from starting) and mounts it.
 `volume remove` unmounts it and deletes that line only: the data stays on the disk. A volume that is in use cannot be
 removed, and an array that holds a volume cannot be stopped.
+
+## From the web interface
+
+On the Disks page, a right click on unallocated room offers **New Feroxd volume** (a partition in that room, ext4, mounted
+in `/srv/volumes/NAME`), **New simple volume** (a partition and ext4, not mounted) and **Create a RAID**. The RAID
+assistant can make a partition of the same size in the room left on several disks (the system disks included), join them
+in an array and put a volume on it, one step after the other, each step a task. Nothing that exists is touched. A
+partition, a volume or an array that is in use shows why it cannot be changed.
+
+## What it uses
+
+`mdadm` for the RAID arrays, `sfdisk` for the partition tables (GPT or MBR), `partx` to tell the kernel about one
+partition, and `mkfs.ext4` and `blkid` for the file systems. There is no LVM: everything can be read back in `/proc` and
+`/sys`.
 
 ## Permissions
 

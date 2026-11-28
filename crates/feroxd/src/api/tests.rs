@@ -2134,3 +2134,122 @@ async fn a_botnet_that_stays_under_the_limit_of_each_address_pauses_everybody() 
     );
     assert!(headers.get("retry-after").is_some());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn partitions_are_added_and_deleted_only_where_nothing_is_in_use() {
+    let (app, _state, _dir, runner) = storage_app();
+    let admin = logged_in(&app).await;
+    let (_, _, summary) = send(&app, get("/api/summary", Some(&admin))).await;
+    let sda = summary["disks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "sda")
+        .unwrap();
+    assert!(
+        sda["add_partition_blocked"].is_null(),
+        "the system disk has room: {sda}"
+    );
+    let region = &sda["free_regions"][0];
+    assert!(
+        region["start_sector"].as_u64().unwrap() % 2048 == 0,
+        "{region}"
+    );
+
+    let add = |disk: &str, start: u64| {
+        post_json(
+            &format!("/api/disks/{disk}/partitions"),
+            &admin,
+            serde_json::json!({ "start_sector": start, "size_mib": 100 }),
+        )
+    };
+    assert_eq!(
+        send(&app, add("sda", 4096)).await.0,
+        StatusCode::CONFLICT,
+        "no room starts there"
+    );
+    assert_eq!(
+        send(&app, add("sdc", 2048)).await.0,
+        StatusCode::FORBIDDEN,
+        "a disk without partitions is prepared as a whole"
+    );
+    assert_eq!(send(&app, add("nope", 2048)).await.0, StatusCode::NOT_FOUND);
+
+    let delete = |name: &str, confirm: &str| {
+        post_json(
+            &format!("/api/partitions/{name}/delete"),
+            &admin,
+            serde_json::json!({ "confirm": confirm }),
+        )
+    };
+    assert_eq!(
+        send(&app, delete("sda3", "sda3")).await.0,
+        StatusCode::FORBIDDEN,
+        "it carries the system"
+    );
+    assert_eq!(
+        send(&app, delete("sda1", "sdb1")).await.0,
+        StatusCode::BAD_REQUEST,
+        "the name is typed again"
+    );
+    assert_eq!(
+        send(&app, delete("sdc", "sdc")).await.0,
+        StatusCode::BAD_REQUEST,
+        "a disk is not a partition"
+    );
+
+    let dissolve = |name: &str| {
+        post_json(
+            &format!("/api/raid/{name}/dissolve"),
+            &admin,
+            serde_json::json!({ "confirm": name }),
+        )
+    };
+    assert_eq!(
+        send(&app, dissolve("md0")).await.0,
+        StatusCode::FORBIDDEN,
+        "the system array"
+    );
+    assert_eq!(send(&app, dissolve("md9")).await.0, StatusCode::NOT_FOUND);
+    assert!(
+        runner.calls().iter().all(|c| !c.contains("sfdisk --append")
+            && !c.contains("--delete")
+            && !c.contains("zero-superblock")),
+        "{:?}",
+        runner.calls()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn adding_and_deleting_partitions_need_the_disk_permission() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    let add = |cookie: &str| {
+        post_json(
+            "/api/disks/sda/partitions",
+            cookie,
+            serde_json::json!({ "start_sector": 2048 }),
+        )
+    };
+    assert_eq!(send(&app, add(&anna)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        give(&app, &admin, "anna", &["disks.view"]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, add(&anna)).await.0,
+        StatusCode::FORBIDDEN,
+        "seeing is not changing"
+    );
+    let delete = post_json(
+        "/api/partitions/sdc1/delete",
+        &anna,
+        serde_json::json!({ "confirm": "sdc1" }),
+    );
+    assert_eq!(send(&app, delete).await.0, StatusCode::FORBIDDEN);
+    let dissolve = post_json(
+        "/api/raid/md1/dissolve",
+        &anna,
+        serde_json::json!({ "confirm": "md1" }),
+    );
+    assert_eq!(send(&app, dissolve).await.0, StatusCode::FORBIDDEN);
+}

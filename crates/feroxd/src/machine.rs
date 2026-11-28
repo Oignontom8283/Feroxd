@@ -36,6 +36,63 @@ pub struct PartitionDto {
     pub protected_reasons: Vec<String>,
 }
 
+/// A stretch of a disk that no partition covers.
+#[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy)]
+pub struct RegionDto {
+    /// First sector (512 bytes), aligned to 1 MiB.
+    pub start_sector: u64,
+    /// Size in sectors, a whole number of MiB.
+    pub size_sectors: u64,
+}
+
+/// Sectors in a MiB: partitions start and end on this boundary.
+pub const ALIGN_SECTORS: u64 = 2048;
+
+/// The room left on a disk between its partitions (and after the last one), as `(start, size)` pairs aligned to
+/// 1 MiB. The first MiB and the end of the disk (where a GPT keeps its copy of the table) are never offered.
+///
+/// # Errors
+/// What makes the layout unsafe to reason about: a partition smaller than 1 MiB (an extended partition of an MBR
+/// disk, whose logical partitions sit inside it) or partitions that overlap.
+pub fn free_regions(
+    total_sectors: u64,
+    partitions: &[(u64, u64)],
+) -> Result<Vec<RegionDto>, String> {
+    if partitions.iter().any(|&(_, size)| size < ALIGN_SECTORS) {
+        return Err(
+            "it has a partition smaller than 1 MiB (an extended partition?), which Feroxd does not reason about"
+                .to_owned(),
+        );
+    }
+    let mut sorted = partitions.to_vec();
+    sorted.sort_unstable();
+    let up = |n: u64| n.div_ceil(ALIGN_SECTORS) * ALIGN_SECTORS;
+    let down = |n: u64| n / ALIGN_SECTORS * ALIGN_SECTORS;
+    let end_limit = down(total_sectors.saturating_sub(ALIGN_SECTORS));
+    let mut regions = Vec::new();
+    let mut cursor = ALIGN_SECTORS;
+    let mut push = |from: u64, to: u64| {
+        let (a, b) = (up(from), down(to));
+        if b >= a + ALIGN_SECTORS {
+            regions.push(RegionDto {
+                start_sector: a,
+                size_sectors: b - a,
+            });
+        }
+    };
+    let mut previous_end = 0;
+    for &(start, size) in &sorted {
+        if start < previous_end {
+            return Err("two partitions overlap".to_owned());
+        }
+        push(cursor, start);
+        previous_end = start.saturating_add(size);
+        cursor = cursor.max(previous_end);
+    }
+    push(cursor, end_limit);
+    Ok(regions)
+}
+
 #[derive(Serialize, Debug, PartialEq)]
 pub struct DiskDto {
     pub name: String,
@@ -52,6 +109,10 @@ pub struct DiskDto {
     pub mounted_at: Vec<String>,
     pub held_by: Vec<String>,
     pub partitions: Vec<PartitionDto>,
+    /// The room between and after the partitions, where a partition can be added without touching the others.
+    pub free_regions: Vec<RegionDto>,
+    /// Why no partition can be added to this disk (`None`: one can, when there is room).
+    pub add_partition_blocked: Option<String>,
 }
 
 /// A mounted file system and the room it has.
@@ -235,6 +296,34 @@ pub fn collect_summary(
                     disk_reasons.push(unreadable.to_owned());
                 }
                 dedup(&mut disk_reasons);
+                let spans: Vec<(u64, u64)> = d
+                    .partitions
+                    .iter()
+                    .map(|p| (p.start_sector, p.size_sectors))
+                    .collect();
+                let (free_regions, add_partition_blocked) = if d.kind != Kind::Disk {
+                    (
+                        Vec::new(),
+                        Some("only disks are partitioned here".to_owned()),
+                    )
+                } else if !mounts_known {
+                    (Vec::new(), Some(unreadable.to_owned()))
+                } else if !own.is_empty() || !d.holders.is_empty() {
+                    (
+                        Vec::new(),
+                        Some("the disk itself is in use (mounted or part of an array)".to_owned()),
+                    )
+                } else if d.partitions.is_empty() {
+                    (
+                        Vec::new(),
+                        Some("it has no partitions: prepare the whole disk instead".to_owned()),
+                    )
+                } else {
+                    match free_regions(d.size_sectors, &spans) {
+                        Ok(regions) => (regions, None),
+                        Err(why) => (Vec::new(), Some(why)),
+                    }
+                };
                 disks.push(DiskDto {
                     name: d.name.clone(),
                     kind: kind_name(d.kind),
@@ -247,6 +336,8 @@ pub fn collect_summary(
                     mounted_at: own,
                     held_by: d.holders.clone(),
                     partitions,
+                    free_regions,
+                    add_partition_blocked,
                 });
             }
         }
@@ -441,4 +532,71 @@ pub fn authorize_share_directory(
         return Err(PlaceError::NotADirectory(authorization.path().to_owned()));
     }
     Ok(authorization)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = ALIGN_SECTORS;
+
+    fn region(start: u64, size: u64) -> RegionDto {
+        RegionDto {
+            start_sector: start,
+            size_sectors: size,
+        }
+    }
+
+    #[test]
+    fn the_room_between_and_after_the_partitions_is_found() {
+        // 100 MiB disk: a partition from 1 MiB to 11 MiB, a gap, another from 31 MiB to 51 MiB
+        let regions = free_regions(100 * MIB, &[(MIB, 10 * MIB), (31 * MIB, 20 * MIB)]).unwrap();
+        assert_eq!(
+            regions,
+            vec![
+                region(11 * MIB, 20 * MIB),
+                // the last MiB is kept for the copy of a GPT
+                region(51 * MIB, 48 * MIB),
+            ]
+        );
+    }
+
+    #[test]
+    fn what_is_not_aligned_or_too_small_is_not_offered() {
+        // a gap of half a MiB is not a region; the start is rounded up to the next MiB
+        let regions = free_regions(
+            100 * MIB,
+            &[(MIB, 10 * MIB + 100), (11 * MIB + 1024, 80 * MIB)],
+        )
+        .unwrap();
+        assert!(
+            regions.is_empty()
+                || regions
+                    .iter()
+                    .all(|r| r.start_sector % MIB == 0 && r.size_sectors % MIB == 0)
+        );
+        assert!(
+            free_regions(100 * MIB, &[(MIB, 99 * MIB - 1)])
+                .unwrap()
+                .is_empty()
+        );
+        // the whole disk but the first and the last MiB
+        assert_eq!(
+            free_regions(100 * MIB, &[(MIB, MIB)]).unwrap(),
+            vec![region(2 * MIB, 97 * MIB)]
+        );
+    }
+
+    #[test]
+    fn an_unusual_layout_is_refused_instead_of_guessed() {
+        assert!(
+            free_regions(100 * MIB, &[(MIB, 10 * MIB), (2 * MIB, 5 * MIB)]).is_err(),
+            "overlap"
+        );
+        assert!(
+            free_regions(100 * MIB, &[(MIB, 10 * MIB), (11 * MIB, 2)]).is_err(),
+            "an extended partition"
+        );
+    }
 }

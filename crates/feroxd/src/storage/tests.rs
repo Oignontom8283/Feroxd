@@ -475,3 +475,347 @@ fn removing_a_volume_unmounts_it_and_forgets_it_but_keeps_the_data_and_the_other
             .contains("feroxd:volume backup")
     );
 }
+
+// ----------------------------------------------------------------------------- partitions in unallocated space
+
+fn table_json(disk: &str, partitions: &[(u32, u64, u64)]) -> String {
+    let list: Vec<String> = partitions
+        .iter()
+        .map(|(n, start, size)| {
+            format!(
+                "{{\"node\":\"/dev/{disk}{n}\",\"start\":{start},\"size\":{size},\"type\":\"0FC63DAF-8483-4772-8E79-3D69D8477DE4\"}}"
+            )
+        })
+        .collect();
+    format!(
+        "{{\"partitiontable\":{{\"label\":\"gpt\",\"id\":\"A\",\"device\":\"/dev/{disk}\",\"unit\":\"sectors\",\"partitions\":[{}]}}}}",
+        list.join(",")
+    )
+}
+
+/// A fake `sfdisk` whose table is `before` until it is told to append, and `after` from then on.
+fn tools_with_table(before: String, after: String, sfdisk_code: i32) -> FakeRunner {
+    use std::sync::{Arc, Mutex};
+    let changed = Arc::new(Mutex::new(false));
+    let flag = changed.clone();
+    let seen = changed;
+    tools()
+        .on_with("sfdisk --append", move |_| {
+            *flag.lock().unwrap() = true;
+            feroxd_sys::exec::Output {
+                code: Some(sfdisk_code),
+                stdout: String::new(),
+                stderr: if sfdisk_code == 0 {
+                    String::new()
+                } else {
+                    "Re-reading the partition table failed\n".to_owned()
+                },
+            }
+        })
+        .on(
+            "sfdisk --dump",
+            0,
+            "label: gpt\n\n/dev/sda1 : start=2048, size=4190000\n",
+            "",
+        )
+        .on("partx", 0, "", "")
+        .on_with("sfdisk --json", move |_| feroxd_sys::exec::Output {
+            code: Some(0),
+            stdout: if *seen.lock().unwrap() {
+                after.clone()
+            } else {
+                before.clone()
+            },
+            stderr: String::new(),
+        })
+}
+
+#[test]
+fn the_room_after_the_system_partition_can_take_a_partition() {
+    let summary = summary();
+    let sda = summary.disks.iter().find(|d| d.name == "sda").unwrap();
+    assert_eq!(
+        sda.add_partition_blocked, None,
+        "the disk carries the system, but only existing partitions are in use"
+    );
+    assert_eq!(sda.free_regions.len(), 1);
+    let room = free_room(&summary, "sda", sda.free_regions[0].start_sector).unwrap();
+    assert_eq!(room.start_sector, 4_192_256);
+    // a blank disk is prepared as a whole instead
+    assert_eq!(
+        free_room(&summary, "sdc", 2048).unwrap_err().kind,
+        ErrorKind::Forbidden
+    );
+    // a guess at a start is refused
+    assert_eq!(
+        free_room(&summary, "sda", 4096).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        free_room(&summary, "nope", 2048).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        free_room(&summary, "../sda", 2048).unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+}
+
+#[test]
+fn a_partition_is_added_to_the_system_disk_and_the_others_are_compared_before_and_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = table_json("sda", &[(1, 2048, 4_190_000)]);
+    let after = table_json("sda", &[(1, 2048, 4_190_000), (2, 4_192_256, 409_600)]);
+    let runner = tools_with_table(before, after, 0);
+    let (_r, t) = task();
+    let room = free_room(&summary(), "sda", 4_192_256).unwrap();
+    storage(&runner, dir.path())
+        .with_backups(dir.path().join("backups"))
+        .add_partition(&room, Some(200), &t)
+        .unwrap();
+    let inputs = runner.inputs();
+    assert_eq!(inputs[0].1, "start=4192256, size=409600, type=L\n");
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .any(|c| c == "sfdisk --append --no-reread /dev/sda")
+    );
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .all(|c| !c.contains("--wipe") && !c.contains("--delete")),
+        "{:?}",
+        runner.calls()
+    );
+    let copies: Vec<_> = std::fs::read_dir(dir.path().join("backups"))
+        .unwrap()
+        .collect();
+    assert_eq!(copies.len(), 1, "a copy of the table was kept");
+}
+
+#[test]
+fn a_change_to_an_existing_partition_is_reported_with_the_copy_to_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = table_json("sda", &[(1, 2048, 4_190_000)]);
+    // the existing partition came out smaller: something went wrong
+    let after = table_json("sda", &[(1, 2048, 1_000), (2, 4_192_256, 409_600)]);
+    let runner = tools_with_table(before, after, 0);
+    let (_r, t) = task();
+    let room = free_room(&summary(), "sda", 4_192_256).unwrap();
+    let err = storage(&runner, dir.path())
+        .with_backups(dir.path().join("backups"))
+        .add_partition(&room, None, &t)
+        .unwrap_err();
+    assert!(
+        err.message.contains("/dev/sda1 was changed") && err.message.contains("sfdisk /dev/sda <"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_kernel_that_keeps_the_old_table_is_not_an_error_when_the_table_on_the_disk_is_right() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = table_json("sda", &[(1, 2048, 4_190_000)]);
+    let after = table_json("sda", &[(1, 2048, 4_190_000), (2, 4_192_256, 4_194_304)]);
+    let runner = tools_with_table(before, after, 1);
+    let (_r, t) = task();
+    let room = free_room(&summary(), "sda", 4_192_256).unwrap();
+    storage(&runner, dir.path())
+        .add_partition(&room, None, &t)
+        .unwrap();
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .any(|c| c == "partx --add --nr 2 /dev/sda"),
+        "{:?}",
+        runner.calls()
+    );
+}
+
+#[test]
+fn a_partition_that_does_not_fit_or_a_failed_backup_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = table_json("sda", &[(1, 2048, 4_190_000)]);
+    let runner = tools_with_table(table.clone(), table, 0);
+    let (_r, t) = task();
+    let room = free_room(&summary(), "sda", 4_192_256).unwrap();
+    let too_big = storage(&runner, dir.path())
+        .add_partition(&room, Some(999_999), &t)
+        .unwrap_err();
+    assert_eq!(too_big.kind, ErrorKind::Invalid);
+    assert_eq!(
+        storage(&runner, dir.path())
+            .add_partition(&room, Some(0), &t)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+    // the copy cannot be written (the "directory" is a file): the table is not touched
+    let blocked = dir.path().join("not-a-dir");
+    std::fs::write(&blocked, "x").unwrap();
+    let err = storage(&runner, dir.path())
+        .with_backups(blocked)
+        .add_partition(&room, None, &t)
+        .unwrap_err();
+    assert!(err.message.contains("cannot save a copy"), "{err}");
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("sfdisk --append")),
+        "{:?}",
+        runner.calls()
+    );
+}
+
+#[test]
+fn a_partition_in_use_cannot_be_deleted_and_a_free_one_is_deleted_alone() {
+    let summary = summary();
+    for name in ["sda1", "sde1"] {
+        assert_eq!(
+            free_partition(&summary, name).unwrap_err().kind,
+            ErrorKind::Forbidden,
+            "{name}"
+        );
+    }
+    assert_eq!(
+        free_partition(&summary, "sdc").unwrap_err().kind,
+        ErrorKind::Invalid,
+        "a whole disk is not a partition"
+    );
+    assert_eq!(
+        free_partition(&summary, "nope").unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+
+    let fs = machine()
+        .with("/sys/block/sdf/size", "2097152\n")
+        .with("/sys/block/sdf/dev", "8:80\n")
+        .with("/sys/block/sdf/sdf1/partition", "1\n")
+        .with("/sys/block/sdf/sdf1/dev", "8:81\n")
+        .with("/sys/block/sdf/sdf1/start", "2048\n")
+        .with("/sys/block/sdf/sdf1/size", "1000000\n")
+        .with("/sys/block/sdf/sdf2/partition", "2\n")
+        .with("/sys/block/sdf/sdf2/dev", "8:82\n")
+        .with("/sys/block/sdf/sdf2/start", "1003520\n")
+        .with("/sys/block/sdf/sdf2/size", "1000000\n");
+    let s = collect_summary(
+        &fs,
+        Duration::ZERO,
+        &[Anchor::system("/", "the running system")],
+    );
+    let victim = free_partition(&s, "sdf2").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let before = table_json("sdf", &[(1, 2048, 1_000_000), (2, 1_003_520, 1_000_000)]);
+    let after = table_json("sdf", &[(1, 2048, 1_000_000)]);
+    use std::sync::{Arc, Mutex};
+    let changed = Arc::new(Mutex::new(false));
+    let (flag, seen) = (changed.clone(), changed);
+    let runner = tools()
+        .on_with("sfdisk --delete", move |_| {
+            *flag.lock().unwrap() = true;
+            feroxd_sys::exec::Output {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            }
+        })
+        .on("sfdisk --dump", 0, "label: gpt\n", "")
+        .on("partx", 0, "", "")
+        .on_with("sfdisk --json", move |_| feroxd_sys::exec::Output {
+            code: Some(0),
+            stdout: if *seen.lock().unwrap() {
+                after.clone()
+            } else {
+                before.clone()
+            },
+            stderr: String::new(),
+        });
+    let (_r, t) = task();
+    storage(&runner, dir.path())
+        .with_backups(dir.path().join("b"))
+        .delete_partition(&victim, &t)
+        .unwrap();
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .any(|c| c == "sfdisk --delete --no-reread /dev/sdf 2"),
+        "{:?}",
+        runner.calls()
+    );
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .any(|c| c == "partx --delete --nr 2 /dev/sdf")
+    );
+}
+
+#[test]
+fn an_array_is_taken_apart_by_stopping_it_and_erasing_the_signature_of_its_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = tools().on("mdadm --zero-superblock", 0, "", "");
+    let (_r, t) = task();
+    let md1 = free("md1");
+    storage(&runner, dir.path())
+        .raid_dissolve(&md1, &["sdc1".to_owned(), "sdd1".to_owned()], &t)
+        .unwrap();
+    let calls = runner.calls();
+    let stop = calls
+        .iter()
+        .position(|c| c == "mdadm --stop /dev/md1")
+        .unwrap();
+    let wipe = calls
+        .iter()
+        .position(|c| c == "mdadm --zero-superblock /dev/sdc1")
+        .unwrap();
+    assert!(stop < wipe, "stopped first: {calls:?}");
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == "mdadm --zero-superblock /dev/sdd1")
+    );
+    let bad = storage(&runner, dir.path())
+        .raid_dissolve(&md1, &["../sda".to_owned()], &t)
+        .unwrap_err();
+    assert_eq!(bad.kind, ErrorKind::Invalid);
+    // the array of the system cannot even be proven free
+    assert_eq!(
+        free_device(&summary(), "md0").unwrap_err().kind,
+        ErrorKind::Forbidden
+    );
+}
+
+#[test]
+fn a_full_mbr_table_is_refused_with_a_clear_message_before_anything_is_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let full = table_json(
+        "sda",
+        &[
+            (1, 2048, 1000),
+            (2, 4096, 1000),
+            (3, 8192, 1000),
+            (4, 12288, 1000),
+        ],
+    )
+    .replace("\"label\":\"gpt\"", "\"label\":\"dos\"");
+    let runner = tools_with_table(full.clone(), full, 0);
+    let (_r, t) = task();
+    let room = free_room(&summary(), "sda", 4_192_256).unwrap();
+    let err = storage(&runner, dir.path())
+        .add_partition(&room, Some(100), &t)
+        .unwrap_err();
+    assert!(err.message.contains("four primary partitions"), "{err}");
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .all(|c| !c.starts_with("sfdisk --append")),
+        "{:?}",
+        runner.calls()
+    );
+}
