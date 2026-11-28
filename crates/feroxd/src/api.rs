@@ -96,11 +96,13 @@ pub fn router(state: Shared) -> Router {
         .route("/api/journal", get(journal_entries))
         .route("/api/tasks", get(tasks))
         .route("/api/samba", get(samba_overview))
+        .route("/api/samba/enable", post(samba_enable))
         .route(
             "/api/shares",
             post(share_add).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/shares/{name}", delete(share_remove))
+        .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
         .with_state(state)
 }
@@ -113,6 +115,18 @@ async fn security_headers(mut response: Response) -> Response {
         HeaderValue::from_static("nosniff"),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Only the program's own scripts and styles run; nothing is loaded from elsewhere or embedded in a page.
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; \
+             base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     response
 }
 
@@ -486,6 +500,30 @@ async fn share_add(
         state.journal.info(
             "samba",
             &format!("share {:?} created on {}", share.name, place.path()),
+        );
+        Ok(Json(Changed {
+            ok: true,
+            warning: applied.warning,
+        }))
+    })
+    .await
+}
+
+async fn samba_enable(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Query(q): Query<ConfirmQuery>,
+) -> Result<Json<Changed>, ApiError> {
+    blocking(move || {
+        let applied = samba_of(&state).enable(q.confirm).map_err(|e| {
+            state
+                .journal
+                .warn("samba", &format!("preparation failed: {e}"));
+            samba_error(e)
+        })?;
+        state.journal.info(
+            "samba",
+            "smb.conf now includes the shares managed by Feroxd",
         );
         Ok(Json(Changed {
             ok: true,

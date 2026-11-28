@@ -9,6 +9,7 @@ mod fsutil;
 mod machine;
 mod samba;
 mod serve;
+mod ui;
 
 use std::process::ExitCode;
 

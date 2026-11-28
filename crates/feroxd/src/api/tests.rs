@@ -593,3 +593,91 @@ async fn a_machine_without_samba_still_answers() {
             .contains("not installed")
     );
 }
+
+// ------------------------------------------------------------------------------------------ the interface
+
+async fn raw(app: &Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let (parts, body) = response.into_parts();
+    (
+        parts.status,
+        parts.headers,
+        body.collect().await.unwrap().to_bytes().to_vec(),
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_interface_is_served_without_a_login() {
+    let app = router(state_with(reference_nas(), password()));
+    let (status, headers, body) = raw(&app, get("/", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(String::from_utf8(body).unwrap().contains("/app.js"));
+    let csp = headers["content-security-policy"].to_str().unwrap();
+    assert!(
+        csp.contains("default-src 'none'") && csp.contains("script-src 'self'"),
+        "{csp}"
+    );
+    assert!(!csp.contains("unsafe"), "{csp}");
+
+    let (status, headers, _) = raw(&app, get("/pages/shares.js", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/javascript")
+    );
+    let (status, headers, _) = raw(&app, get("/style.css", None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/css")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unknown_addresses_and_methods_are_refused() {
+    let app = router(state_with(reference_nas(), password()));
+    assert_eq!(
+        raw(&app, get("/nothing-here", None)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        raw(&app, get("/../etc/passwd", None)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, _, body) = send(&app, get("/api/nothing", None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body["error"].is_string());
+    let post = Request::builder()
+        .method("POST")
+        .uri("/")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(raw(&app, post).await.0, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn samba_can_be_prepared_from_the_interface() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = samba_app(dir.path(), false);
+    let (status, _, _) = send(&app, request("POST", "/api/samba/enable", None, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let cookie = logged_in(&app).await;
+    let (status, _, body) = send(
+        &app,
+        request("POST", "/api/samba/enable", Some(&cookie), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
+    assert_eq!(overview["status"]["include_enabled"], true);
+}
