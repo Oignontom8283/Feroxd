@@ -79,7 +79,7 @@ pub struct SambaError {
 }
 
 impl SambaError {
-    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -496,7 +496,7 @@ impl<'a> Samba<'a> {
         }
     }
 
-    fn require_changes(&self, confirmed: bool) -> Result<(), SambaError> {
+    pub(crate) fn require_changes(&self, confirmed: bool) -> Result<(), SambaError> {
         match self.support()? {
             Support::Full => Ok(()),
             Support::Cautious if confirmed => Ok(()),
