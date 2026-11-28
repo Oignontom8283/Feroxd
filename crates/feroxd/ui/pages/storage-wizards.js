@@ -10,7 +10,7 @@ import * as fmt from "../format.js";
 import { notice, field, openDialog, toast, properties } from "../components.js";
 import { raidCard } from "../widgets.js";
 import { findBlock, raidCandidates, SECTOR, MIB } from "../disk-model.js";
-import { partitionDialog, formatDialog, raidAddDialog, raidStopDialog, volumeDialog, confirmField, freeDevices } from "./storage-actions.js";
+import { partitionDialog, formatDialog, raidAddDialog, raidStopDialog, volumeDialog, confirmField, freeDevices, unmountNotice } from "./storage-actions.js";
 
 export const ACTION_ICON = {
   newVolume: "folder",
@@ -183,6 +183,7 @@ function blankDiskWizard(block, ctx) {
       "form",
       { onsubmit: (e) => e.preventDefault() },
       notice("warn", "", t("storage.partition_warn", { name: block.disk, size: fmt.size(block.sizeSectors * SECTOR) })),
+      unmountNotice({ mounted: block.item.mounted_at }),
       field("wiz-name", t("wiz.volume_name"), name, t("wiz.volume_name_help")),
       confirm.row,
       h("h4", { class: "wiz-h" }, t("wiz.will_do")),
@@ -328,7 +329,7 @@ function dissolveDialog(block, ctx) {
   const confirm = confirmField(block.name, "wiz-confirm");
   openDialog({
     title: t("wiz.dissolve_title", { name: block.name }),
-    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("wiz.dissolve_warn", { name: block.name })), confirm.row),
+    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("wiz.dissolve_warn", { name: block.name })), unmountNotice({ mounted: block.item.mounted_at }), confirm.row),
     actions: [
       {
         label: t("act.dissolveRaid"),
@@ -352,6 +353,7 @@ function deletePartitionDialog(block, ctx) {
       "form",
       { onsubmit: (e) => e.preventDefault() },
       notice("warn", "", t("wiz.delete_warn", { name: block.name, disk: block.disk })),
+      unmountNotice({ mounted: block.item.mounted_at }),
       confirm.row,
     ),
     actions: [
@@ -423,7 +425,7 @@ export function runAction(id, ctx) {
   const found = ctx.selection.map((x) => findBlock(ctx.summary, x, ctx.volumes)).filter(Boolean);
   if (found.length !== 1 || !found[0].block) return undefined;
   const { block } = found[0];
-  const device = { name: block.name, size_bytes: block.sizeSectors * SECTOR };
+  const device = { name: block.name, size_bytes: block.sizeSectors * SECTOR, mounted: block.item && block.item.mounted_at ? block.item.mounted_at : [] };
   switch (id) {
     case "newVolume":
       if (block.type === "free") return roomWizard(block, ctx, "feroxd");
@@ -432,7 +434,7 @@ export function runAction(id, ctx) {
     case "newSimpleVolume":
       return roomWizard(block, ctx, "simple");
     case "prepareDisk":
-      return partitionDialog({ name: block.name, size_bytes: block.sizeSectors * SECTOR }, ctx.reload);
+      return partitionDialog({ name: block.name, size_bytes: block.sizeSectors * SECTOR, mounted: device.mounted }, ctx.reload);
     case "format":
       return formatDialog(device, ctx.reload);
     case "deletePartition":

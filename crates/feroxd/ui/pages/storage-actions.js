@@ -8,6 +8,11 @@ import { api } from "../api.js";
 import * as fmt from "../format.js";
 import { notice, field, openDialog, toast, button } from "../components.js";
 
+/** A note that says what is unmounted first, when something is mounted from the device (`device.mounted`). */
+export function unmountNotice(device) {
+  return device && device.mounted && device.mounted.length ? notice("info", "", t("storage.will_unmount", { paths: device.mounted.join(", ") })) : null;
+}
+
 /** A text box to type the name of what will be erased. Returns {row, check(): throws if it is not typed}. */
 export function confirmField(name, id = "confirm-name") {
   const input = h("input", { id, type: "text", autocomplete: "off", spellcheck: "false", "aria-describedby": `${id}-help` });
@@ -57,6 +62,7 @@ export function partitionDialog(disk, reload) {
       "form",
       { onsubmit: (e) => e.preventDefault() },
       notice("warn", "", t("storage.partition_warn", { name: disk.name, size: fmt.size(disk.size_bytes) })),
+      unmountNotice(disk),
       rows,
       h("p", {}, button(t("storage.add_part"), { iconName: "plus", onClick: () => { sizes.splice(sizes.length - 1, 0, ""); draw(); } })),
       confirm.row,
@@ -90,7 +96,7 @@ export function formatDialog(device, reload) {
   const label = h("input", { id: "fmt-label", type: "text", maxlength: "16", autocomplete: "off" });
   openDialog({
     title: t("storage.format_title", { name: device.name }),
-    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.format_warn", { name: device.name })), field("fmt-label", t("storage.label"), label, t("storage.label_help")), confirm.row),
+    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.format_warn", { name: device.name })), unmountNotice(device), field("fmt-label", t("storage.label"), label, t("storage.label_help")), confirm.row),
     actions: [{ label: t("storage.format"), kind: "danger", run: async () => { confirm.check(); await api.formatDevice(device.name, label.value.trim(), confirm.value()); started(reload); } }],
   });
 }
@@ -141,7 +147,7 @@ export function raidAddDialog(summary, device, reload) {
   const array = h("select", { id: "add-array" }, summary.raids.map((r) => h("option", { value: r.name }, `${r.name} (${r.level || "?"})`)));
   openDialog({
     title: t("storage.raid_add_title", { name: device.name }),
-    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.raid_add_warn", { name: device.name })), field("add-array", t("storage.array"), array), confirm.row),
+    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.raid_add_warn", { name: device.name })), unmountNotice(device), field("add-array", t("storage.array"), array), confirm.row),
     actions: [{ label: t("storage.raid_add"), kind: "danger", run: async () => { confirm.check(); await api.addToRaid(array.value, device.name, confirm.value()); started(reload); } }],
   });
 }
@@ -159,7 +165,7 @@ export function volumeDialog(device, reload) {
   const name = h("input", { id: "vol-name", type: "text", maxlength: "16", autocomplete: "off" });
   openDialog({
     title: t("storage.volume_title", { name: device.name }),
-    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.format_warn", { name: device.name })), field("vol-name", t("storage.volume_name"), name, t("storage.volume_help")), confirm.row),
+    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.format_warn", { name: device.name })), unmountNotice(device), field("vol-name", t("storage.volume_name"), name, t("storage.volume_help")), confirm.row),
     actions: [{ label: t("storage.volume_create"), kind: "danger", run: async () => { confirm.check(); await api.createVolume(name.value.trim(), device.name, confirm.value()); started(reload); } }],
   });
 }

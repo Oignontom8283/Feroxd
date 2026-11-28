@@ -14,7 +14,7 @@ the rest of the volume is not.
 
 If Feroxd cannot read the list of what is mounted, it protects everything until it can.
 
-What Feroxd may change, it changes only when asked, on disks that are free, after the name of what is erased was typed: see [storage.md](storage.md).
+What Feroxd may change, it changes only when asked, after the name of what is erased was typed, and never what carries the system or Feroxd itself: see [storage.md](storage.md).
 
 ## Finding out why
 
