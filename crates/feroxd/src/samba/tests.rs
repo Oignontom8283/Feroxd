@@ -585,3 +585,129 @@ fn a_missing_samba_is_reported_clearly() {
     assert!(samba.remove_share("x", false).is_err());
     assert!(samba.enable(false).is_err());
 }
+
+#[test]
+fn a_share_can_be_changed_in_place() {
+    let s = setup("4.17.12");
+    let samba = s.samba();
+    samba.enable(false).unwrap();
+    samba
+        .add_share(&allowed("/srv/photos"), &photos(), false)
+        .unwrap();
+
+    let changes = ShareChanges {
+        comment: Some(String::new()),
+        read_only: Some(true),
+        guest_ok: Some(true),
+        valid_users: Some(vec!["paul".to_owned(), "@family".to_owned()]),
+    };
+    samba.update_share("photos", &changes, false).unwrap();
+    let share = samba
+        .shares()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.name == "Photos")
+        .unwrap();
+    assert_eq!(share.comment, None, "an empty comment removes it");
+    assert!(share.read_only && share.guest_ok);
+    assert_eq!(share.valid_users, vec!["paul", "@family"]);
+    assert_eq!(share.path, "/srv/photos", "the folder does not change");
+
+    // nothing else is touched, and an empty list of users means everybody
+    let only_users = ShareChanges {
+        valid_users: Some(vec![]),
+        ..ShareChanges::default()
+    };
+    samba.update_share("Photos", &only_users, false).unwrap();
+    let share = samba
+        .shares()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.name == "Photos")
+        .unwrap();
+    assert!(share.valid_users.is_empty() && share.read_only && share.guest_ok);
+    let text = fs::read_to_string(include_in(s.dir.path())).unwrap();
+    assert!(!text.contains("valid users"), "{text}");
+}
+
+#[test]
+fn only_what_feroxd_created_can_be_changed_and_only_with_acceptable_values() {
+    let s = setup("4.17.12");
+    let samba = s.samba();
+    samba.enable(false).unwrap();
+    samba
+        .add_share(&allowed("/srv/photos"), &photos(), false)
+        .unwrap();
+    let change = ShareChanges {
+        read_only: Some(true),
+        ..ShareChanges::default()
+    };
+    assert_eq!(
+        samba
+            .update_share("Public", &change, false)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        samba
+            .update_share("Nothing", &change, false)
+            .unwrap_err()
+            .kind,
+        ErrorKind::NotFound
+    );
+    let bad_user = ShareChanges {
+        valid_users: Some(vec!["a b".to_owned()]),
+        ..ShareChanges::default()
+    };
+    assert_eq!(
+        samba
+            .update_share("Photos", &bad_user, false)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+    let bad_comment = ShareChanges {
+        comment: Some(
+            "a
+b"
+            .to_owned(),
+        ),
+        ..ShareChanges::default()
+    };
+    assert_eq!(
+        samba
+            .update_share("Photos", &bad_comment, false)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+    let public = samba
+        .shares()
+        .unwrap()
+        .into_iter()
+        .find(|x| x.name == "Public")
+        .unwrap();
+    assert!(!public.read_only, "the share of smb.conf is untouched");
+}
+
+#[test]
+fn a_change_that_samba_refuses_is_rolled_back_too() {
+    let s = setup("4.17.12");
+    let samba = s.samba();
+    samba.enable(false).unwrap();
+    samba
+        .add_share(&allowed("/srv/photos"), &photos(), false)
+        .unwrap();
+    let before = fs::read_to_string(include_in(s.dir.path())).unwrap();
+    let poisoned = ShareChanges {
+        comment: Some("BROKEN".to_owned()),
+        ..ShareChanges::default()
+    };
+    let e = samba.update_share("Photos", &poisoned, false).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Failed);
+    assert_eq!(
+        fs::read_to_string(include_in(s.dir.path())).unwrap(),
+        before
+    );
+}
