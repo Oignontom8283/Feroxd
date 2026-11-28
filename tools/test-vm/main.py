@@ -49,6 +49,7 @@ ROOT_PASSWORD = "feroxd"            # root, on the console and over SSH
 FEROXD_PASSWORD = "admin"           # administrator of the Feroxd web interface
 HOSTNAME = {"server": "server", "ts219": "nas"}
 WEB_PORT = 8080                     # on this computer; goes to Feroxd (port 8080 in the machine)
+WEB_INNER_PORT = WEB_PORT + 10000   # where QEMU itself listens; WEB_PORT is a small relay in front of it (see Relay)
 SSH_PORT = 2222                     # on this computer; goes to SSH (port 22 in the machine)
 DEBIAN_SUITE = "bookworm"
 DEBIAN_MIRROR = "http://deb.debian.org/debian"
@@ -849,11 +850,73 @@ def port_is_free(port):
         return True
 
 
+class Relay(threading.Thread):
+    """Listens on `port` and passes every connection to QEMU's own forwarding port.
+
+    QEMU's forwarding port refuses connections that arrive together (a browser loading the many small files of the
+    interface opens a dozen at once), which broke the page at random. This relay accepts them all and connects to QEMU
+    one by one, trying again when it is refused.
+    """
+
+    def __init__(self, port, target):
+        super().__init__(daemon=True)
+        self.target = target
+        self.server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", port))
+        self.server.listen(256)
+
+    def run(self):
+        while True:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.handle, args=(client,), daemon=True).start()
+
+    def handle(self, client):
+        upstream = None
+        for _ in range(150):
+            try:
+                upstream = socket.create_connection(("127.0.0.1", self.target), timeout=5)
+                break
+            except OSError:
+                time.sleep(0.02)
+        if upstream is None:
+            client.close()
+            return
+        upstream.settimeout(None)
+        client.settimeout(None)
+        threading.Thread(target=self.pump, args=(client, upstream), daemon=True).start()
+        self.pump(upstream, client)
+
+    @staticmethod
+    def pump(source, sink):
+        try:
+            while True:
+                data = source.recv(65536)
+                if not data:
+                    break
+                sink.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for sock in (source, sink):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                sock.close()
+
+    def stop(self):
+        self.server.close()
+
+
 def run(prof, args):
     qemu = find_tool(prof.info["qemu"])
     if not is_built(prof):
         raise Fatal(f"The '{prof.name}' machine is not built yet: run  python main.py build")
-    for port, what in ((WEB_PORT, "the web interface"), (SSH_PORT, "SSH")):
+    for port, what in ((WEB_PORT, "the web interface"), (WEB_INNER_PORT, "the web interface (inside)"), (SSH_PORT, "SSH")):
         if not port_is_free(port):
             raise Fatal(f"Port {port} ({what}) is already used on this computer. Change it at the top of main.py.")
     cmd = [
@@ -869,7 +932,7 @@ def run(prof, args):
             create_disk(spare, 512, find_tool("qemu-img", required=False))
         cmd += drive(spare)
     cmd += [
-        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{WEB_PORT}-:8080,hostfwd=tcp:127.0.0.1:{SSH_PORT}-:22",
+        "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{WEB_INNER_PORT}-:8080,hostfwd=tcp:127.0.0.1:{SSH_PORT}-:22",
         "-device", "virtio-net-pci,netdev=n0,romfile=",
     ]
     disk_mb = prof.settings["disk_mb"]
@@ -882,10 +945,14 @@ Virtual machine '{prof.name}' starting (the interface answers within a minute or
 
   Two disks of {disk_mb} MB in a RAID 1 array hold the system; stop the machine with Ctrl+C here.
 """)
+    relay = Relay(WEB_PORT, WEB_INNER_PORT)
+    relay.start()
     try:
         subprocess.run(cmd)
     except KeyboardInterrupt:
         pass
+    finally:
+        relay.stop()
 
 
 def clean(prof, _args):
