@@ -64,11 +64,26 @@ pub struct GroupInfo {
     pub members: Vec<String>,
 }
 
+/// An account that was not created by Feroxd, and that a person uses (not the administrator, not a service).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OtherInfo {
+    /// The name.
+    pub name: String,
+    /// The number.
+    pub uid: u32,
+    /// Can log in on the machine (it has a shell).
+    pub login: bool,
+    /// Has a Samba password, so it can open shares (`None` when Samba could not be asked).
+    pub samba: Option<bool>,
+}
+
 /// Users and groups.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Overview {
     /// The users.
     pub users: Vec<UserInfo>,
+    /// The other accounts of the machine that people use.
+    pub others: Vec<OtherInfo>,
     /// The groups.
     pub groups: Vec<GroupInfo>,
 }
@@ -78,6 +93,7 @@ struct PasswdLine {
     name: String,
     uid: u32,
     gid: u32,
+    shell: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +126,7 @@ fn parse_passwd(text: &str) -> Result<Vec<PasswdLine>, AccountError> {
                 name: (*name).to_owned(),
                 uid,
                 gid,
+                shell: f.get(6).copied().unwrap_or_default().to_owned(),
             }),
             _ => {
                 return Err(AccountError::new(
@@ -167,6 +184,16 @@ fn parse_group(text: &str) -> Result<Vec<GroupLine>, AccountError> {
 
 fn in_range(id: u32) -> bool {
     (ID_START..=ID_END).contains(&id)
+}
+
+/// The numbers of the accounts that people use. Below 1000 are the administrator and the services of the system;
+/// 65534 and above are placeholders such as `nobody`.
+fn is_regular(id: u32) -> bool {
+    (1000..60_000).contains(&id) && !in_range(id)
+}
+
+fn can_log_in(shell: &str) -> bool {
+    !(shell.ends_with("nologin") || shell.ends_with("/false"))
 }
 
 /// Checks the name of a user or a group.
@@ -296,7 +323,22 @@ impl<'a> Accounts<'a> {
             })
             .collect();
         groups.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(Overview { users, groups })
+        let mut others: Vec<OtherInfo> = passwd
+            .iter()
+            .filter(|u| is_regular(u.uid))
+            .map(|u| OtherInfo {
+                name: u.name.clone(),
+                uid: u.uid,
+                login: can_log_in(&u.shell),
+                samba: samba_users.as_ref().map(|l| l.contains(&u.name)),
+            })
+            .collect();
+        others.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Overview {
+            users,
+            others,
+            groups,
+        })
     }
 
     /// The names Samba has a password for (`pdbedit -L` prints `name:number:full name`).
@@ -521,6 +563,91 @@ impl<'a> Accounts<'a> {
             Some(&format!("{password}\n{password}\n")),
         )?;
         self.run("smbpasswd", &["-e", name], None)
+    }
+
+    /// An account that people use and Feroxd did not create, or why it cannot be given access.
+    fn regular_user(passwd: &[PasswdLine], name: &str) -> Result<PasswdLine, AccountError> {
+        match passwd.iter().find(|u| u.name == name) {
+            Some(u) if is_regular(u.uid) => Ok(u.clone()),
+            Some(u) if in_range(u.uid) => Err(AccountError::new(
+                ErrorKind::Conflict,
+                format!("{name} was created by Feroxd: use the commands of the users of Feroxd"),
+            )),
+            Some(u) if u.uid == 0 => Err(AccountError::new(
+                ErrorKind::Conflict,
+                "root is the administrator of the machine: it never gets a password for the shares, which would open the whole machine to the network",
+            )),
+            Some(_) => Err(AccountError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "{name} is an account of the system, not one that people use: it never gets a password for the shares"
+                ),
+            )),
+            None => Err(AccountError::new(
+                ErrorKind::NotFound,
+                format!("there is no account named {name:?}"),
+            )),
+        }
+    }
+
+    /// Lets an account that already exists on the machine open shares: gives it a Samba password. The account
+    /// itself, its files and its Linux password are not touched.
+    ///
+    /// # Errors
+    /// If the account does not exist, is the administrator or a service of the system, was created by Feroxd, the
+    /// password is too short, Samba is not usable, or Samba refuses.
+    pub fn grant_access(
+        &self,
+        name: &str,
+        password: &str,
+        confirmed: bool,
+    ) -> Result<(), AccountError> {
+        crate::auth::check_new_password(password)
+            .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.require(confirmed)?;
+        let (passwd, _) = self.read()?;
+        Self::regular_user(&passwd, name)?;
+        self.run(
+            "smbpasswd",
+            &["-a", "-s", name],
+            Some(&format!("{password}\n{password}\n")),
+        )?;
+        self.run("smbpasswd", &["-e", name], None)
+    }
+
+    /// Takes the Samba password of an account that already exists on the machine: it can no longer open shares.
+    /// The account itself is not touched.
+    ///
+    /// # Errors
+    /// If the account does not exist or is not one that people use, it has no Samba password, a share still names it,
+    /// or Samba refuses.
+    pub fn revoke_access(&self, name: &str, confirmed: bool) -> Result<(), AccountError> {
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.require(confirmed)?;
+        let (passwd, _) = self.read()?;
+        Self::regular_user(&passwd, name)?;
+        if self
+            .samba_users()
+            .is_some_and(|l| !l.iter().any(|n| n == name))
+        {
+            return Err(AccountError::new(
+                ErrorKind::NotFound,
+                format!("{name} has no password for the shares"),
+            ));
+        }
+        let used = self.shares_using(name, false);
+        if !used.is_empty() {
+            return Err(AccountError::new(
+                ErrorKind::Conflict,
+                format!("{name} is still named by the shares: {}", used.join(", ")),
+            ));
+        }
+        self.run("smbpasswd", &["-x", name], None)
     }
 
     /// Deletes a user created by Feroxd, its Samba password and its private group. Its files are not touched.

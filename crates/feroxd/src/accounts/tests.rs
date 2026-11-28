@@ -378,3 +378,125 @@ fn an_unreadable_list_of_users_stops_everything() {
         "no id is chosen on a list that cannot be read"
     );
 }
+
+#[test]
+fn the_accounts_people_use_are_listed_apart_from_the_services() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    let o = acc.overview().unwrap();
+    // maman (1000) is a person; root, nobody and the users of Feroxd are not "other accounts"
+    assert_eq!(o.others.len(), 1, "{:?}", o.others);
+    assert_eq!(
+        (
+            o.others[0].name.as_str(),
+            o.others[0].uid,
+            o.others[0].login,
+            o.others[0].samba
+        ),
+        ("maman", 1000, true, Some(false))
+    );
+    acc.add_user("anna", PW, &[], false).unwrap();
+    assert_eq!(
+        acc.overview().unwrap().others.len(),
+        1,
+        "an account of Feroxd is not an other account"
+    );
+}
+
+#[test]
+fn an_existing_account_can_be_given_and_refused_access_without_being_touched() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    acc.grant_access("maman", PW, false).unwrap();
+    assert_eq!(acc.overview().unwrap().others[0].samba, Some(true));
+    assert!(text(&samba_db(f.dir.path())).lines().any(|l| l == "maman"));
+    // the password goes to the standard input
+    assert!(
+        f.runner
+            .inputs()
+            .iter()
+            .any(|(l, i)| l.starts_with("smbpasswd -a -s maman") && i == &format!("{PW}\n{PW}\n"))
+    );
+    assert!(f.runner.calls().iter().all(|c| !c.contains(PW)));
+    // the Linux account is exactly as it was
+    assert_eq!(text(&passwd(f.dir.path())), super::testing::PASSWD);
+    assert_eq!(text(&group(f.dir.path())), super::testing::GROUP);
+    assert!(f.runner.calls().iter().all(|c| !c.starts_with("useradd")
+        && !c.starts_with("usermod")
+        && !c.starts_with("userdel")));
+
+    acc.revoke_access("maman", false).unwrap();
+    assert_eq!(acc.overview().unwrap().others[0].samba, Some(false));
+    assert_eq!(text(&passwd(f.dir.path())), super::testing::PASSWD);
+    assert_eq!(
+        acc.revoke_access("maman", false).unwrap_err().kind,
+        ErrorKind::NotFound,
+        "nothing left to take"
+    );
+}
+
+#[test]
+fn the_administrator_and_the_services_never_get_a_password_for_the_shares() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    for name in ["root", "nobody"] {
+        let e = acc.grant_access(name, PW, false).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Conflict, "{name}");
+    }
+    assert!(
+        acc.grant_access("root", PW, false)
+            .unwrap_err()
+            .message
+            .contains("administrator")
+    );
+    assert_eq!(
+        acc.grant_access("ghost", PW, false).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        acc.grant_access("maman", "short", false).unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+    // an account of Feroxd has its own commands
+    acc.add_user("anna", PW, &[], false).unwrap();
+    assert_eq!(
+        acc.grant_access("anna", PW, false).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert_eq!(
+        acc.revoke_access("root", false).unwrap_err().kind,
+        ErrorKind::Conflict
+    );
+    assert!(
+        f.runner
+            .inputs()
+            .iter()
+            .all(|(l, _)| !l.contains(" root") && !l.contains(" nobody")),
+        "Samba was never asked about them"
+    );
+}
+
+#[test]
+fn access_cannot_be_taken_from_an_account_a_share_names() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    samba.enable(false).unwrap();
+    acc.grant_access("maman", PW, false).unwrap();
+    let mounts = parse_mountinfo("22 1 9:0 / / rw - ext4 /dev/md0 rw\n").unwrap();
+    let place = Guard::new(&mounts, &[], &[Anchor::system("/", "the running system")])
+        .authorize_path(&mounts, "/srv/photos")
+        .unwrap();
+    let share = NewShare {
+        name: "Photos".to_owned(),
+        valid_users: vec!["maman".to_owned()],
+        ..NewShare::default()
+    };
+    samba.add_share(&place, &share, false).unwrap();
+    let e = acc.revoke_access("maman", false).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Conflict);
+    assert!(e.message.contains("Photos"), "{e}");
+}
