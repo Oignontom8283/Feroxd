@@ -389,6 +389,8 @@ const TEXTS = {
     "journal.files": "Older entries are in the journal files (see log_dir in the configuration).",
 
     "panel.tasks": "Tasks",
+    "panel.resize_nav": "Resize the menu",
+    "panel.resize_log": "Resize the tasks and journal panel",
     "panel.journal": "Logs",
     "panel.toggle": "Show or hide the panel",
     "tasks.title": "Task",
@@ -793,6 +795,8 @@ const TEXTS = {
     "journal.files": "Les entrées plus anciennes sont dans les fichiers du journal (voir log_dir dans la configuration).",
 
     "panel.tasks": "Tâches",
+    "panel.resize_nav": "Redimensionner le menu",
+    "panel.resize_log": "Redimensionner le panneau des tâches et du journal",
     "panel.journal": "Journal",
     "panel.toggle": "Afficher ou masquer le panneau",
     "tasks.title": "Tâche",

@@ -7,6 +7,7 @@ import { initLanguage, t, lang, setLanguage, otherLanguage } from "./i18n.js";
 import * as fmt from "./format.js";
 import { grid, button } from "./components.js";
 import { can, canAny, setMe, whoAmI } from "./perm.js";
+import { splitter } from "./splitter.js";
 import * as home from "./pages/home.js";
 import * as disks from "./pages/disks.js";
 import * as shares from "./pages/shares.js";
@@ -208,6 +209,9 @@ function showApp() {
   const log = h("section", { class: "log", id: "log", "aria-label": t("panel.tasks") });
   const shell = h("div", { class: `shell${showLog ? "" : " no-log"}` }, top, nav, view, showLog ? log : null);
   clear(root).append(shell);
+  // the navigation column and the log panel are resized with the mouse, and the sizes are remembered
+  nav.append(splitter({ name: "nav", label: t("panel.resize_nav"), axis: "x", frame: shell, cssVar: "--nav-w", from: "start", min: 120, maxShare: 0.4, keep: 320, fallback: 180 }));
+  app.logHandle = showLog ? splitter({ name: "log", label: t("panel.resize_log"), axis: "y", frame: shell, cssVar: "--log-h", from: "end", min: 90, maxShare: 0.75, keep: 220, fallback: 190 }) : null;
   window.onhashchange = openRoute;
   if (showLog) drawLog(log);
   openRoute();
@@ -322,7 +326,7 @@ function drawLog(log) {
     ),
   );
   log.classList.toggle("collapsed", !app.logOpen);
-  log.replaceChildren(bar, ...(app.logOpen ? [body] : []));
+  log.replaceChildren(bar, ...(app.logOpen ? [body] : []), ...(app.logHandle ? [app.logHandle] : []));
   if (app.logOpen) fillLog(body);
 }
 
