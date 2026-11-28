@@ -46,7 +46,7 @@ from pathlib import Path
 # Settings. Plain constants on purpose: these are throw-away test machines, not products.
 # ---------------------------------------------------------------------------------------------------------------
 ROOT_PASSWORD = "feroxd"            # root, on the console and over SSH
-FEROXD_PASSWORD = "feroxd-test"     # administrator of the Feroxd web interface
+FEROXD_PASSWORD = "admin"           # administrator of the Feroxd web interface
 HOSTNAME = {"server": "server", "ts219": "nas"}
 WEB_PORT = 8080                     # on this computer; goes to Feroxd (port 8080 in the machine)
 SSH_PORT = 2222                     # on this computer; goes to SSH (port 22 in the machine)
