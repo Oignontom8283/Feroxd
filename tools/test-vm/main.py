@@ -60,12 +60,12 @@ PROFILES = {
     "server": {
         "arch": "host", "layout": "root", "disk_mb": 3072, "system_mb": 2048, "ram_mb": 1024,
         "uuid": "7d2c91a4:5be0f6d3:92c4a1f8:03b7e65a", "md_meta": "1.2",
-        "extra_packages": "samba smbclient smartmontools quota fdisk",
+        "extra_packages": "samba smbclient smartmontools quota fdisk",   # the software Feroxd drives, with no share, no user and no volume made
     },
     "ts219": {
         "arch": "armhf", "layout": "subdir", "disk_mb": 2048, "system_mb": 0, "ram_mb": 512,
         "uuid": "a5343cc1:2f6a5345:b5692897:c33288cd",   # the RAID array of the real NAS
-        "md_meta": "0.90", "extra_packages": "smartmontools",
+        "md_meta": "0.90", "extra_packages": "samba smbclient smartmontools fdisk",
     },
 }
 
@@ -520,7 +520,8 @@ curl -sf -T "$R" "$HOST/upload/initrd.img"
 stop_if kernel
 
 say "stage packages of the machine"
-$APT install -y --no-install-recommends @EXTRA@
+EXTRA="@EXTRA@"
+[ -n "$EXTRA" ] && $APT install -y --no-install-recommends $EXTRA
 
 say "stage feroxd"
 mkdir -p $C/usr/local/bin $C/etc/feroxd $C/var/log/feroxd

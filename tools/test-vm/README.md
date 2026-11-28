@@ -5,7 +5,7 @@ and QEMU.
 
 | Profile | What it is |
 |---|---|
-| `server` (default) | An ordinary Debian server of the architecture of your computer. Two virtual disks of the same size are joined in a RAID 1 array that carries the system. Feroxd is installed on it as a service, with the programs it needs (Samba and its client, smartmontools, mdadm, quota tools). A part of each disk is left free. |
+| `server` (default) | An ordinary Debian server of the architecture of your computer. Two virtual disks of the same size are joined in a RAID 1 array that carries the system. Feroxd is installed on it as a service, with the programs it drives (Samba and its client, smartmontools, quota tools, disk tools). Nothing is set up: no share, no user, no volume. A part of each disk is left free. |
 | `ts219` | A copy of the QNAP TS-219 NAS: emulated 32-bit ARM, the system lives in the `debian` directory of the RAID volume and the user's data sits beside it. It is for the adaptations Feroxd applies to that model. |
 
 In both, once the machine runs:
