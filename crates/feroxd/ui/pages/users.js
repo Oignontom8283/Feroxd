@@ -4,7 +4,7 @@ import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
 import { notice, field, checkbox, openDialog, toast, toolbar, button, grid, panel, pageBar } from "../components.js";
-import { can, permissionCatalog } from "../perm.js";
+import { can, passwordLimits, permissionCatalog } from "../perm.js";
 
 let selectedUser = null;
 let selectedGroup = null;
@@ -67,7 +67,7 @@ function addUserDialog(accounts, cautious, reload) {
     "form",
     { onsubmit: (e) => e.preventDefault() },
     field("u-name", t("users.f.name"), name, t("users.f.name_help")),
-    field("u-pw1", t("users.f.password"), first, t("users.f.password_help")),
+    field("u-pw1", t("users.f.password"), first, t("users.f.password_help", passwordLimits())),
     field("u-pw2", t("users.f.repeat"), second),
     groups.length ? h("div", {}, h("div", { class: "frow" }, h("span", {}, t("users.f.groups")), h("div", { class: "fcontrol" })), ...groups.map((g) => g.box.row)) : null,
     confirm ? confirm.row : null,
@@ -106,7 +106,7 @@ function passwordDialog(user, cautious, reload) {
     body: h(
       "form",
       { onsubmit: (e) => e.preventDefault() },
-      field("p-pw1", t("users.f.password"), first, t("users.f.password_help")),
+      field("p-pw1", t("users.f.password"), first, t("users.f.password_help", passwordLimits())),
       field("p-pw2", t("users.f.repeat"), second),
       confirm ? confirm.row : null,
     ),
@@ -134,7 +134,7 @@ function grantDialog(other, cautious, reload) {
       "form",
       { onsubmit: (e) => e.preventDefault() },
       h("p", {}, t("others.grant_text")),
-      field("o-pw1", t("users.f.password"), first, t("users.f.password_help")),
+      field("o-pw1", t("users.f.password"), first, t("users.f.password_help", passwordLimits())),
       field("o-pw2", t("users.f.repeat"), second),
       confirm ? confirm.row : null,
     ),

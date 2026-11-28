@@ -22,6 +22,8 @@ function configPanel(info, version) {
       [t("settings.bind"), h("code", {}, s.bind)],
       [t("settings.auth"), s.auth === "none" ? t("settings.auth.none") : t("settings.auth.password")],
       [t("settings.session"), t("settings.hours", { n: s.session_hours })],
+      [t("settings.password_length"), t("settings.characters", { min: s.password_min_length, max: s.password_max_length })],
+      [t("settings.login_limits"), t("settings.login_limits_value", { address: s.login_failures_per_address, total: s.login_failures_total })],
       [t("settings.https"), s.cert ? h("code", {}, s.cert) : t("settings.https_off")],
       [t("settings.log_dir"), h("code", {}, s.log_dir)],
       [t("settings.log_retention"), s.log_retention_days ? t("settings.days", { n: s.log_retention_days }) : t("settings.unlimited")],

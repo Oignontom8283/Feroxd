@@ -106,6 +106,12 @@ pub fn run(config_path: &Path) -> ExitCode {
     if let Some(inner) = Arc::get_mut(&mut state) {
         inner.updates = config.updates.clone();
         inner.state_dir = config.state_dir.clone();
+        inner.policy = config.password_policy();
+        inner.limiter = crate::auth::LoginLimiter::new(
+            config.login_failures_per_address,
+            config.login_failures_total,
+            Duration::from_secs(60),
+        );
     }
     let sampled = state.clone();
     let updating = state.clone();

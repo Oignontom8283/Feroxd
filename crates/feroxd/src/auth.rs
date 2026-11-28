@@ -12,8 +12,10 @@ use std::net::IpAddr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// Shortest password accepted when the administrator sets one.
-pub const MIN_PASSWORD_LEN: usize = 5;
+/// Fewest characters in a password, unless the configuration says otherwise.
+pub const DEFAULT_PASSWORD_MIN: u16 = 5;
+/// Most characters in a password, unless the configuration says otherwise.
+pub const DEFAULT_PASSWORD_MAX: u16 = 128;
 const MAX_SESSIONS: usize = 64;
 const GENERATED_LEN: usize = 16;
 /// Letters and digits without the look-alikes (`i l o 0 1`): 31 symbols.
@@ -26,8 +28,10 @@ pub enum AuthError {
     Random,
     /// The hashing library refused.
     Hash(String),
-    /// The password is too short.
-    TooShort,
+    /// The password has fewer characters than the minimum.
+    TooShort(u16),
+    /// The password has more characters than the maximum.
+    TooLong(u16),
 }
 
 impl fmt::Display for AuthError {
@@ -35,10 +39,12 @@ impl fmt::Display for AuthError {
         match self {
             Self::Random => f.write_str("no source of random numbers"),
             Self::Hash(e) => write!(f, "password hashing failed: {e}"),
-            Self::TooShort => write!(
-                f,
-                "the password must have at least {MIN_PASSWORD_LEN} characters"
-            ),
+            Self::TooShort(min) => {
+                write!(f, "the password must have at least {min} characters")
+            }
+            Self::TooLong(max) => {
+                write!(f, "the password must have at most {max} characters")
+            }
         }
     }
 }
@@ -130,15 +136,46 @@ pub fn is_valid_hash(text: &str) -> bool {
     })
 }
 
-/// Refuses a new password that is too short.
-///
-/// # Errors
-/// [`AuthError::TooShort`].
-pub fn check_new_password(password: &str) -> Result<(), AuthError> {
-    if password.chars().count() < MIN_PASSWORD_LEN {
-        Err(AuthError::TooShort)
-    } else {
-        Ok(())
+/// How many characters a password must have. Counts are `u16`: no size that depends on the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordPolicy {
+    /// Fewest characters (at least 1).
+    pub min: u16,
+    /// Most characters.
+    pub max: u16,
+}
+
+impl Default for PasswordPolicy {
+    fn default() -> Self {
+        Self {
+            min: DEFAULT_PASSWORD_MIN,
+            max: DEFAULT_PASSWORD_MAX,
+        }
+    }
+}
+
+impl PasswordPolicy {
+    /// Refuses a new password that is too short or too long.
+    ///
+    /// # Errors
+    /// [`AuthError::TooShort`] or [`AuthError::TooLong`].
+    pub fn check(&self, password: &str) -> Result<(), AuthError> {
+        // counted in characters, and saturated: a huge text is just "more than the maximum"
+        let n = u32::try_from(password.chars().count()).unwrap_or(u32::MAX);
+        if n < u32::from(self.min) {
+            Err(AuthError::TooShort(self.min))
+        } else if n > u32::from(self.max) {
+            Err(AuthError::TooLong(self.max))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The most bytes a request that carries a password can have (a character takes up to 4 bytes in UTF-8), with room
+    /// for the rest of the request.
+    #[must_use]
+    pub fn request_bytes(&self) -> u32 {
+        u32::from(self.max) * 4 + 1024
     }
 }
 
@@ -227,27 +264,45 @@ impl Sessions {
 }
 
 /// How many addresses the limiter remembers at once (a small machine has no room for more).
-const MAX_TRACKED_ADDRESSES: usize = 512;
+const MAX_TRACKED_ADDRESSES: u16 = 512;
 
-/// Slows down password guessing: after too many failures, that address (and only that one) must wait.
+/// Wrong passwords per minute from one address, unless the configuration says otherwise.
+pub const DEFAULT_FAILURES_PER_ADDRESS: u16 = 5;
+/// Wrong passwords per minute from everybody together, after which every login is paused, unless the configuration
+/// says otherwise.
+pub const DEFAULT_FAILURES_TOTAL: u16 = 50;
+
+/// Slows down password guessing at two levels: after too many failures from one address, that address (and only it)
+/// must wait; after too many from everybody together (a botnet, each machine trying a few times), everybody must.
 pub struct LoginLimiter {
-    max_failures: u32,
+    per_address: u16,
+    total: u16,
     window: Duration,
-    state: Mutex<HashMap<IpAddr, (Instant, u32)>>,
+    state: Mutex<LimiterState>,
+}
+
+struct LimiterState {
+    addresses: HashMap<IpAddr, (Instant, u32)>,
+    /// When the current window of everybody's failures began, and how many there were.
+    all: (Instant, u32),
 }
 
 impl LoginLimiter {
-    /// Allows `max_failures` wrong passwords per `window` from each address.
+    /// Allows `per_address` wrong passwords per `window` from each address, and `total` from all of them together.
     #[must_use]
-    pub fn new(max_failures: u32, window: Duration) -> Self {
+    pub fn new(per_address: u16, total: u16, window: Duration) -> Self {
         Self {
-            max_failures,
+            per_address,
+            total,
             window,
-            state: Mutex::new(HashMap::new()),
+            state: Mutex::new(LimiterState {
+                addresses: HashMap::new(),
+                all: (Instant::now(), 0),
+            }),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<IpAddr, (Instant, u32)>> {
+    fn lock(&self) -> MutexGuard<'_, LimiterState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -256,23 +311,25 @@ impl LoginLimiter {
     /// `Ok` if a login attempt from `ip` may be examined now, otherwise how long to wait.
     ///
     /// # Errors
-    /// The remaining wait, when the limit is reached.
+    /// The remaining wait, when a limit is reached.
     pub fn check(&self, ip: IpAddr) -> Result<(), Duration> {
         self.check_at(ip, Instant::now())
     }
 
     pub(crate) fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
-        let mut map = self.lock();
-        match map.get(&ip) {
-            Some((start, n))
-                if now.duration_since(*start) < self.window && *n >= self.max_failures =>
-            {
-                Err(self.window.saturating_sub(now.duration_since(*start)))
-            }
+        let mut st = self.lock();
+        let left = |start: Instant| self.window.saturating_sub(now.duration_since(start));
+        if now.duration_since(st.all.0) >= self.window {
+            st.all = (now, 0);
+        } else if st.all.1 >= u32::from(self.total) {
+            return Err(left(st.all.0));
+        }
+        match st.addresses.get(&ip) {
             Some((start, _)) if now.duration_since(*start) >= self.window => {
-                map.remove(&ip);
+                st.addresses.remove(&ip);
                 Ok(())
             }
+            Some((start, n)) if *n >= u32::from(self.per_address) => Err(left(*start)),
             _ => Ok(()),
         }
     }
@@ -283,31 +340,39 @@ impl LoginLimiter {
     }
 
     pub(crate) fn failure_at(&self, ip: IpAddr, now: Instant) {
-        let mut map = self.lock();
-        if map.len() >= MAX_TRACKED_ADDRESSES && !map.contains_key(&ip) {
+        let mut st = self.lock();
+        if now.duration_since(st.all.0) >= self.window {
+            st.all = (now, 0);
+        }
+        st.all.1 = st.all.1.saturating_add(1);
+        let room = usize::from(MAX_TRACKED_ADDRESSES);
+        if st.addresses.len() >= room && !st.addresses.contains_key(&ip) {
             let window = self.window;
-            map.retain(|_, (start, _)| now.duration_since(*start) < window);
-            if map.len() >= MAX_TRACKED_ADDRESSES {
+            st.addresses
+                .retain(|_, (start, _)| now.duration_since(*start) < window);
+            if st.addresses.len() >= room {
                 // still full of recent offenders: forget the oldest one to make room
-                if let Some(oldest) = map
+                let oldest = st
+                    .addresses
                     .iter()
                     .min_by_key(|(_, (start, _))| *start)
-                    .map(|(k, _)| *k)
-                {
-                    map.remove(&oldest);
+                    .map(|(k, _)| *k);
+                if let Some(oldest) = oldest {
+                    st.addresses.remove(&oldest);
                 }
             }
         }
-        let entry = map.entry(ip).or_insert((now, 0));
+        let entry = st.addresses.entry(ip).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
             *entry = (now, 0);
         }
         entry.1 = entry.1.saturating_add(1);
     }
 
-    /// Records a correct password from `ip`.
+    /// Records a correct password from `ip`. Only that address starts over: the count of everybody does not, or a
+    /// botnet that owns one account could keep it at zero.
     pub fn success(&self, ip: IpAddr) {
-        self.lock().remove(&ip);
+        self.lock().addresses.remove(&ip);
     }
 }
 
@@ -359,12 +424,57 @@ mod tests {
     }
 
     #[test]
-    fn a_new_password_must_be_long_enough() {
+    fn a_new_password_must_have_the_right_number_of_characters() {
+        let policy = PasswordPolicy { min: 5, max: 8 };
+        assert!(matches!(policy.check("tiny"), Err(AuthError::TooShort(5))));
+        assert!(policy.check("fives").is_ok());
+        assert!(policy.check("eight888").is_ok());
         assert!(matches!(
-            check_new_password("tiny"),
-            Err(AuthError::TooShort)
+            policy.check("nine99999"),
+            Err(AuthError::TooLong(8))
         ));
-        assert!(check_new_password("long enough").is_ok());
+        // characters, not bytes
+        assert!(policy.check("éééééééé").is_ok());
+        assert!(PasswordPolicy { min: 1, max: 1 }.check("x").is_ok());
+        assert!(PasswordPolicy::default().check(&"x".repeat(129)).is_err());
+        assert_eq!(
+            PasswordPolicy {
+                min: 1,
+                max: u16::MAX
+            }
+            .request_bytes(),
+            263_164
+        );
+    }
+
+    #[test]
+    fn a_botnet_is_stopped_by_the_total_even_when_each_machine_is_polite() {
+        let limiter = LoginLimiter::new(5, 4, Duration::from_secs(60));
+        let t0 = Instant::now();
+        for i in 0..4u8 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, i));
+            assert!(limiter.check_at(ip, t0).is_ok());
+            limiter.failure_at(ip, t0);
+        }
+        let stranger = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 9, 9));
+        assert!(
+            limiter
+                .check_at(stranger, t0 + Duration::from_secs(1))
+                .is_err(),
+            "everybody waits"
+        );
+        // a right password does not give the count back
+        limiter.success(A);
+        assert!(
+            limiter
+                .check_at(stranger, t0 + Duration::from_secs(2))
+                .is_err()
+        );
+        assert!(
+            limiter
+                .check_at(stranger, t0 + Duration::from_secs(61))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -427,7 +537,7 @@ mod tests {
 
     #[test]
     fn too_many_failures_lock_that_address_out_for_a_while() {
-        let limiter = LoginLimiter::new(3, Duration::from_secs(60));
+        let limiter = LoginLimiter::new(3, 1000, Duration::from_secs(60));
         let t0 = Instant::now();
         for i in 0..3 {
             assert!(limiter.check_at(A, t0 + Duration::from_secs(i)).is_ok());
@@ -449,7 +559,7 @@ mod tests {
 
     #[test]
     fn a_good_login_resets_the_count() {
-        let limiter = LoginLimiter::new(2, Duration::from_secs(60));
+        let limiter = LoginLimiter::new(2, 1000, Duration::from_secs(60));
         limiter.failure(A);
         limiter.failure(A);
         assert!(limiter.check(A).is_err());
@@ -459,14 +569,14 @@ mod tests {
 
     #[test]
     fn the_memory_of_the_limiter_is_bounded() {
-        let limiter = LoginLimiter::new(1, Duration::from_secs(3600));
-        for i in 0..(MAX_TRACKED_ADDRESSES + 100) {
+        let limiter = LoginLimiter::new(1, u16::MAX, Duration::from_secs(3600));
+        for i in 0..(usize::from(MAX_TRACKED_ADDRESSES) + 100) {
             let n = u32::try_from(i).unwrap();
             limiter.failure_at(
                 IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + n)),
                 Instant::now(),
             );
         }
-        assert!(limiter.lock().len() <= MAX_TRACKED_ADDRESSES);
+        assert!(limiter.lock().addresses.len() <= usize::from(MAX_TRACKED_ADDRESSES));
     }
 }

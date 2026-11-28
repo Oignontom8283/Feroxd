@@ -1072,6 +1072,13 @@ fn share_remove(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
 // ---------------------------------------------------------------------------------------------- accounts
 
 /// The file of the users of the interface that goes with the configuration file in use.
+/// The rule for the length of passwords in the configuration of this command.
+fn policy_of(cli: &Cli) -> auth::PasswordPolicy {
+    Config::load(&cli.config)
+        .map(|c| c.password_policy())
+        .unwrap_or_default()
+}
+
 fn web_of(cli: &Cli) -> WebUsers {
     WebUsers::new(WebUsers::beside(&cli.config))
 }
@@ -1205,7 +1212,7 @@ fn account_change(
     let runner = RealRunner::new();
     let samba = Samba::standard(&runner);
     let web = web_of(cli);
-    let accounts = Accounts::standard(&runner, &samba, &web);
+    let accounts = Accounts::standard(&runner, &samba, &web).with_policy(policy_of(cli));
     let journal = journal_of(cli);
     match change(&accounts) {
         Ok(()) => {
@@ -1227,7 +1234,7 @@ fn account_change(
 fn user_add(cli: &Cli, name: &str, groups: &[String], confirm: bool) -> ExitCode {
     let password = match crate::prompt::new_password(&format!(
         "Password of {name} (at least {} characters): ",
-        auth::MIN_PASSWORD_LEN
+        policy_of(cli).min
     )) {
         Ok(p) => p,
         Err(e) => return report_error(cli, &e),
@@ -1564,7 +1571,7 @@ fn user_perms(
 fn user_grant(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
     let password = match crate::prompt::new_password(&format!(
         "Password of {name} for the shares (at least {} characters): ",
-        auth::MIN_PASSWORD_LEN
+        policy_of(cli).min
     )) {
         Ok(p) => p,
         Err(e) => return report_error(cli, &e),
@@ -1577,7 +1584,7 @@ fn user_grant(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
 fn user_passwd(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
     let password = match crate::prompt::new_password(&format!(
         "New password of {name} (at least {} characters): ",
-        auth::MIN_PASSWORD_LEN
+        policy_of(cli).min
     )) {
         Ok(p) => p,
         Err(e) => return report_error(cli, &e),
@@ -1622,17 +1629,19 @@ fn share_set(cli: &Cli, name: &str, changes: &ShareChanges, confirm: bool) -> Ex
 
 fn set_password(config_path: &Path) -> ExitCode {
     // The file must be understood before it is modified.
-    if let Err(e) = Config::load(config_path) {
-        return fail(&describe(&e));
-    }
+    let policy = match Config::load(config_path) {
+        Ok(c) => c.password_policy(),
+        Err(e) => return fail(&describe(&e)),
+    };
     let password = match crate::prompt::new_password(&format!(
         "New administrator password (at least {} characters): ",
-        auth::MIN_PASSWORD_LEN
+        policy.min
     )) {
         Ok(p) => p,
         Err(e) => return fail(&e),
     };
-    let result = auth::check_new_password(&password)
+    let result = policy
+        .check(&password)
         .and_then(|()| auth::hash_password(&password))
         .map_err(|e| e.to_string())
         .and_then(|hash| {
@@ -1665,6 +1674,10 @@ fn config_show(cli: &Cli) -> ExitCode {
             "cert": path(&config.cert),
             "cert_key": path(&config.cert_key),
             "session_hours": config.session_hours,
+            "password_min_length": config.password_min_length,
+            "password_max_length": config.password_max_length,
+            "login_failures_per_address": config.login_failures_per_address,
+            "login_failures_total": config.login_failures_total,
             "log_dir": config.log_dir.display().to_string(),
             "log_retention_days": config.log_retention_days,
             "log_max_megabytes": config.log_max_megabytes,
@@ -1693,6 +1706,13 @@ fn config_show(cli: &Cli) -> ExitCode {
             println!("cert = {}\ncert_key = {}", cert.display(), key.display());
         }
         println!("session_hours = {}", config.session_hours);
+        println!("password_min_length = {}", config.password_min_length);
+        println!("password_max_length = {}", config.password_max_length);
+        println!(
+            "login_failures_per_address = {}",
+            config.login_failures_per_address
+        );
+        println!("login_failures_total = {}", config.login_failures_total);
         println!("log_dir = {}", config.log_dir.display());
         println!("log_retention_days = {}", config.log_retention_days);
         println!("log_max_megabytes = {}", config.log_max_megabytes);

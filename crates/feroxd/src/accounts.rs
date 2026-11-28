@@ -274,6 +274,7 @@ pub struct Accounts<'a> {
     web: &'a WebUsers,
     passwd: PathBuf,
     group: PathBuf,
+    policy: crate::auth::PasswordPolicy,
 }
 
 impl<'a> Accounts<'a> {
@@ -292,7 +293,15 @@ impl<'a> Accounts<'a> {
             web,
             passwd,
             group,
+            policy: crate::auth::PasswordPolicy::default(),
         }
+    }
+
+    /// The same accounts, with the rule of the configuration for the length of passwords.
+    #[must_use]
+    pub fn with_policy(mut self, policy: crate::auth::PasswordPolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Accounts at their usual places.
@@ -518,7 +527,8 @@ impl<'a> Accounts<'a> {
     ) -> Result<(), AccountError> {
         validate_name(name)?;
         reject_admin(name)?;
-        crate::auth::check_new_password(password)
+        self.policy
+            .check(password)
             .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
         let hash = hash_for_login(password)?;
         let _lock = CHANGE_LOCK
@@ -698,7 +708,8 @@ impl<'a> Accounts<'a> {
         password: &str,
         confirmed: bool,
     ) -> Result<(), AccountError> {
-        crate::auth::check_new_password(password)
+        self.policy
+            .check(password)
             .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
         let _lock = CHANGE_LOCK
             .lock()
@@ -753,7 +764,8 @@ impl<'a> Accounts<'a> {
         password: &str,
         confirmed: bool,
     ) -> Result<(), AccountError> {
-        crate::auth::check_new_password(password)
+        self.policy
+            .check(password)
             .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
         let _lock = CHANGE_LOCK
             .lock()

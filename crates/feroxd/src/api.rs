@@ -45,6 +45,8 @@ pub struct AppState {
     pub sessions: Sessions,
     /// Limit on password guessing.
     pub limiter: LoginLimiter,
+    /// How many characters a password has.
+    pub policy: auth::PasswordPolicy,
     /// How logins are checked (the password can be changed while running).
     credentials: RwLock<Credentials>,
     /// What the configuration says, and where the file is.
@@ -121,7 +123,12 @@ impl AppState {
             tasks: TaskRegistry::new(journal.clone()),
             journal,
             sessions: Sessions::new(session_ttl),
-            limiter: LoginLimiter::new(5, Duration::from_secs(60)),
+            limiter: LoginLimiter::new(
+                auth::DEFAULT_FAILURES_PER_ADDRESS,
+                auth::DEFAULT_FAILURES_TOTAL,
+                Duration::from_secs(60),
+            ),
+            policy: auth::PasswordPolicy::default(),
             credentials: RwLock::new(credentials),
             settings,
             webusers: WebUsers::new(WebUsers::beside(&config_path)),
@@ -151,47 +158,52 @@ impl AppState {
 
 /// The router with all routes.
 pub fn router(state: Shared) -> Router {
+    // what a request may weigh: small, unless the configuration allows very long passwords
+    let limit = usize::try_from(state.policy.request_bytes().max(4096)).unwrap_or(4096);
     Router::new()
         .route("/api/health", get(health))
-        .route("/api/login", post(login).layer(DefaultBodyLimit::max(4096)))
+        .route(
+            "/api/login",
+            post(login).layer(DefaultBodyLimit::max(limit)),
+        )
         .route("/api/logout", post(logout))
         .route("/api/me", get(me))
         .route(
             "/api/me/password",
-            post(change_own_password).layer(DefaultBodyLimit::max(4096)),
+            post(change_own_password).layer(DefaultBodyLimit::max(limit)),
         )
         .route("/api/permissions", get(permission_catalog))
         .route(
             "/api/me/home",
             get(home_get)
                 .put(home_put)
-                .layer(DefaultBodyLimit::max(4096)),
+                .layer(DefaultBodyLimit::max(limit)),
         )
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
         .route("/api/metrics", get(metrics))
         .route(
             "/api/disks/{name}/partition",
-            post(disk_partition).layer(DefaultBodyLimit::max(4096)),
+            post(disk_partition).layer(DefaultBodyLimit::max(limit)),
         )
         .route(
             "/api/devices/{name}/format",
-            post(device_format).layer(DefaultBodyLimit::max(4096)),
+            post(device_format).layer(DefaultBodyLimit::max(limit)),
         )
         .route(
             "/api/raid",
-            post(raid_create).layer(DefaultBodyLimit::max(4096)),
+            post(raid_create).layer(DefaultBodyLimit::max(limit)),
         )
         .route(
             "/api/raid/{name}/add",
-            post(raid_add).layer(DefaultBodyLimit::max(4096)),
+            post(raid_add).layer(DefaultBodyLimit::max(limit)),
         )
         .route("/api/raid/{name}/stop", post(raid_stop))
         .route(
             "/api/volumes",
             get(volumes_list)
                 .post(volume_create)
-                .layer(DefaultBodyLimit::max(4096)),
+                .layer(DefaultBodyLimit::max(limit)),
         )
         .route("/api/volumes/{name}", delete(volume_remove))
         .route("/api/updates", get(updates_status))
@@ -213,22 +225,22 @@ pub fn router(state: Shared) -> Router {
         .route("/api/accounts", get(accounts_overview))
         .route(
             "/api/users",
-            post(user_add).layer(DefaultBodyLimit::max(4096)),
+            post(user_add).layer(DefaultBodyLimit::max(limit)),
         )
         .route("/api/users/{name}", delete(user_remove))
         .route(
             "/api/others/{name}/access",
             post(other_grant)
                 .delete(other_revoke)
-                .layer(DefaultBodyLimit::max(4096)),
+                .layer(DefaultBodyLimit::max(limit)),
         )
         .route(
             "/api/users/{name}/permissions",
-            put(user_permissions).layer(DefaultBodyLimit::max(4096)),
+            put(user_permissions).layer(DefaultBodyLimit::max(limit)),
         )
         .route(
             "/api/users/{name}/password",
-            post(user_password).layer(DefaultBodyLimit::max(4096)),
+            post(user_password).layer(DefaultBodyLimit::max(limit)),
         )
         .route("/api/groups", post(group_add))
         .route("/api/groups/{name}", delete(group_remove))
@@ -531,6 +543,9 @@ struct Me {
     admin: bool,
     permissions: Vec<String>,
     hostname: Option<String>,
+    /// How many characters a password has, for the forms.
+    password_min_length: u16,
+    password_max_length: u16,
 }
 
 /// Who is logged in, and what they may do. The interface shows only what they can use.
@@ -538,6 +553,8 @@ async fn me(State(state): State<Shared>, who: Authed) -> Json<Me> {
     Json(Me {
         permissions: who.permissions(&state),
         admin: who.user == ADMIN,
+        password_min_length: state.policy.min,
+        password_max_length: state.policy.max,
         hostname: state
             .source
             .read("/proc/sys/kernel/hostname")
@@ -835,7 +852,9 @@ async fn change_own_password(
         return Err(err);
     }
     blocking(move || {
-        auth::check_new_password(&body.password)
+        state
+            .policy
+            .check(&body.password)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
         let current_hash = if who.user == ADMIN {
             match state.credentials() {
@@ -883,7 +902,8 @@ async fn change_own_password(
                 &state.webusers,
                 state.account_files.0.clone(),
                 state.account_files.1.clone(),
-            );
+            )
+            .with_policy(state.policy);
             accounts
                 .change_own_password(&who.user, &body.password, false)
                 .map_err(|e| {
@@ -1532,7 +1552,8 @@ async fn account_change(
             &state.webusers,
             state.account_files.0.clone(),
             state.account_files.1.clone(),
-        );
+        )
+        .with_policy(state.policy);
         change(&accounts).map_err(|e| {
             state
                 .journal

@@ -55,7 +55,7 @@ feroxd group list
 In a script, the password is read on the standard input: `echo 'a long password' | feroxd user add anna`. It is never
 put in an argument, where every user of the machine could read it.
 
-Names are lowercase letters, digits, `-` and `_`, and start with a letter. Passwords have at least 5 characters.
+Names are lowercase letters, digits, `-` and `_`, and start with a letter. Passwords have as many characters as `password_min_length` and `password_max_length` allow (5 to 128 by default; see [configuration.md](configuration.md)).
 
 Removing a user deletes its Samba password and its account, **not its files**. A user or a group that a share still
 names cannot be removed: change the share first.

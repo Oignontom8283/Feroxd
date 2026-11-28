@@ -23,10 +23,14 @@ does not start on a file it only half understands.
 |---|---|---|
 | `bind` | `"0.0.0.0:8080"` | Address and port of the web interface. Use `"127.0.0.1:8080"` to reach it only from the machine itself. |
 | `auth` | `"password"` | `"password"`: one administrator password. `"none"`: no login at all, for a machine that nobody else can reach. |
-| `password` | none | The administrator password, written in clear. At least 5 characters. |
+| `password` | none | The administrator password, written in clear. It must follow `password_min_length` and `password_max_length`. |
 | `hashed_password` | none | The administrator password as an Argon2 hash, written by `feroxd set-password`. Give `password` or `hashed_password`, not both. |
 | `cert`, `cert_key` | none | Certificate and private key (PEM files) for HTTPS. Both or neither. HTTPS is not available yet: Feroxd refuses to start with them. |
 | `session_hours` | `12` | How long a login stays valid, from 1 to 720. |
+| `password_min_length` | `5` | The fewest characters in a password, from 1 to 65535. Applies to every password Feroxd sets. |
+| `password_max_length` | `128` | The most characters in a password, up to 65535. Not less than `password_min_length`. |
+| `login_failures_per_address` | `5` | Wrong passwords per minute from one address before it is paused: see [fail2ban.md](fail2ban.md). |
+| `login_failures_total` | `50` | Wrong passwords per minute from everybody together before every login is paused. |
 | `log_dir` | `"/var/log/feroxd"` | Where the journal is kept. |
 | `log_retention_days` | `7` | Journal files older than this are deleted. `0` keeps them by size only. |
 | `log_max_megabytes` | `20` | Size limit of the journal. `0` keeps it by age only. |

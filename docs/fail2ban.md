@@ -2,10 +2,17 @@
 
 ## What Feroxd does by itself
 
-Each address may give **5 wrong passwords per minute**. After that, logins from that address are refused for the
-rest of the minute, even with the right password, and the interface says how long to wait. The other addresses are not
-affected. This applies to the login screen and to the form that changes a password. The address is the one of the
-connection: a header written by the client (such as `X-Forwarded-For`) is never believed.
+Two limits, both counted per minute and both set in the [configuration](configuration.md):
+
+- each address may give **5 wrong passwords** (`login_failures_per_address`). After that, logins from that address are
+  refused for the rest of the minute, even with the right password, and the interface says how long to wait. The other
+  addresses are not affected;
+- everybody together may give **50 wrong passwords** (`login_failures_total`). A network of many machines, each
+  trying only a few times, stays under the first limit but not under this one: when it is reached, every login is
+  paused for the rest of the minute, whoever asks. Raise it on a machine many people log in to.
+
+Both apply to the login screen and to the form that changes a password. The address is the one of the connection: a
+header written by the client (such as `X-Forwarded-For`) is never believed.
 
 Every wrong password is written in the [journal](configuration.md) with the address it came from:
 
@@ -58,5 +65,6 @@ proxy itself there.
 
 ## Passwords
 
-A password has at least 5 characters. Short passwords are easy to guess: choose a longer one on a machine that other
-people can reach, and keep the limit above and fail2ban turned on.
+A password has at least 5 and at most 128 characters; both numbers are settings (`password_min_length`,
+`password_max_length`, from 1 to 65535). Short passwords are easy to guess: raise the minimum on a machine that other
+people can reach, and keep the limits above and fail2ban turned on.

@@ -4,7 +4,7 @@ import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
 import { panel, properties, field, button, toast, pageBar, notice } from "../components.js";
-import { permissionCatalog } from "../perm.js";
+import { passwordLimits, permissionCatalog } from "../perm.js";
 
 export async function load() {
   const [me, health] = await Promise.all([api.me(), api.health()]);
@@ -52,7 +52,7 @@ function passwordPanel() {
       },
     },
     field("own-current", t("account.password.current"), current),
-    field("own-new", t("account.password.new"), first, t("account.password.help")),
+    field("own-new", t("account.password.new"), first, t("account.password.help", passwordLimits())),
     field("own-repeat", t("account.password.repeat"), second),
     error,
     h("div", { class: "form-actions" }, submit),

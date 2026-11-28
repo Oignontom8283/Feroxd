@@ -7,7 +7,7 @@
 //! A file that contains an unknown setting, a wrong type or an impossible value is refused: Feroxd does not
 //! start on a configuration it cannot fully understand.
 
-use crate::auth::{self, Credentials, MIN_PASSWORD_LEN};
+use crate::auth::{self, Credentials, PasswordPolicy};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::SocketAddr;
@@ -100,6 +100,14 @@ pub struct Config {
     pub cert_key: Option<PathBuf>,
     /// A login stays valid this many hours.
     pub session_hours: u32,
+    /// Fewest characters in a password (at least 1).
+    pub password_min_length: u16,
+    /// Most characters in a password.
+    pub password_max_length: u16,
+    /// Wrong passwords per minute from one address before it is paused.
+    pub login_failures_per_address: u16,
+    /// Wrong passwords per minute from everybody together before every login is paused.
+    pub login_failures_total: u16,
     /// Where the journal files go.
     pub log_dir: PathBuf,
     /// Where Feroxd keeps the little it must remember (when the last update ran).
@@ -122,6 +130,10 @@ impl Default for Config {
             cert: None,
             cert_key: None,
             session_hours: 12,
+            password_min_length: auth::DEFAULT_PASSWORD_MIN,
+            password_max_length: auth::DEFAULT_PASSWORD_MAX,
+            login_failures_per_address: auth::DEFAULT_FAILURES_PER_ADDRESS,
+            login_failures_total: auth::DEFAULT_FAILURES_TOTAL,
             log_dir: PathBuf::from("/var/log/feroxd"),
             state_dir: PathBuf::from("/var/lib/feroxd"),
             updates: UpdatesConfig::default(),
@@ -232,6 +244,16 @@ impl Config {
         if self.session_hours == 0 || self.session_hours > 24 * 30 {
             return Err(invalid("session_hours must be between 1 and 720"));
         }
+        if self.password_min_length == 0 || self.password_min_length > self.password_max_length {
+            return Err(invalid(
+                "password_min_length must be at least 1 and not more than password_max_length",
+            ));
+        }
+        if self.login_failures_per_address == 0 || self.login_failures_total == 0 {
+            return Err(invalid(
+                "login_failures_per_address and login_failures_total must be at least 1",
+            ));
+        }
         if self.log_retention_days > 3650 {
             return Err(invalid("log_retention_days is above ten years"));
         }
@@ -262,11 +284,9 @@ impl Config {
             return Err(invalid("give either password or hashed_password, not both"));
         }
         if let Some(password) = &self.password {
-            if password.expose().chars().count() < MIN_PASSWORD_LEN {
-                return Err(ConfigError::Invalid(format!(
-                    "password must have at least {MIN_PASSWORD_LEN} characters"
-                )));
-            }
+            self.password_policy()
+                .check(password.expose())
+                .map_err(|e| ConfigError::Invalid(e.to_string()))?;
         }
         if let Some(hash) = &self.hashed_password {
             if !auth::is_valid_hash(hash) {
@@ -276,6 +296,15 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// How long a password must be.
+    #[must_use]
+    pub fn password_policy(&self) -> PasswordPolicy {
+        PasswordPolicy {
+            min: self.password_min_length,
+            max: self.password_max_length,
+        }
     }
 
     /// What is needed to check a login, built from `auth` and the password settings.
@@ -315,6 +344,14 @@ pub struct Settings {
     pub password: &'static str,
     /// How long a login lasts.
     pub session_hours: u32,
+    /// Fewest characters in a password.
+    pub password_min_length: u16,
+    /// Most characters in a password.
+    pub password_max_length: u16,
+    /// Wrong passwords per minute from one address.
+    pub login_failures_per_address: u16,
+    /// Wrong passwords per minute from everybody together.
+    pub login_failures_total: u16,
     /// Where the journal is kept.
     pub log_dir: String,
     /// Where Feroxd keeps what it must remember.
@@ -341,6 +378,10 @@ impl Config {
             auth: self.auth.as_str(),
             password: self.password_state(),
             session_hours: self.session_hours,
+            password_min_length: self.password_min_length,
+            password_max_length: self.password_max_length,
+            login_failures_per_address: self.login_failures_per_address,
+            login_failures_total: self.login_failures_total,
             log_dir: self.log_dir.display().to_string(),
             state_dir: self.state_dir.display().to_string(),
             updates: self.updates.clone(),
@@ -375,6 +416,15 @@ password = \"{password}\"
 
 # A login stays valid this many hours.
 # session_hours = 12
+
+# How many characters a password has: at least 1, at most 65535.
+# password_min_length = 5
+# password_max_length = 128
+
+# Protection against password guessing, per minute: wrong passwords from one address, and from everybody together
+# (a botnet). Past the first, that address is paused; past the second, every login is paused.
+# login_failures_per_address = 5
+# login_failures_total = 50
 
 # Automatic updates of the packages (apt), about once a week, never the kernel. It only runs if this machine can.
 # [updates]
@@ -480,6 +530,87 @@ mod tests {
         let hash = auth::hash_password("a long password").unwrap();
         assert!(Config::from_toml(&format!("hashed_password = \"{hash}\"\n")).is_ok());
         assert!(Config::from_toml("password = \"a long password\"\n").is_ok());
+    }
+
+    #[test]
+    fn the_length_of_passwords_and_the_login_limits_are_settings() {
+        let c = Config::from_toml("").unwrap();
+        assert_eq!((c.password_min_length, c.password_max_length), (5, 128));
+        assert_eq!(
+            (c.login_failures_per_address, c.login_failures_total),
+            (5, 50)
+        );
+        let c = Config::from_toml(
+            "password_min_length = 1
+password_max_length = 65535
+login_failures_per_address = 3
+login_failures_total = 200
+",
+        )
+        .unwrap();
+        assert_eq!(c.password_policy().min, 1);
+        assert_eq!(c.password_policy().max, u16::MAX);
+        assert!(
+            Config::from_toml(
+                "password_min_length = 0
+"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::from_toml(
+                "password_min_length = 10
+password_max_length = 9
+"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::from_toml(
+                "password_max_length = 65536
+"
+            )
+            .is_err(),
+            "more than a u16"
+        );
+        assert!(
+            Config::from_toml(
+                "password_min_length = -1
+"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::from_toml(
+                "login_failures_per_address = 0
+"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::from_toml(
+                "login_failures_total = 0
+"
+            )
+            .is_err()
+        );
+        // the password of the file follows the rule too
+        assert!(
+            Config::from_toml(
+                "password_min_length = 12
+password = \"short one\"
+"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::from_toml(
+                "password_max_length = 8
+password = \"much too long\"
+"
+            )
+            .is_err()
+        );
     }
 
     #[test]

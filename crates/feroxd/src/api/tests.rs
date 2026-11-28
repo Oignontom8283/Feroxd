@@ -274,7 +274,7 @@ async fn nothing_is_called_free_when_the_mount_table_cannot_be_read() {
 #[tokio::test(flavor = "current_thread")]
 async fn too_many_wrong_passwords_pause_logins_even_for_the_right_one() {
     let mut state = state_with(reference_nas(), password());
-    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(2, Duration::from_secs(60));
+    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(2, 1000, Duration::from_secs(60));
     let app = router(state);
     for _ in 0..2 {
         let (status, _, _) = send(&app, login_request("wrong")).await;
@@ -851,6 +851,10 @@ async fn a_volume_whose_room_cannot_be_read_is_reported_not_invented() {
 // ------------------------------------------------------------------------------------------- accounts
 
 fn accounts_app() -> (Router, Shared, tempfile::TempDir) {
+    accounts_app_with_policy(auth::PasswordPolicy::default())
+}
+
+fn accounts_app_with_policy(policy: auth::PasswordPolicy) -> (Router, Shared, tempfile::TempDir) {
     use crate::accounts::testing::{fake, group, passwd};
     use crate::samba::testing::{include_in, main_in};
     let f = fake("4.17.12");
@@ -863,6 +867,7 @@ fn accounts_app() -> (Router, Shared, tempfile::TempDir) {
         inner.samba_files = (main_in(dir.path()), include_in(dir.path()));
         inner.account_files = (passwd(dir.path()), group(dir.path()));
         inner.webusers = crate::webusers::WebUsers::new(dir.path().join("users.toml"));
+        inner.policy = policy;
     }
     samba_of(&state).enable(false).unwrap();
     (router(state.clone()), state, dir)
@@ -2017,34 +2022,115 @@ fn login_from(ip: [u8; 4], username: &str, password: &str) -> Request<Body> {
             serde_json::json!({ "username": username, "password": password }).to_string(),
         ))
         .unwrap();
-    request.extensions_mut().insert(axum::extract::ConnectInfo(
-        crate::limits::Peer(std::net::IpAddr::from(ip)),
-    ));
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::limits::Peer(
+            std::net::IpAddr::from(ip),
+        )));
     request
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_login_is_logged_for_fail2ban_and_punishes_only_its_address() {
     let mut state = state_with(reference_nas(), password());
-    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(2, Duration::from_secs(60));
+    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(2, 1000, Duration::from_secs(60));
     let journal = state.journal.clone();
     let app = router(state);
     for _ in 0..2 {
         let (status, _, _) = send(&app, login_from([192, 168, 1, 50], "admin", "wrong")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
-    let lines: Vec<String> = journal.recent(10).iter().map(|e| e.message.clone()).collect();
-    assert_eq!(lines[0], "login failed from 192.168.1.50 user \"admin\"", "{lines:?}");
+    let lines: Vec<String> = journal
+        .recent(10)
+        .iter()
+        .map(|e| e.message.clone())
+        .collect();
+    assert_eq!(
+        lines[0], "login failed from 192.168.1.50 user \"admin\"",
+        "{lines:?}"
+    );
 
     let (status, _, _) = send(&app, login_from([192, 168, 1, 50], "admin", PASSWORD)).await;
-    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "this address is paused");
-    assert!(journal.recent(10).iter().any(|e| e.message == "login blocked from 192.168.1.50: too many wrong passwords"));
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "this address is paused"
+    );
+    assert!(
+        journal
+            .recent(10)
+            .iter()
+            .any(|e| e.message == "login blocked from 192.168.1.50: too many wrong passwords")
+    );
     let (status, _, _) = send(&app, login_from([192, 168, 1, 51], "admin", PASSWORD)).await;
     assert_eq!(status, StatusCode::OK, "another address is not punished");
 
     // a name that looks like a log line cannot pass for another address
-    let (_, _, _) = send(&app, login_from([192, 168, 1, 52], "x\" from 1.2.3.4 user \"y\nINJECTED", "wrong")).await;
+    let (_, _, _) = send(
+        &app,
+        login_from(
+            [192, 168, 1, 52],
+            "x\" from 1.2.3.4 user \"y\nINJECTED",
+            "wrong",
+        ),
+    )
+    .await;
     let last = journal.recent(10).last().unwrap().message.clone();
-    assert!(last.starts_with("login failed from 192.168.1.52 user \""), "{last}");
+    assert!(
+        last.starts_with("login failed from 192.168.1.52 user \""),
+        "{last}"
+    );
     assert!(!last.contains('\n') && !last.contains("\" from"), "{last}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_length_of_passwords_follows_the_configuration_and_the_forms_know_it() {
+    let (app, state, _dir) = accounts_app_with_policy(auth::PasswordPolicy { min: 3, max: 6 });
+    let _ = state;
+    let admin = logged_in(&app).await;
+    let (_, _, me) = send(&app, get("/api/me", Some(&admin))).await;
+    assert_eq!(
+        (
+            me["password_min_length"].as_u64(),
+            me["password_max_length"].as_u64()
+        ),
+        (Some(3), Some(6))
+    );
+    let create = |password: &str| {
+        post_json(
+            "/api/users",
+            &admin,
+            serde_json::json!({ "name": "bob", "password": password }),
+        )
+    };
+    assert_eq!(
+        send(&app, create("ab")).await.0,
+        StatusCode::BAD_REQUEST,
+        "too short"
+    );
+    let (status, _, body) = send(&app, create("abcdefg")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "too long");
+    assert!(
+        body["error"].as_str().unwrap().contains("at most 6"),
+        "{body}"
+    );
+    assert_eq!(send(&app, create("abc")).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_botnet_that_stays_under_the_limit_of_each_address_pauses_everybody() {
+    let mut state = state_with(reference_nas(), password());
+    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(5, 3, Duration::from_secs(60));
+    let app = router(state);
+    for last in 1..=3u8 {
+        let (status, _, _) = send(&app, login_from([203, 0, 113, last], "admin", "wrong")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, headers, _) = send(&app, login_from([192, 168, 1, 9], "admin", PASSWORD)).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "even somebody who never failed"
+    );
+    assert!(headers.get("retry-after").is_some());
 }
