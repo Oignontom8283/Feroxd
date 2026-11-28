@@ -144,7 +144,7 @@ pub fn check_new_password(password: &str) -> Result<(), AuthError> {
 /// Logged-in browsers.
 pub struct Sessions {
     ttl: Duration,
-    map: Mutex<HashMap<String, Instant>>,
+    map: Mutex<HashMap<String, (Instant, String)>>,
 }
 
 impl Sessions {
@@ -157,7 +157,7 @@ impl Sessions {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, (Instant, String)>> {
         self.map
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -169,49 +169,59 @@ impl Sessions {
         self.ttl
     }
 
-    /// Opens a session and returns its secret token.
+    /// Opens a session for a user and returns its secret token.
     ///
     /// # Errors
     /// If random numbers are unavailable.
-    pub fn create(&self) -> Result<String, AuthError> {
-        self.create_at(Instant::now())
+    pub fn create(&self, user: &str) -> Result<String, AuthError> {
+        self.create_at(user, Instant::now())
     }
 
-    pub(crate) fn create_at(&self, now: Instant) -> Result<String, AuthError> {
+    pub(crate) fn create_at(&self, user: &str, now: Instant) -> Result<String, AuthError> {
         let mut raw = [0_u8; 32];
         random_bytes(&mut raw)?;
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let mut map = self.lock();
-        map.retain(|_, expires| *expires > now);
+        map.retain(|_, (expires, _)| *expires > now);
         if map.len() >= MAX_SESSIONS {
-            if let Some(oldest) = map.iter().min_by_key(|(_, e)| **e).map(|(k, _)| k.clone()) {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (e, _))| *e)
+                .map(|(k, _)| k.clone())
+            {
                 map.remove(&oldest);
             }
         }
-        map.insert(token.clone(), now + self.ttl);
+        map.insert(token.clone(), (now + self.ttl, user.to_owned()));
         Ok(token)
     }
 
-    /// Is this token a live session?
+    /// Who is logged in with this token, if the session is alive.
     #[must_use]
-    pub fn is_valid(&self, token: &str) -> bool {
-        self.is_valid_at(token, Instant::now())
+    pub fn user_of(&self, token: &str) -> Option<String> {
+        self.user_at(token, Instant::now())
     }
 
-    pub(crate) fn is_valid_at(&self, token: &str, now: Instant) -> bool {
+    pub(crate) fn user_at(&self, token: &str, now: Instant) -> Option<String> {
         let mut map = self.lock();
-        map.retain(|_, expires| *expires > now);
-        map.contains_key(token)
+        map.retain(|_, (expires, _)| *expires > now);
+        map.get(token).map(|(_, user)| user.clone())
+    }
+
+    /// Ends every session of a user (after their password changed, for example).
+    pub fn revoke_user(&self, user: &str) {
+        self.lock().retain(|_, (_, u)| u != user);
+    }
+
+    /// Ends the other sessions of a user and keeps one (after their password changed).
+    pub fn revoke_user_except(&self, user: &str, keep: &str) {
+        self.lock()
+            .retain(|token, (_, u)| u != user || token == keep);
     }
 
     /// Ends a session.
     pub fn revoke(&self, token: &str) {
         self.lock().remove(token);
-    }
-
-    /// Ends every session but one (after the password changed, the other browsers must log in again).
-    pub fn revoke_others(&self, keep: &str) {
-        self.lock().retain(|token, _| token == keep);
     }
 }
 
@@ -338,34 +348,42 @@ mod tests {
     fn sessions_expire() {
         let sessions = Sessions::new(Duration::from_secs(3600));
         let t0 = Instant::now();
-        let token = sessions.create_at(t0).unwrap();
+        let token = sessions.create_at("admin", t0).unwrap();
         assert_eq!(token.len(), 64);
-        assert!(sessions.is_valid_at(&token, t0 + Duration::from_secs(3599)));
-        assert!(!sessions.is_valid_at(&token, t0 + Duration::from_secs(3601)));
-        assert!(!sessions.is_valid_at("forged", t0));
+        assert!(
+            sessions
+                .user_at(&token, t0 + Duration::from_secs(3599))
+                .is_some()
+        );
+        assert!(
+            sessions
+                .user_at(&token, t0 + Duration::from_secs(3601))
+                .is_none()
+        );
+        assert!(sessions.user_at("forged", t0).is_none());
     }
 
     #[test]
     fn revoking_ends_a_session_and_the_table_is_bounded() {
         let sessions = Sessions::new(Duration::from_secs(60));
         let t0 = Instant::now();
-        let first = sessions.create_at(t0).unwrap();
+        let first = sessions.create_at("admin", t0).unwrap();
         sessions.revoke(&first);
-        assert!(!sessions.is_valid_at(&first, t0));
+        assert!(sessions.user_at(&first, t0).is_none());
         let tokens: Vec<String> = (0..MAX_SESSIONS + 5)
             .map(|i| {
                 sessions
-                    .create_at(t0 + Duration::from_millis(i as u64))
+                    .create_at("admin", t0 + Duration::from_millis(i as u64))
                     .unwrap()
             })
             .collect();
         let alive = tokens
             .iter()
-            .filter(|t| sessions.is_valid_at(t, t0))
+            .filter(|t| sessions.user_at(t, t0).is_some())
             .count();
         assert_eq!(alive, MAX_SESSIONS);
         assert!(
-            !sessions.is_valid_at(&tokens[0], t0),
+            sessions.user_at(&tokens[0], t0).is_none(),
             "the oldest was dropped"
         );
     }
@@ -374,11 +392,11 @@ mod tests {
     fn the_other_sessions_can_be_ended_and_one_kept() {
         let sessions = Sessions::new(Duration::from_secs(60));
         let t0 = Instant::now();
-        let mine = sessions.create_at(t0).unwrap();
-        let other = sessions.create_at(t0).unwrap();
-        sessions.revoke_others(&mine);
-        assert!(sessions.is_valid_at(&mine, t0));
-        assert!(!sessions.is_valid_at(&other, t0));
+        let mine = sessions.create_at("admin", t0).unwrap();
+        let other = sessions.create_at("admin", t0).unwrap();
+        sessions.revoke_user_except("admin", &mine);
+        assert!(sessions.user_at(&mine, t0).is_some());
+        assert!(sessions.user_at(&other, t0).is_none());
     }
 
     #[test]

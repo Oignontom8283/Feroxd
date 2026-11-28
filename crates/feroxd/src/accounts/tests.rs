@@ -12,7 +12,13 @@ fn samba_of(f: &Fake) -> Samba<'_> {
 }
 
 fn accounts<'a>(f: &'a Fake, samba: &'a Samba<'a>) -> Accounts<'a> {
-    Accounts::new(&f.runner, samba, passwd(f.dir.path()), group(f.dir.path()))
+    Accounts::new(
+        &f.runner,
+        samba,
+        &f.web,
+        passwd(f.dir.path()),
+        group(f.dir.path()),
+    )
 }
 
 fn text(path: &std::path::Path) -> String {
@@ -355,7 +361,8 @@ fn a_machine_without_the_account_tools_says_so() {
     std::fs::write(main_in(dir.path()), crate::samba::testing::SMB_CONF).unwrap();
     let runner = samba_runner(dir.path(), "4.17.12");
     let samba = Samba::new(&runner, main_in(dir.path()), include_in(dir.path()));
-    let acc = Accounts::new(&runner, &samba, passwd(dir.path()), group(dir.path()));
+    let web = crate::webusers::WebUsers::new(dir.path().join("users.toml"));
+    let acc = Accounts::new(&runner, &samba, &web, passwd(dir.path()), group(dir.path()));
     let e = acc.add_user("anna", PW, &[], false).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unavailable);
     assert!(e.message.contains("groupadd is not installed"), "{e}");

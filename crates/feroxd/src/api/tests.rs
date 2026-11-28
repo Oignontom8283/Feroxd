@@ -733,9 +733,9 @@ async fn the_password_can_be_changed_and_applies_at_once() {
     let change = |cookie: &str, pw: &str| {
         request(
             "POST",
-            "/api/settings/password",
+            "/api/me/password",
             Some(cookie),
-            Some(serde_json::json!({ "password": pw })),
+            Some(serde_json::json!({ "current": PASSWORD, "password": pw })),
         )
     };
     let (status, _, body) = send(&app, change(&mine, "short")).await;
@@ -778,7 +778,7 @@ async fn the_password_can_be_changed_and_applies_at_once() {
             .journal
             .recent(20)
             .iter()
-            .any(|e| e.message.contains("password changed"))
+            .any(|e| e.message.contains("password of admin changed"))
     );
 }
 
@@ -792,10 +792,10 @@ async fn a_password_that_cannot_be_saved_is_not_applied() {
     Arc::get_mut(&mut state).unwrap().config_path = blocker.join("config.toml");
     let app = router(state);
     let cookie = logged_in(&app).await;
-    let body = serde_json::json!({ "password": "a brand new password" });
+    let body = serde_json::json!({ "current": PASSWORD, "password": "a brand new password" });
     let (status, _, _) = send(
         &app,
-        request("POST", "/api/settings/password", Some(&cookie), Some(body)),
+        request("POST", "/api/me/password", Some(&cookie), Some(body)),
     )
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -809,12 +809,8 @@ async fn a_password_that_cannot_be_saved_is_not_applied() {
 #[tokio::test(flavor = "current_thread")]
 async fn there_is_no_password_to_change_without_a_login() {
     let app = router(state_with(reference_nas(), Credentials::Open));
-    let body = serde_json::json!({ "password": "a brand new password" });
-    let (status, _, body) = send(
-        &app,
-        request("POST", "/api/settings/password", None, Some(body)),
-    )
-    .await;
+    let body = serde_json::json!({ "current": PASSWORD, "password": "a brand new password" });
+    let (status, _, body) = send(&app, request("POST", "/api/me/password", None, Some(body))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
 }
 
@@ -866,6 +862,7 @@ fn accounts_app() -> (Router, Shared, tempfile::TempDir) {
         inner.runner = Arc::new(f.runner);
         inner.samba_files = (main_in(dir.path()), include_in(dir.path()));
         inner.account_files = (passwd(dir.path()), group(dir.path()));
+        inner.webusers = crate::webusers::WebUsers::new(dir.path().join("users.toml"));
     }
     samba_of(&state).enable(false).unwrap();
     (router(state.clone()), state, dir)
@@ -1173,4 +1170,329 @@ async fn an_existing_account_can_be_given_access_through_the_api() {
         .0,
         StatusCode::UNAUTHORIZED
     );
+}
+
+// ------------------------------------------------------------------------------------------ permissions
+
+fn login_as(user: &str, password: &str) -> Request<Body> {
+    request(
+        "POST",
+        "/api/login",
+        None,
+        Some(serde_json::json!({ "username": user, "password": password })),
+    )
+}
+
+async fn cookie_of(app: &Router, user: &str, password: &str) -> String {
+    let (status, headers, body) = send(app, login_as(user, password)).await;
+    assert_eq!(status, StatusCode::OK, "{user}: {body}");
+    headers
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+/// The administrator creates anna, who has a login and no permission.
+async fn app_with_anna() -> (Router, tempfile::TempDir, String, String) {
+    let (app, _, dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    (app, dir, admin, anna)
+}
+
+async fn give(app: &Router, admin: &str, user: &str, list: &[&str]) -> StatusCode {
+    let body = serde_json::json!({ "permissions": list });
+    send(
+        app,
+        request(
+            "PUT",
+            &format!("/api/users/{user}/permissions"),
+            Some(admin),
+            Some(body),
+        ),
+    )
+    .await
+    .0
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_user_can_log_in_and_may_do_nothing() {
+    let (app, _dir, _admin, anna) = app_with_anna().await;
+    let (status, _, me) = send(&app, get("/api/me", Some(&anna))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (me["user"].as_str(), me["admin"].as_bool()),
+        (Some("anna"), Some(false))
+    );
+    assert!(me["permissions"].as_array().unwrap().is_empty());
+    for uri in [
+        "/api/summary",
+        "/api/journal",
+        "/api/tasks",
+        "/api/samba",
+        "/api/accounts",
+        "/api/settings",
+    ] {
+        let (status, _, body) = send(&app, get(uri, Some(&anna))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("permission"),
+            "{body}"
+        );
+    }
+    let share = post_json("/api/shares", &anna, photos_body("/media/md0/Public"));
+    assert_eq!(send(&app, share).await.0, StatusCode::FORBIDDEN);
+    let user = post_json(
+        "/api/users",
+        &anna,
+        serde_json::json!({ "name": "evil", "password": "evil password 1" }),
+    );
+    assert_eq!(send(&app, user).await.0, StatusCode::FORBIDDEN);
+    // seeing the catalog and logging out need nothing
+    assert_eq!(
+        send(&app, get("/api/permissions", Some(&anna))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, request("POST", "/api/logout", Some(&anna), None))
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_known_users_with_the_right_password_log_in() {
+    let (app, _dir, _admin, _anna) = app_with_anna().await;
+    assert_eq!(
+        send(&app, login_as("anna", "wrong password")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, login_as("ghost", "anna password 1")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // a Linux account that never got a login for the interface cannot log in either
+    assert_eq!(
+        send(&app, login_as("maman", "anna password 1")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // the administrator logs in with its own name or without one
+    assert_eq!(
+        send(&app, login_as("admin", PASSWORD)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(send(&app, login_request(PASSWORD)).await.0, StatusCode::OK);
+    // and the password of a user is not the one of the administrator
+    assert_eq!(
+        send(&app, login_as("admin", "anna password 1")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn permissions_open_exactly_what_they_say() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    assert_eq!(
+        give(&app, &admin, "anna", &["logs.view", "shares.manage"]).await,
+        StatusCode::OK
+    );
+    // the permissions apply at once, in the session already open
+    for uri in ["/api/journal", "/api/tasks", "/api/samba", "/api/summary"] {
+        assert_eq!(
+            send(&app, get(uri, Some(&anna))).await.0,
+            StatusCode::OK,
+            "{uri}"
+        );
+    }
+    let (_, _, me) = send(&app, get("/api/me", Some(&anna))).await;
+    assert_eq!(
+        me["permissions"],
+        serde_json::json!(["logs.view", "shares.manage"])
+    );
+    // managing shares lets her pick users, but not see what the others may do
+    let (status, _, overview) = send(&app, get("/api/accounts", Some(&anna))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        overview["users"][0]["permissions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let share = post_json("/api/shares", &anna, photos_body("/media/md0/Public"));
+    assert_eq!(send(&app, share).await.0, StatusCode::OK);
+    // what she was not given stays closed
+    assert_eq!(
+        send(&app, get("/api/settings", Some(&anna))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let user = post_json(
+        "/api/users",
+        &anna,
+        serde_json::json!({ "name": "evil", "password": "evil password 1" }),
+    );
+    assert_eq!(send(&app, user).await.0, StatusCode::FORBIDDEN);
+    // taking the permissions away closes it again at once
+    assert_eq!(give(&app, &admin, "anna", &[]).await, StatusCode::OK);
+    assert_eq!(
+        send(&app, get("/api/journal", Some(&anna))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // the administrator sees who has a login
+    let (_, _, overview) = send(&app, get("/api/accounts", Some(&admin))).await;
+    assert_eq!(overview["users"][0]["web_login"], true);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nobody_can_give_what_they_do_not_have() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    let paul = serde_json::json!({ "name": "paul", "password": "paul password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, paul)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        give(&app, &admin, "anna", &["users.manage", "shares.view"]).await,
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        give(&app, &anna, "paul", &["*"]).await,
+        StatusCode::FORBIDDEN,
+        "not even the star"
+    );
+    assert_eq!(
+        give(&app, &anna, "paul", &["shares.manage"]).await,
+        StatusCode::FORBIDDEN,
+        "more than hers"
+    );
+    assert_eq!(
+        give(&app, &anna, "paul", &["shares.*"]).await,
+        StatusCode::FORBIDDEN,
+        "a group is more than one of its words"
+    );
+    assert_eq!(
+        give(&app, &anna, "anna", &["shares.view"]).await,
+        StatusCode::FORBIDDEN,
+        "not her own"
+    );
+    assert_eq!(
+        give(&app, &anna, "paul", &["nonsense"]).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        give(&app, &anna, "ghost", &["shares.view"]).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        give(&app, &anna, "paul", &["shares.view"]).await,
+        StatusCode::OK,
+        "what she has she can give"
+    );
+    let paul_cookie = cookie_of(&app, "paul", "paul password 1").await;
+    let (_, _, me) = send(&app, get("/api/me", Some(&paul_cookie))).await;
+    assert_eq!(me["permissions"], serde_json::json!(["shares.view"]));
+    // the administrator can give anything, the star included
+    assert_eq!(give(&app, &admin, "paul", &["*"]).await, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn everybody_can_change_their_own_password_and_the_others_sessions_end() {
+    let (app, _dir, _admin, anna) = app_with_anna().await;
+    let other_session = cookie_of(&app, "anna", "anna password 1").await;
+    let change = |current: &str, new: &str| {
+        request(
+            "POST",
+            "/api/me/password",
+            Some(&anna),
+            Some(serde_json::json!({ "current": current, "password": new })),
+        )
+    };
+    assert_eq!(
+        send(&app, change("not my password", "a new password 1"))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, change("anna password 1", "short")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let (status, _, body) = send(&app, change("anna password 1", "a new password 1")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        send(&app, login_as("anna", "anna password 1")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, login_as("anna", "a new password 1")).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, get("/api/me", Some(&anna))).await.0,
+        StatusCode::OK,
+        "this session stays"
+    );
+    assert_eq!(
+        send(&app, get("/api/me", Some(&other_session))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_removed_user_is_logged_out_and_cannot_come_back() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    assert_eq!(
+        send(&app, get("/api/me", Some(&anna))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &app,
+            request("DELETE", "/api/users/anna", Some(&admin), None)
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, get("/api/me", Some(&anna))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, login_as("anna", "anna password 1")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_name_of_the_administrator_is_not_for_a_user() {
+    let (app, _, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "admin", "password": "a good password" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn without_a_login_everybody_is_the_administrator() {
+    let app = router(state_with(reference_nas(), Credentials::Open));
+    let (_, _, me) = send(&app, get("/api/me", None)).await;
+    assert_eq!(
+        (me["user"].as_str(), me["admin"].as_bool()),
+        (Some("admin"), Some(true))
+    );
+    assert_eq!(me["permissions"], serde_json::json!(["*"]));
 }

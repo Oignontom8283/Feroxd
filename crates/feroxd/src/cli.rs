@@ -10,7 +10,9 @@ use crate::machine::{
     DiskDto, PlaceError, Summary, anchors_for, authorize_place, authorize_share_directory,
     collect_summary,
 };
+use crate::permissions;
 use crate::samba::{NewShare, Samba, Share, ShareChanges};
+use crate::webusers::{ADMIN, WebUsers};
 use crate::{auth, serve};
 use clap::{Parser, Subcommand};
 use feroxd_sys::exec::RealRunner;
@@ -72,6 +74,8 @@ pub enum Command {
         #[command(subcommand)]
         action: ShareAction,
     },
+    /// List what a user of the interface may be allowed to do
+    Permissions,
     /// The users who can use the shares
     User {
         #[command(subcommand)]
@@ -92,6 +96,23 @@ pub enum UserAction {
         /// Also list the other accounts, and whether they can open shares
         #[arg(long)]
         all: bool,
+    },
+    /// Show or change what a user may do in the interface (a new user may do nothing)
+    Perms {
+        /// The user
+        name: String,
+        /// Replace the permissions by these (repeat for several)
+        #[arg(long = "set", value_name = "PERMISSION", conflicts_with_all = ["add", "remove", "none"])]
+        set: Vec<String>,
+        /// Give this permission (repeat for several)
+        #[arg(long = "add", value_name = "PERMISSION")]
+        add: Vec<String>,
+        /// Take this permission away (repeat for several)
+        #[arg(long = "remove", value_name = "PERMISSION")]
+        remove: Vec<String>,
+        /// Take every permission away
+        #[arg(long, conflicts_with_all = ["add", "remove"])]
+        none: bool,
     },
     /// Let an account that already exists on the machine open shares (gives it a Samba password; the account is
     /// not touched)
@@ -368,9 +389,17 @@ pub fn main() -> ExitCode {
             }
             ShareAction::Remove { name, confirm } => share_remove(&cli, name, *confirm),
         },
+        Command::Permissions => permissions_list(&cli),
         Command::User { action } => match action {
             UserAction::List { all } => user_list(&cli, *all),
             UserAction::Grant { name, confirm } => user_grant(&cli, name, *confirm),
+            UserAction::Perms {
+                name,
+                set,
+                add,
+                remove,
+                none,
+            } => user_perms(&cli, name, set, add, remove, *none),
             UserAction::Revoke { name, confirm } => account_change(
                 &cli,
                 &format!("account {name} can no longer open shares"),
@@ -842,6 +871,11 @@ fn share_remove(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
 
 // ---------------------------------------------------------------------------------------------- accounts
 
+/// The file of the users of the interface that goes with the configuration file in use.
+fn web_of(cli: &Cli) -> WebUsers {
+    WebUsers::new(WebUsers::beside(&cli.config))
+}
+
 fn print_tables<T: Serialize>(cli: &Cli, value: &T, text: &str) {
     if cli.json {
         print_json(value);
@@ -856,7 +890,11 @@ fn format_users(users: &[UserInfo]) -> String {
         return "no user\n".to_owned();
     }
     let mut out = String::new();
-    let _ = writeln!(out, "{:<20} {:>7}  {:<8} GROUPS", "NAME", "NUMBER", "SAMBA");
+    let _ = writeln!(
+        out,
+        "{:<16} {:>7}  {:<6} {:<6} {:<18} PERMISSIONS",
+        "NAME", "NUMBER", "SAMBA", "LOGIN", "GROUPS"
+    );
     for u in users {
         let samba = match u.samba {
             Some(true) => "yes",
@@ -865,11 +903,17 @@ fn format_users(users: &[UserInfo]) -> String {
         };
         let _ = writeln!(
             out,
-            "{:<20} {:>7}  {:<8} {}",
+            "{:<16} {:>7}  {:<6} {:<6} {:<18} {}",
             u.name,
             u.uid,
             samba,
-            u.groups.join(", ")
+            if u.web_login { "yes" } else { "no" },
+            u.groups.join(", "),
+            if u.permissions.is_empty() {
+                "-".to_owned()
+            } else {
+                u.permissions.join(", ")
+            }
         );
     }
     out
@@ -919,7 +963,8 @@ fn format_others(others: &[OtherInfo]) -> String {
 fn user_list(cli: &Cli, all: bool) -> ExitCode {
     let runner = RealRunner::new();
     let samba = Samba::standard(&runner);
-    match Accounts::standard(&runner, &samba).overview() {
+    let web = web_of(cli);
+    match Accounts::standard(&runner, &samba, &web).overview() {
         Ok(o) if all && cli.json => {
             print_json(&serde_json::json!({ "users": o.users, "others": o.others }));
             ExitCode::SUCCESS
@@ -941,7 +986,8 @@ fn user_list(cli: &Cli, all: bool) -> ExitCode {
 fn group_list(cli: &Cli) -> ExitCode {
     let runner = RealRunner::new();
     let samba = Samba::standard(&runner);
-    match Accounts::standard(&runner, &samba).overview() {
+    let web = web_of(cli);
+    match Accounts::standard(&runner, &samba, &web).overview() {
         Ok(o) => {
             print_tables(cli, &o.groups, &format_groups(&o.groups));
             ExitCode::SUCCESS
@@ -958,7 +1004,8 @@ fn account_change(
 ) -> ExitCode {
     let runner = RealRunner::new();
     let samba = Samba::standard(&runner);
-    let accounts = Accounts::standard(&runner, &samba);
+    let web = web_of(cli);
+    let accounts = Accounts::standard(&runner, &samba, &web);
     let journal = journal_of(cli);
     match change(&accounts) {
         Ok(()) => {
@@ -988,6 +1035,76 @@ fn user_add(cli: &Cli, name: &str, groups: &[String], confirm: bool) -> ExitCode
     account_change(cli, &format!("user {name} created"), |a| {
         a.add_user(name, &password, groups, confirm)
     })
+}
+
+fn permissions_list(cli: &Cli) -> ExitCode {
+    if cli.json {
+        print_json(&permissions::CATALOG);
+    } else {
+        println!("{:<16} INCLUDES", "PERMISSION");
+        println!("{:<16} everything", permissions::ALL);
+        for p in permissions::CATALOG {
+            println!("{:<16} {}", p.id, p.includes.join(", "));
+        }
+        println!("\n`group.*` stands for every permission of a group, for example `shares.*`.");
+    }
+    ExitCode::SUCCESS
+}
+
+fn user_perms(
+    cli: &Cli,
+    name: &str,
+    set: &[String],
+    add: &[String],
+    remove: &[String],
+    none: bool,
+) -> ExitCode {
+    let runner = RealRunner::new();
+    let samba = Samba::standard(&runner);
+    let web = web_of(cli);
+    let current = match web.get(name) {
+        Ok(Some(record)) => record.permissions,
+        Ok(None) => return report_error(cli, &format!("{name} has no login for the interface")),
+        Err(e) => return report_error(cli, &e),
+    };
+    let changing = none || !set.is_empty() || !add.is_empty() || !remove.is_empty();
+    let wanted: Vec<String> = if none {
+        Vec::new()
+    } else if !set.is_empty() {
+        set.to_vec()
+    } else {
+        let mut list = current.clone();
+        list.extend(add.iter().cloned());
+        list.retain(|p| !remove.contains(p));
+        list
+    };
+    if changing {
+        // run from the command line, as root: the administrator, who may give anything
+        let accounts = Accounts::standard(&runner, &samba, &web);
+        let all = vec![permissions::ALL.to_owned()];
+        match accounts.set_permissions(ADMIN, &all, name, &wanted) {
+            Ok(()) => {
+                if let Some(j) = journal_of(cli) {
+                    j.info("accounts", &format!("permissions of {name} changed"));
+                }
+            }
+            Err(e) => return report_error(cli, &e.message),
+        }
+    }
+    let now = web
+        .get(name)
+        .ok()
+        .flatten()
+        .map(|r| r.permissions)
+        .unwrap_or(wanted);
+    if cli.json {
+        print_json(&serde_json::json!({ "name": name, "permissions": now }));
+    } else if now.is_empty() {
+        println!("{name} may do nothing in the interface");
+    } else {
+        println!("{name} may: {}", now.join(", "));
+    }
+    ExitCode::SUCCESS
 }
 
 fn user_grant(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
@@ -1378,6 +1495,36 @@ mod tests {
             }
         );
         assert!(parse(&["user", "revoke"]).is_err());
+        assert_eq!(
+            parse(&[
+                "user",
+                "perms",
+                "anna",
+                "--add",
+                "shares.view",
+                "--add",
+                "logs.view",
+                "--remove",
+                "users.view"
+            ])
+            .unwrap()
+            .command,
+            Command::User {
+                action: UserAction::Perms {
+                    name: "anna".to_owned(),
+                    set: vec![],
+                    add: vec!["shares.view".to_owned(), "logs.view".to_owned()],
+                    remove: vec!["users.view".to_owned()],
+                    none: false
+                }
+            }
+        );
+        assert!(parse(&["user", "perms", "anna", "--set", "*", "--add", "x"]).is_err());
+        assert!(parse(&["user", "perms", "anna", "--none", "--add", "x"]).is_err());
+        assert_eq!(
+            parse(&["permissions"]).unwrap().command,
+            Command::Permissions
+        );
         assert!(parse(&["share", "set", "Photos", "--user", "anna", "--all-users"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--read-only", "--read-write"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--guest", "--no-guest"]).is_err());
@@ -1404,12 +1551,16 @@ mod tests {
                 uid: 1000,
                 login: true,
                 samba: Some(true),
+                web_login: false,
+                permissions: vec![],
             },
             OtherInfo {
                 name: "papa".to_owned(),
                 uid: 1001,
                 login: false,
                 samba: Some(false),
+                web_login: false,
+                permissions: vec![],
             },
         ];
         let text = format_others(&others);
@@ -1438,25 +1589,31 @@ mod tests {
                 uid: 60514,
                 groups: vec!["family".to_owned()],
                 samba: Some(true),
+                web_login: false,
+                permissions: vec![],
             },
             UserInfo {
                 name: "paul".to_owned(),
                 uid: 60515,
                 groups: vec![],
                 samba: Some(false),
+                web_login: true,
+                permissions: vec!["shares.view".to_owned()],
             },
             UserInfo {
                 name: "zoe".to_owned(),
                 uid: 60516,
                 groups: vec![],
                 samba: None,
+                web_login: false,
+                permissions: vec![],
             },
         ];
         let text = format_users(&users);
         assert!(text.starts_with("NAME"), "{text}");
         assert!(
             text.lines()
-                .any(|l| l.starts_with("anna") && l.contains("yes") && l.ends_with("family")),
+                .any(|l| l.starts_with("anna") && l.contains("yes") && l.contains("family")),
             "{text}"
         );
         assert!(

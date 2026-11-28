@@ -67,6 +67,8 @@ pub enum ErrorKind {
     Unavailable,
     /// Something went wrong while doing it.
     Failed,
+    /// The person is not allowed to do it.
+    Forbidden,
 }
 
 /// Why an operation did not happen.

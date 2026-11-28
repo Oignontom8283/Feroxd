@@ -10,7 +10,9 @@
 //! the ones made by hand are never touched, and Feroxd keeps no list of its own. Every operation is checked by what
 //! the system says afterwards.
 
+use crate::permissions;
 use crate::samba::{ErrorKind, Samba, SambaError};
+use crate::webusers::{ADMIN, WebUsers};
 use feroxd_sys::exec::Runner;
 use serde::Serialize;
 use std::fs;
@@ -60,6 +62,10 @@ pub struct UserInfo {
     pub groups: Vec<String>,
     /// Has a Samba password (`None` when Samba could not be asked).
     pub samba: Option<bool>,
+    /// Can log in to the interface.
+    pub web_login: bool,
+    /// What the user may do in the interface.
+    pub permissions: Vec<String>,
 }
 
 /// A group created by Feroxd.
@@ -84,6 +90,10 @@ pub struct OtherInfo {
     pub login: bool,
     /// Has a Samba password, so it can open shares (`None` when Samba could not be asked).
     pub samba: Option<bool>,
+    /// Can log in to the interface.
+    pub web_login: bool,
+    /// What the user may do in the interface.
+    pub permissions: Vec<String>,
 }
 
 /// Users and groups.
@@ -235,12 +245,33 @@ pub fn validate_name(name: &str) -> Result<(), AccountError> {
     }
 }
 
+/// The name of the administrator is not a name for a user.
+fn reject_admin(name: &str) -> Result<(), AccountError> {
+    if name == ADMIN {
+        Err(AccountError::new(
+            ErrorKind::Invalid,
+            format!(
+                "{ADMIN:?} is the name of the administrator of the interface: choose another name"
+            ),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// The hash of the password for the interface (hashing takes a moment, so it is done before anything changes).
+fn hash_for_login(password: &str) -> Result<String, AccountError> {
+    crate::auth::hash_password(password)
+        .map_err(|e| AccountError::new(ErrorKind::Failed, e.to_string()))
+}
+
 // ----------------------------------------------------------------------------------------------- service
 
 /// The accounts of the NAS.
 pub struct Accounts<'a> {
     runner: &'a dyn Runner,
     samba: &'a Samba<'a>,
+    web: &'a WebUsers,
     passwd: PathBuf,
     group: PathBuf,
 }
@@ -251,12 +282,14 @@ impl<'a> Accounts<'a> {
     pub fn new(
         runner: &'a dyn Runner,
         samba: &'a Samba<'a>,
+        web: &'a WebUsers,
         passwd: PathBuf,
         group: PathBuf,
     ) -> Self {
         Self {
             runner,
             samba,
+            web,
             passwd,
             group,
         }
@@ -264,10 +297,11 @@ impl<'a> Accounts<'a> {
 
     /// Accounts at their usual places.
     #[must_use]
-    pub fn standard(runner: &'a dyn Runner, samba: &'a Samba<'a>) -> Self {
+    pub fn standard(runner: &'a dyn Runner, samba: &'a Samba<'a>, web: &'a WebUsers) -> Self {
         Self::new(
             runner,
             samba,
+            web,
             PathBuf::from(DEFAULT_PASSWD),
             PathBuf::from(DEFAULT_GROUP),
         )
@@ -313,6 +347,11 @@ impl<'a> Accounts<'a> {
     pub fn overview(&self) -> Result<Overview, AccountError> {
         let (passwd, group) = self.read()?;
         let samba_users = self.samba_users();
+        let logins = self
+            .web
+            .all()
+            .map_err(|e| AccountError::new(ErrorKind::Failed, e))?;
+        let login_of = |name: &str| logins.get(name);
         let private = |g: &GroupLine| passwd.iter().any(|u| u.name == g.name && u.gid == g.gid);
         let mut users: Vec<UserInfo> = passwd
             .iter()
@@ -326,6 +365,10 @@ impl<'a> Accounts<'a> {
                     .map(|g| g.name.clone())
                     .collect(),
                 samba: samba_users.as_ref().map(|l| l.contains(&u.name)),
+                web_login: login_of(&u.name).is_some(),
+                permissions: login_of(&u.name)
+                    .map(|r| r.permissions.clone())
+                    .unwrap_or_default(),
             })
             .collect();
         users.sort_by(|a, b| a.name.cmp(&b.name));
@@ -347,6 +390,10 @@ impl<'a> Accounts<'a> {
                 uid: u.uid,
                 login: can_log_in(&u.shell),
                 samba: samba_users.as_ref().map(|l| l.contains(&u.name)),
+                web_login: login_of(&u.name).is_some(),
+                permissions: login_of(&u.name)
+                    .map(|r| r.permissions.clone())
+                    .unwrap_or_default(),
             })
             .collect();
         others.sort_by(|a, b| a.name.cmp(&b.name));
@@ -470,8 +517,10 @@ impl<'a> Accounts<'a> {
         confirmed: bool,
     ) -> Result<(), AccountError> {
         validate_name(name)?;
+        reject_admin(name)?;
         crate::auth::check_new_password(password)
             .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
+        let hash = hash_for_login(password)?;
         let _lock = CHANGE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -526,7 +575,8 @@ impl<'a> Accounts<'a> {
                     self.run("gpasswd", &["-a", name, g], None)?;
                 }
                 Ok(())
-            });
+            })
+            .and_then(|()| self.keep_login(name, &hash));
         if let Err(e) = created {
             self.undo_user(name);
             return Err(AccountError::new(
@@ -550,9 +600,89 @@ impl<'a> Accounts<'a> {
 
     /// Best effort to remove what a failed creation left.
     fn undo_user(&self, name: &str) {
+        let _ = self.web.remove(name);
         let _ = self.runner.run("smbpasswd", &["-x", name], TIMEOUT);
         let _ = self.runner.run("userdel", &[name], TIMEOUT);
         let _ = self.runner.run("groupdel", &[name], TIMEOUT);
+    }
+
+    /// Records the password of the interface of a user.
+    fn keep_login(&self, name: &str, hash: &str) -> Result<(), AccountError> {
+        self.web
+            .set_password_hash(name, hash)
+            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+    }
+
+    /// Sets what a user may do in the interface. Nobody can give what they do not have themselves, and only the
+    /// administrator can change their own permissions.
+    ///
+    /// # Errors
+    /// If the user has no login for the interface, a word is not a permission, `actor` lacks one of the permissions it
+    /// wants to give, or the file cannot be written.
+    pub fn set_permissions(
+        &self,
+        actor: &str,
+        actor_permissions: &[String],
+        target: &str,
+        list: &[String],
+    ) -> Result<(), AccountError> {
+        let list =
+            permissions::validate(list).map_err(|e| AccountError::new(ErrorKind::Invalid, e))?;
+        if actor == target && actor != ADMIN {
+            return Err(AccountError::new(
+                ErrorKind::Forbidden,
+                "you cannot change your own permissions",
+            ));
+        }
+        if let Some(missing) = list
+            .iter()
+            .find(|p| !permissions::allows(actor_permissions, p))
+        {
+            return Err(AccountError::new(
+                ErrorKind::Forbidden,
+                format!(
+                    "you cannot give the permission {missing:?}, because you do not have it yourself"
+                ),
+            ));
+        }
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self
+            .web
+            .get(target)
+            .map_err(|e| AccountError::new(ErrorKind::Failed, e))?
+            .is_none()
+        {
+            return Err(AccountError::new(
+                ErrorKind::NotFound,
+                format!("{target} has no login for the interface"),
+            ));
+        }
+        self.web
+            .set_permissions(target, &list)
+            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+    }
+
+    /// Changes the password of a user for the shares and for the interface, whichever kind of account it is.
+    ///
+    /// # Errors
+    /// If the account is neither one of Feroxd's nor one that people use, or the password is refused.
+    pub fn change_own_password(
+        &self,
+        name: &str,
+        password: &str,
+        confirmed: bool,
+    ) -> Result<(), AccountError> {
+        let (passwd, _) = self.read()?;
+        match passwd.iter().find(|u| u.name == name) {
+            Some(u) if owned(u) => self.set_password(name, password, confirmed),
+            Some(u) if is_regular(u) => self.grant_access(name, password, confirmed),
+            _ => Err(AccountError::new(
+                ErrorKind::NotFound,
+                format!("{name} is not an account Feroxd can change"),
+            )),
+        }
     }
 
     /// Sets the Samba password of a user created by Feroxd.
@@ -573,12 +703,14 @@ impl<'a> Accounts<'a> {
         self.require(confirmed)?;
         let (passwd, _) = self.read()?;
         Self::managed_user(&passwd, name)?;
+        let hash = hash_for_login(password)?;
         self.run(
             "smbpasswd",
             &["-a", "-s", name],
             Some(&format!("{password}\n{password}\n")),
         )?;
-        self.run("smbpasswd", &["-e", name], None)
+        self.run("smbpasswd", &["-e", name], None)?;
+        self.keep_login(name, &hash)
     }
 
     /// An account that people use and Feroxd did not create, or why it cannot be given access.
@@ -626,12 +758,14 @@ impl<'a> Accounts<'a> {
         self.require(confirmed)?;
         let (passwd, _) = self.read()?;
         Self::regular_user(&passwd, name)?;
+        let hash = hash_for_login(password)?;
         self.run(
             "smbpasswd",
             &["-a", "-s", name],
             Some(&format!("{password}\n{password}\n")),
         )?;
-        self.run("smbpasswd", &["-e", name], None)
+        self.run("smbpasswd", &["-e", name], None)?;
+        self.keep_login(name, &hash)
     }
 
     /// Takes the Samba password of an account that already exists on the machine: it can no longer open shares.
@@ -663,7 +797,10 @@ impl<'a> Accounts<'a> {
                 format!("{name} is still named by the shares: {}", used.join(", ")),
             ));
         }
-        self.run("smbpasswd", &["-x", name], None)
+        self.run("smbpasswd", &["-x", name], None)?;
+        self.web
+            .remove(name)
+            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
     }
 
     /// Deletes a user created by Feroxd, its Samba password and its private group. Its files are not touched.
@@ -696,7 +833,9 @@ impl<'a> Accounts<'a> {
         if leftover.is_some() {
             self.run("groupdel", &[name], None)?;
         }
-        Ok(())
+        self.web
+            .remove(name)
+            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
     }
 
     /// Creates a group.
