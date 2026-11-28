@@ -46,6 +46,8 @@ export const api = {
   summary: () => request("GET", "/api/summary"),
   journal: (limit = 200) => request("GET", `/api/journal?limit=${limit}`),
   tasks: () => request("GET", "/api/tasks"),
+  settings: () => request("GET", "/api/settings"),
+  changePassword: (password) => request("POST", "/api/settings/password", { password }),
   samba: () => request("GET", "/api/samba"),
   enableSamba: (confirm) => request("POST", `/api/samba/enable?confirm=${confirm ? "true" : "false"}`),
   addShare: (share) => request("POST", "/api/shares", share),

@@ -5,7 +5,7 @@
 import { h, icon, clear } from "../dom.js";
 import { t } from "../i18n.js";
 import * as fmt from "../format.js";
-import { notice, panel, properties, toolbar, button, grid } from "../components.js";
+import { notice, panel, properties, button, grid, pageBar, progress } from "../components.js";
 
 const SECTOR = 512;
 let selectedKey = null;
@@ -119,7 +119,7 @@ function details(row) {
 
 export function render(summary, { reload }) {
   const root = h("div", { class: "page" });
-  root.append(toolbar(button(t("app.reload"), { iconName: "refresh", onClick: reload })));
+  root.append(pageBar(t("nav.disks"), button(t("app.reload"), { iconName: "refresh", onClick: reload })));
   if (!summary.disks.length) {
     root.append(h("p", { class: "muted pad" }, t("disks.none")));
     return root;
@@ -127,6 +127,13 @@ export function render(summary, { reload }) {
   root.append(notice("info", "", t("disks.read_only_note")));
 
   const rows = rowsOf(summary);
+  const volumeOf = (r) => summary.volumes.find((v) => v.source === `/dev/${r.item.name}`);
+  const usageCell = (r) => {
+    const v = volumeOf(r);
+    if (!v) return "";
+    const room = v.used_bytes + v.available_bytes;
+    return progress(room ? v.used_bytes / room : 0, `${fmt.size(v.used_bytes)} / ${fmt.size(v.total_bytes)}`);
+  };
   if (!rows.some((r) => r.key === selectedKey)) selectedKey = rows[0].key;
   const below = h("div", { class: "disks-below" });
   const tableHolder = h("div", {});
@@ -143,6 +150,7 @@ export function render(summary, { reload }) {
           { title: t("disks.col.type"), cell: (r) => (r.kind === "disk" ? t(`disks.kind.${r.item.kind}`) : t("disks.part", { n: r.item.number })) },
           { title: t("disks.col.size"), cell: (r) => fmt.size(r.kind === "disk" ? r.item.size_bytes : r.item.size_sectors * SECTOR), class: "num" },
           { title: t("disks.col.model"), cell: (r) => (r.kind === "disk" ? r.item.model || "" : "") },
+          { title: t("disks.col.usage"), cell: usageCell, class: "usage" },
           { title: t("disks.col.mounted"), cell: (r) => r.item.mounted_at.map((m) => h("code", {}, m)).flatMap((c) => [c, " "]) },
           { title: t("disks.col.state"), cell: (r) => stateCell(r.item) },
         ],

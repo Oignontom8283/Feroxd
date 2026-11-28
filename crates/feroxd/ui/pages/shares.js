@@ -3,7 +3,7 @@
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { notice, field, checkbox, openDialog, toast, toolbar, button, grid } from "../components.js";
+import { notice, field, checkbox, openDialog, toast, button, grid, pageBar } from "../components.js";
 
 let selectedName = null;
 
@@ -144,7 +144,7 @@ export function render(data, { reload }) {
     disabled: !(ready && selected && selected.managed),
     onClick: () => removeDialog(selected, cautious, reload),
   });
-  root.append(toolbar(add, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
+  root.append(pageBar(t("shares.title"), add, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
 
   if (!status.installed) {
     root.append(notice("warn", "", t("shares.not_installed")));

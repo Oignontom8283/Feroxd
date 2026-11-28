@@ -38,6 +38,11 @@ export function toolbar(...items) {
   return h("div", { class: "toolbar" }, ...items);
 }
 
+/** The bar at the top of a page: its title, then its buttons. */
+export function pageBar(title, ...items) {
+  return h("div", { class: "toolbar pagebar" }, h("h2", {}, title), ...items);
+}
+
 /** A toolbar button. */
 export function button(label, { iconName, kind = "", onClick, disabled = false } = {}) {
   const b = h("button", { type: "button", class: `btn ${kind}`, disabled }, iconName ? icon(iconName) : null, label);
