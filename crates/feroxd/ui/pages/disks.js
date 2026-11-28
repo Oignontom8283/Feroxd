@@ -1,12 +1,14 @@
-// Disks page: every disk as a bar of its partitions, in the manner of a classic partition editor, with what
-// protects each one. Nothing here changes a disk.
+// Disks page: a grid of the disks and their partitions, and for the selected disk its layout as a bar of
+// partitions in the manner of a classic partition editor, with what protects each part. Nothing here changes a
+// disk.
 
-import { h, clear } from "../dom.js";
+import { h, icon, clear } from "../dom.js";
 import { t } from "../i18n.js";
 import * as fmt from "../format.js";
-import { notice, badge, property } from "../components.js";
+import { notice, panel, properties, toolbar, button, grid } from "../components.js";
 
 const SECTOR = 512;
+let selectedKey = null;
 
 /** The pieces of a disk in order, with the gaps between partitions as "unallocated" pieces. */
 export function layout(disk) {
@@ -19,8 +21,8 @@ export function layout(disk) {
     pieces.push({ kind: "part", sectors: p.size_sectors, start: p.start_sector, part: p });
     cursor = Math.max(cursor, p.start_sector + p.size_sectors);
   }
-  // a gap smaller than 1 MiB is only the alignment of the first partition
-  if (total - cursor > 2048) pieces.push({ kind: "gap", sectors: total - cursor, start: cursor });
+  if (total - cursor > 0) pieces.push({ kind: "gap", sectors: total - cursor, start: cursor });
+  // a gap smaller than 1 MiB is only the alignment of the partitions
   return pieces.filter((piece) => piece.kind === "part" || piece.sectors > 2048);
 }
 
@@ -30,65 +32,30 @@ function stateOf(item) {
   return "free";
 }
 
-function describe(item, name, kind) {
-  const rows = [
-    property(t("disks.name"), name),
-    property(t("disks.size"), fmt.size(item.size_bytes ?? item.size_sectors * SECTOR)),
-  ];
-  if (kind) rows.push(property(t("disks.type"), kind));
-  if (item.model) rows.push(property(t("disks.model"), item.model));
-  if (item.start_sector !== undefined) rows.push(property(t("disks.start"), String(item.start_sector)));
-  if (item.removable) rows.push(property(t("disks.removable"), t("app.yes")));
-  if (item.rotational === true) rows.push(property(t("disks.rotational"), t("app.yes")));
-  if (item.mounted_at.length) rows.push(property(t("disks.mounted_at"), item.mounted_at.map((m) => h("code", {}, m)).flatMap((c) => [c, " "])));
-  if (item.held_by.length) rows.push(property(t("disks.used_by"), item.held_by.join(", ")));
-  const reasons = item.protected_reasons.length
-    ? h("div", {}, h("h4", {}, t("disks.reasons")), h("ul", {}, item.protected_reasons.map((r) => h("li", {}, r))))
-    : h("p", { class: "muted" }, t("disks.nothing_protects"));
-  return h("div", {}, h("dl", { class: "props" }, rows), reasons);
-}
-
-function diskBlock(disk, select, selected) {
-  const state = stateOf(disk);
-  const head = h(
-    "div",
-    { class: "disk-head" },
-    h("strong", {}, disk.name),
-    h("span", { class: "muted" }, ` ${t(`disks.kind.${disk.kind}`)} · ${fmt.size(disk.size_bytes)}`, disk.model ? ` · ${disk.model}` : ""),
-    disk.protected ? badge("protected", t("disks.protected"), "lock") : badge("free", t("disks.free")),
-  );
-
-  const bar = h("div", { class: "diskbar", role: "group", "aria-label": disk.name });
-  const pieces = layout(disk);
-  const isSelected = (key) => selected && selected === key;
-
-  if (disk.partitions.length === 0) {
-    const key = `d:${disk.name}`;
-    const label = disk.mounted_at.length ? disk.mounted_at.join(" ") : t("disks.no_partitions");
-    bar.append(segment(state, disk.name, label, fmt.size(disk.size_bytes), 1, () => select(key, disk, disk.name, t(`disks.kind.${disk.kind}`)), isSelected(key)));
-  } else {
-    for (const piece of pieces) {
-      if (piece.kind === "gap") {
-        bar.append(segment("unalloc", "", t("disks.unallocated"), fmt.size(piece.sectors * SECTOR), piece.sectors, null, false));
-      } else {
-        const p = piece.part;
-        const key = `p:${p.name}`;
-        const label = p.mounted_at.length ? p.mounted_at.join(" ") : t("disks.part", { n: p.number });
-        bar.append(
-          segment(stateOf(p), p.name, label, fmt.size(p.size_sectors * SECTOR), p.size_sectors, () => select(key, { ...p, protected: p.protected }, p.name, null), isSelected(key)),
-        );
-      }
+/** The rows of the grid: each disk followed by its partitions. */
+function rowsOf(summary) {
+  const rows = [];
+  for (const disk of summary.disks) {
+    rows.push({ key: `d:${disk.name}`, kind: "disk", disk, item: disk });
+    for (const part of [...disk.partitions].sort((a, b) => a.number - b.number)) {
+      rows.push({ key: `p:${part.name}`, kind: "part", disk, item: part });
     }
   }
-
-  const headButton = h("button", { type: "button", class: `disk-select${isSelected(`d:${disk.name}`) ? " selected" : ""}`, onclick: () => select(`d:${disk.name}`, disk, disk.name, t(`disks.kind.${disk.kind}`)) }, head);
-  return h("section", { class: "disk" }, headButton, bar);
+  return rows;
 }
 
-function segment(state, name, label, sizeText, weight, onclick, selected) {
+function stateCell(item) {
+  return item.protected
+    ? h("span", { class: "state protected" }, icon("lock"), t("disks.protected"))
+    : item.mounted_at.length
+      ? h("span", { class: "state mounted" }, icon("check"), t("disks.mounted"))
+      : h("span", { class: "state free" }, icon("check"), t("disks.free"));
+}
+
+function segment(state, name, label, sizeText, weight, selected) {
   const el = h(
-    onclick ? "button" : "div",
-    { class: `seg ${state}${selected ? " selected" : ""}`, type: onclick ? "button" : null, onclick, title: `${name} ${label} – ${sizeText}` },
+    "div",
+    { class: `seg ${state}${selected ? " selected" : ""}`, title: `${name} ${label} – ${sizeText}`.trim() },
     name ? h("span", { class: "seg-name" }, name) : null,
     h("span", { class: "seg-label" }, label),
     h("span", { class: "seg-size" }, sizeText),
@@ -96,6 +63,25 @@ function segment(state, name, label, sizeText, weight, onclick, selected) {
   el.style.setProperty("flex-grow", String(Math.max(weight, 1)));
   el.style.setProperty("flex-basis", "0");
   return el;
+}
+
+function layoutBar(disk, selected) {
+  const bar = h("div", { class: "diskbar", role: "img", "aria-label": disk.name });
+  if (disk.partitions.length === 0) {
+    const label = disk.mounted_at.length ? disk.mounted_at.join(" ") : t("disks.no_partitions");
+    bar.append(segment(stateOf(disk), disk.name, label, fmt.size(disk.size_bytes), 1, selected === `d:${disk.name}`));
+    return bar;
+  }
+  for (const piece of layout(disk)) {
+    if (piece.kind === "gap") {
+      bar.append(segment("unalloc", "", t("disks.unallocated"), fmt.size(piece.sectors * SECTOR), piece.sectors, false));
+    } else {
+      const p = piece.part;
+      const label = p.mounted_at.length ? p.mounted_at.join(" ") : t("disks.part", { n: p.number });
+      bar.append(segment(stateOf(p), p.name, label, fmt.size(p.size_sectors * SECTOR), p.size_sectors, selected === `p:${p.name}`));
+    }
+  }
+  return bar;
 }
 
 function legend() {
@@ -110,29 +96,73 @@ function legend() {
   );
 }
 
-export function render(summary) {
-  const root = h("div", { class: "page" }, h("h2", {}, t("disks.title")));
-  if (!summary.disks.length) {
-    root.append(h("p", { class: "muted" }, t("disks.none")));
-    return root;
-  }
-  root.append(notice("info", "", t("disks.read_only_note")), legend());
-
-  const list = h("div", { class: "disks" });
-  const details = h("section", { class: "card details", "aria-live": "polite" }, h("h3", {}, t("disks.details")), h("p", { class: "muted" }, t("disks.select")));
-  let selected = null;
-
-  function select(key, item, name, kind) {
-    selected = key;
-    draw();
-    clear(details).append(h("h3", {}, t("disks.details")), describe(item, name, kind));
-  }
-
-  function draw() {
-    clear(list).append(...summary.disks.map((d) => diskBlock(d, select, selected)));
-  }
-  draw();
-  root.append(list, details);
-  return root;
+function details(row) {
+  const { item, kind, disk } = row;
+  const isDisk = kind === "disk";
+  const size = isDisk ? item.size_bytes : item.size_sectors * SECTOR;
+  const props = [
+    [t("disks.name"), item.name],
+    [t("disks.size"), fmt.size(size)],
+    isDisk ? [t("disks.type"), t(`disks.kind.${item.kind}`)] : [t("disks.part", { n: item.number }), disk.name],
+    isDisk && item.model ? [t("disks.model"), item.model] : null,
+    !isDisk ? [t("disks.start"), String(item.start_sector)] : null,
+    isDisk && item.removable ? [t("disks.removable"), t("app.yes")] : null,
+    isDisk && item.rotational === true ? [t("disks.rotational"), t("app.yes")] : null,
+    item.mounted_at.length ? [t("disks.mounted_at"), item.mounted_at.map((m) => h("code", {}, m)).flatMap((c) => [c, " "])] : null,
+    item.held_by.length ? [t("disks.used_by"), item.held_by.join(", ")] : null,
+  ];
+  const why = item.protected_reasons.length
+    ? h("div", {}, h("h4", {}, t("disks.reasons")), h("ul", {}, item.protected_reasons.map((r) => h("li", {}, r))))
+    : h("p", { class: "muted" }, t("disks.nothing_protects"));
+  return h("div", {}, properties(props), why);
 }
 
+export function render(summary, { reload }) {
+  const root = h("div", { class: "page" });
+  root.append(toolbar(button(t("app.reload"), { iconName: "refresh", onClick: reload })));
+  if (!summary.disks.length) {
+    root.append(h("p", { class: "muted pad" }, t("disks.none")));
+    return root;
+  }
+  root.append(notice("info", "", t("disks.read_only_note")));
+
+  const rows = rowsOf(summary);
+  if (!rows.some((r) => r.key === selectedKey)) selectedKey = rows[0].key;
+  const below = h("div", { class: "disks-below" });
+  const tableHolder = h("div", {});
+
+  function draw() {
+    const current = rows.find((r) => r.key === selectedKey);
+    clear(tableHolder).append(
+      grid(
+        [
+          {
+            title: t("disks.col.device"),
+            cell: (r) => h("span", { class: r.kind === "part" ? "indent" : "strong" }, icon(r.kind === "disk" ? "disk" : "part"), r.item.name),
+          },
+          { title: t("disks.col.type"), cell: (r) => (r.kind === "disk" ? t(`disks.kind.${r.item.kind}`) : t("disks.part", { n: r.item.number })) },
+          { title: t("disks.col.size"), cell: (r) => fmt.size(r.kind === "disk" ? r.item.size_bytes : r.item.size_sectors * SECTOR), class: "num" },
+          { title: t("disks.col.model"), cell: (r) => (r.kind === "disk" ? r.item.model || "" : "") },
+          { title: t("disks.col.mounted"), cell: (r) => r.item.mounted_at.map((m) => h("code", {}, m)).flatMap((c) => [c, " "]) },
+          { title: t("disks.col.state"), cell: (r) => stateCell(r.item) },
+        ],
+        rows,
+        {
+          onSelect: (r) => {
+            selectedKey = r.key;
+            draw();
+          },
+          isSelected: (r) => r.key === selectedKey,
+          rowClass: (r) => r.kind,
+        },
+      ),
+    );
+    clear(below).append(
+      panel(`${t("disks.layout")} – ${current.disk.name}`, legend(), layoutBar(current.disk, selectedKey)),
+      panel(t("disks.details"), details(current)),
+    );
+  }
+  draw();
+  root.append(tableHolder, below);
+  return root;
+}

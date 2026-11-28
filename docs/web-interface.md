@@ -12,6 +12,12 @@ logins are paused for a while. A login lasts `session_hours` hours; restarting F
 
 With `auth = "none"` there is no login screen. Only do that on a machine that nobody else can reach.
 
+## Layout
+
+The layout is that of a classic administration console: a header bar, the server and its disks as a tree on the left
+("Server View"), the pages of the server in a vertical menu next to the content, toolbars above the grids, and a
+panel of tasks and journal at the bottom.
+
 ## Pages
 
 | Page | What it shows and does |

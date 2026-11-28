@@ -1,4 +1,5 @@
-// Pieces shared by the pages: messages, dialogs, form fields, badges.
+// Pieces shared by the pages, in the manner of a classic administration console: panels with a title bar,
+// dense grids, toolbars, progress bars with their text inside, and windows with a title bar.
 
 import { h, icon, clear } from "./dom.js";
 import { t } from "./i18n.js";
@@ -22,71 +23,134 @@ export function notice(kind, title, ...body) {
   );
 }
 
-/** A small coloured label. */
+/** A small label, with an optional icon. */
 export function badge(kind, text, iconName) {
   return h("span", { class: `badge ${kind}` }, iconName ? icon(iconName) : null, text);
 }
 
-/** A panel with a title, like a Proxmox "card". */
-export function card(title, ...body) {
-  return h("section", { class: "card" }, h("h3", {}, title), h("div", { class: "card-body" }, ...body));
+/** A panel: a title bar and a body. */
+export function panel(title, ...body) {
+  return h("section", { class: "panel-box" }, h("header", {}, title), h("div", { class: "panel-body-box" }, ...body));
 }
 
-/** A row "label: value" of a properties list. */
-export function property(label, value) {
-  return [h("dt", {}, label), h("dd", {}, value)];
+/** A toolbar of buttons and controls. */
+export function toolbar(...items) {
+  return h("div", { class: "toolbar" }, ...items);
 }
 
-/** A label, its input and an optional help text. */
+/** A toolbar button. */
+export function button(label, { iconName, kind = "", onClick, disabled = false } = {}) {
+  const b = h("button", { type: "button", class: `btn ${kind}`, disabled }, iconName ? icon(iconName) : null, label);
+  if (onClick) b.addEventListener("click", onClick);
+  return b;
+}
+
+/** "Label ......... value" rows. */
+export function properties(rows) {
+  return h(
+    "dl",
+    { class: "props" },
+    rows.filter(Boolean).flatMap(([label, value]) => [h("dt", {}, label), h("dd", {}, value)]),
+  );
+}
+
+/** A progress bar with its text inside. `ratio` is 0..1. */
+export function progress(ratio, text) {
+  const pct = Math.max(0, Math.min(1, ratio || 0)) * 100;
+  const level = pct >= 90 ? "high" : pct >= 75 ? "mid" : "low";
+  const fill = h("div", { class: `pfill ${level}` });
+  fill.style.setProperty("width", `${pct}%`);
+  return h(
+    "div",
+    { class: "pbar", role: "img", "aria-label": text },
+    fill,
+    h("div", { class: "ptext" }, text),
+  );
+}
+
+/**
+ * A grid. `columns`: [{title, cell: (row) => content, class?}]. `rows`: any objects. With `onSelect`, a row can be
+ * selected by click or keyboard; `isSelected(row)` says which one is. Returns the table element.
+ */
+export function grid(columns, rows, { onSelect, isSelected, rowClass, empty } = {}) {
+  const head = h("tr", {}, columns.map((c) => h("th", { scope: "col", class: c.class || "" }, c.title)));
+  const body = h("tbody", {});
+  if (!rows.length && empty) {
+    body.append(h("tr", {}, h("td", { colspan: String(columns.length), class: "empty" }, empty)));
+  }
+  for (const row of rows) {
+    const selected = isSelected ? isSelected(row) : false;
+    const tr = h(
+      "tr",
+      {
+        class: [rowClass ? rowClass(row) : "", selected ? "selected" : ""].filter(Boolean).join(" "),
+        tabindex: onSelect ? "0" : null,
+        "aria-selected": onSelect ? String(selected) : null,
+      },
+      columns.map((c) => h("td", { class: c.class || "" }, c.cell(row))),
+    );
+    if (onSelect) {
+      tr.addEventListener("click", () => onSelect(row));
+      tr.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelect(row);
+        }
+      });
+    }
+    body.append(tr);
+  }
+  return h("div", { class: "grid-wrap" }, h("table", { class: "grid" }, h("thead", {}, head), body));
+}
+
+/** A form row: label at the left, control at the right, help below. */
 export function field(id, label, input, help) {
   return h(
     "div",
-    { class: "field" },
+    { class: "frow" },
     h("label", { for: id }, label),
-    input,
-    help ? h("p", { class: "help", id: `${id}-help` }, help) : null,
+    h("div", { class: "fcontrol" }, input, help ? h("p", { class: "help", id: `${id}-help` }, help) : null),
   );
 }
 
 export function checkbox(id, label, checked = false) {
   const input = h("input", { type: "checkbox", id });
   input.checked = checked;
-  return { input, row: h("div", { class: "check" }, input, h("label", { for: id }, label)) };
+  return { input, row: h("div", { class: "frow check" }, h("span", {}), h("div", { class: "fcontrol" }, input, h("label", { for: id }, label))) };
 }
 
 /**
- * Opens a dialog. `actions` are buttons: {label, kind: "primary"|"danger"|"", run: async () => void}.
- * If run throws, the message is shown in the dialog and it stays open; otherwise it closes.
- * Returns {dialog, close}.
+ * Opens a window. `actions` are buttons: {label, kind: "primary"|"danger"|"", run: async () => void}.
+ * If run throws, the message is shown in the window and it stays open; otherwise it closes.
  */
 export function openDialog({ title, body, actions, onClose }) {
-  const dialog = h("dialog", { class: "dialog", "aria-labelledby": "dialog-title" });
-  const error = h("p", { class: "dialog-error", role: "alert" });
+  const dialog = h("dialog", { class: "win", "aria-labelledby": "win-title" });
+  const error = h("p", { class: "win-error", role: "alert" });
   error.hidden = true;
+  const closeButton = h("button", { type: "button", class: "win-close", "aria-label": t("app.close") }, icon("close"));
+  closeButton.addEventListener("click", () => close());
   const buttons = actions.map((action) => {
-    const button = h("button", { type: "button", class: `btn ${action.kind || ""}` }, action.label);
-    button.addEventListener("click", async () => {
+    const b = h("button", { type: "button", class: `btn ${action.kind || ""}` }, action.label);
+    b.addEventListener("click", async () => {
       error.hidden = true;
       const all = dialog.querySelectorAll("button");
-      all.forEach((b) => (b.disabled = true));
+      all.forEach((x) => (x.disabled = true));
       try {
         await action.run();
         close();
       } catch (e) {
         error.textContent = e && e.message ? e.message : t("err.generic");
         error.hidden = false;
-        all.forEach((b) => (b.disabled = false));
+        all.forEach((x) => (x.disabled = false));
       }
     });
-    return button;
+    return b;
   });
-  const cancel = h("button", { type: "button", class: "btn" }, t("app.cancel"));
-  cancel.addEventListener("click", () => close());
   dialog.append(
-    h("header", {}, h("h2", { id: "dialog-title" }, title)),
-    h("div", { class: "dialog-body" }, body),
+    h("header", {}, h("h2", { id: "win-title" }, title), closeButton),
+    h("div", { class: "win-body" }, body),
     error,
-    h("footer", {}, cancel, ...buttons),
+    h("footer", {}, ...buttons),
   );
   function close() {
     if (dialog.open) dialog.close();
@@ -96,12 +160,9 @@ export function openDialog({ title, body, actions, onClose }) {
   dialog.addEventListener("cancel", () => setTimeout(close, 0));
   document.body.append(dialog);
   dialog.showModal();
-  const first = dialog.querySelector("input, select, textarea, button.primary, button.danger");
-  if (first) first.focus();
+  const first = dialog.querySelector("input:not([type=checkbox]), select, textarea");
+  (first || dialog.querySelector("footer .btn")).focus();
   return { dialog, close };
 }
 
-/** Replaces the content of an element by a "loading" line. */
-export function loading(el) {
-  clear(el).append(h("p", { class: "muted" }, t("app.connecting")));
-}
+export { clear };

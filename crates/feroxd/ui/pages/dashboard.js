@@ -3,86 +3,68 @@
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
 import * as fmt from "../format.js";
-import { card, property, notice, badge } from "../components.js";
-
-function meter(label, usedKib, totalKib) {
-  const ratio = fmt.percent(usedKib, totalKib);
-  const bar = h("div", { class: "meter-fill" });
-  bar.style.setProperty("width", `${ratio}%`);
-  if (ratio > 90) bar.classList.add("high");
-  return h(
-    "div",
-    { class: "meter" },
-    h("div", { class: "meter-label" }, h("span", {}, label), h("span", {}, t("dash.used_of", { used: fmt.kib(usedKib), total: fmt.kib(totalKib) }))),
-    h("div", { class: "meter-track", role: "img", "aria-label": `${label} ${Math.round(ratio)}%` }, bar),
-  );
-}
+import { panel, properties, progress, notice, grid } from "../components.js";
 
 export function render(summary) {
-  const root = h("div", { class: "page" }, h("h2", {}, t("dash.title")));
-
+  const root = h("div", { class: "page" });
   if (summary.warnings.length) {
     root.append(notice("warn", t("dash.warnings"), h("ul", {}, summary.warnings.map((w) => h("li", {}, w)))));
   }
 
   const unknown = t("app.unknown");
-  const load = summary.load ? summary.load.map((v) => fmt.number(v)).join("  ") : unknown;
-  const system = card(
-    t("dash.system"),
-    h(
-      "dl",
-      { class: "props" },
-      property(t("dash.host"), summary.hostname || unknown),
-      property(t("dash.uptime"), summary.uptime_seconds == null ? unknown : fmt.duration(summary.uptime_seconds)),
-      property(t("dash.load"), load),
-      property(t("dash.version"), summary.version),
-    ),
+  const memory = summary.memory;
+  const status = panel(
+    t("dash.status"),
+    properties([
+      [t("dash.host"), summary.hostname || unknown],
+      [t("dash.uptime"), summary.uptime_seconds == null ? unknown : fmt.duration(summary.uptime_seconds)],
+      [t("dash.load"), summary.load ? summary.load.map((v) => fmt.number(v)).join("   ") : unknown],
+      [t("dash.version"), summary.version],
+      [
+        t("dash.ram"),
+        memory
+          ? progress(memory.used_kib / memory.total_kib, t("dash.used_of", { used: fmt.kib(memory.used_kib), total: fmt.kib(memory.total_kib) }))
+          : unknown,
+      ],
+      [
+        t("dash.swap"),
+        memory && memory.swap_total_kib > 0
+          ? progress(memory.swap_used_kib / memory.swap_total_kib, t("dash.used_of", { used: fmt.kib(memory.swap_used_kib), total: fmt.kib(memory.swap_total_kib) }))
+          : t("dash.noswap"),
+      ],
+    ]),
   );
 
-  const memory = summary.memory
-    ? card(
-        t("dash.memory"),
-        meter(t("dash.ram"), summary.memory.used_kib, summary.memory.total_kib),
-        summary.memory.swap_total_kib > 0
-          ? meter(t("dash.swap"), summary.memory.swap_used_kib, summary.memory.swap_total_kib)
-          : h("p", { class: "muted" }, `${t("dash.swap")}: ${t("dash.noswap")}`),
-      )
-    : card(t("dash.memory"), h("p", { class: "muted" }, unknown));
-
-  const protectedCount = summary.disks.filter((d) => d.protected).length;
-  const storage = card(
+  const storage = panel(
     t("dash.storage"),
-    h("p", {}, t("dash.disks_count", { n: summary.disks.length })),
-    h(
-      "p",
-      { class: "badges" },
-      badge("protected", t("dash.protected_count", { n: protectedCount }), "lock"),
-      badge("free", t("dash.free_count", { n: summary.disks.length - protectedCount })),
-    ),
-    h(
-      "ul",
-      { class: "plain" },
-      summary.disks.map((d) =>
-        h(
-          "li",
-          {},
-          h("a", { href: "#/disks" }, d.name),
-          ` – ${fmt.size(d.size_bytes)}`,
-          d.protected ? h("span", { class: "inline-icon", title: t("disks.protected") }, icon("lock", t("disks.protected"))) : null,
-        ),
-      ),
+    grid(
+      [
+        { title: t("disks.col.device"), cell: (d) => h("a", { href: "#/disks" }, d.name) },
+        { title: t("disks.col.size"), cell: (d) => fmt.size(d.size_bytes), class: "num" },
+        {
+          title: t("disks.col.state"),
+          cell: (d) =>
+            d.protected
+              ? h("span", { class: "state protected" }, icon("lock"), t("disks.protected"))
+              : h("span", { class: "state free" }, icon("check"), t("disks.free")),
+        },
+      ],
+      summary.disks,
+      { empty: t("disks.none") },
     ),
   );
 
-  const places = card(
+  const places = panel(
     t("dash.places"),
-    h(
-      "ul",
-      { class: "plain" },
-      summary.protected_places.map((p) => h("li", {}, h("code", {}, p.path), ` – ${p.reason}`)),
+    grid(
+      [
+        { title: t("shares.path"), cell: (p) => h("code", {}, p.path) },
+        { title: t("journal.message"), cell: (p) => p.reason },
+      ],
+      summary.protected_places,
     ),
   );
 
-  root.append(h("div", { class: "grid" }, system, memory, storage, places));
+  root.append(h("div", { class: "cols" }, h("div", { class: "col" }, status), h("div", { class: "col" }, storage, places)));
   return root;
 }

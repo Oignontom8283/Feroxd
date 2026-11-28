@@ -1,9 +1,11 @@
-// Shares page: what Samba serves, and adding or removing the shares Feroxd manages.
+// Shares page: a toolbar (Add, Remove, Reload) above the grid of the shares Samba serves.
 
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { notice, badge, field, checkbox, openDialog, toast } from "../components.js";
+import { notice, field, checkbox, openDialog, toast, toolbar, button, grid } from "../components.js";
+
+let selectedName = null;
 
 export async function load() {
   const [samba, summary] = await Promise.all([api.samba(), api.summary()]);
@@ -43,7 +45,7 @@ function addDialog(data, reload) {
 
   const body = h(
     "form",
-    { class: "form", onsubmit: (e) => e.preventDefault() },
+    { onsubmit: (e) => e.preventDefault() },
     field("f-name", t("shares.f.name"), name, t("shares.f.name_help")),
     field("f-path", t("shares.f.path"), h("span", {}, path, list), t("shares.f.path_help")),
     field("f-comment", t("shares.f.comment"), comment),
@@ -71,6 +73,7 @@ function addDialog(data, reload) {
             valid_users: splitUsers(users.value),
             confirm: confirm ? confirm.input.checked : false,
           });
+          selectedName = shareName;
           toast(t("shares.created", { name: shareName }));
           reload();
         },
@@ -90,6 +93,7 @@ function removeDialog(share, cautious, reload) {
         kind: "danger",
         run: async () => {
           await api.removeShare(share.name, confirm ? confirm.input.checked : false);
+          selectedName = null;
           toast(t("shares.removed", { name: share.name }));
           reload();
         },
@@ -101,16 +105,16 @@ function removeDialog(share, cautious, reload) {
 function prepareNotice(status, reload) {
   const cautious = status.support === "cautious";
   const confirm = cautious ? checkbox("e-confirm", t("shares.f.confirm"), false) : null;
-  const button = h("button", { type: "button", class: "btn primary" }, t("shares.prepare"));
-  button.addEventListener("click", async () => {
-    button.disabled = true;
+  const run = button(t("shares.prepare"), { kind: "primary" });
+  run.addEventListener("click", async () => {
+    run.disabled = true;
     try {
       await api.enableSamba(confirm ? confirm.input.checked : false);
       toast(t("shares.prepared"));
       reload();
     } catch (e) {
       toast(e.message, "error");
-      button.disabled = false;
+      run.disabled = false;
     }
   });
   return notice(
@@ -118,7 +122,7 @@ function prepareNotice(status, reload) {
     t("shares.prepare_title"),
     h("p", {}, t("shares.prepare_text", { file: status.include_file, config: status.config_file })),
     confirm ? confirm.row : null,
-    h("p", {}, button),
+    h("p", {}, run),
   );
 }
 
@@ -126,68 +130,65 @@ export function render(data, { reload }) {
   const { samba } = data;
   const status = samba.status;
   const root = h("div", { class: "page" });
-  const toolbar = h("div", { class: "toolbar" }, h("h2", {}, t("shares.title")));
-  root.append(toolbar);
+
+  const canChange = status.installed && (status.support === "full" || status.support === "cautious");
+  const ready = canChange && status.include_enabled && samba.shares !== null;
+  const shares = samba.shares || [];
+  if (!shares.some((s) => s.name === selectedName)) selectedName = null;
+  const selected = shares.find((s) => s.name === selectedName) || null;
+  const cautious = status.support === "cautious";
+
+  const add = button(t("app.add"), { iconName: "plus", disabled: !ready, onClick: () => addDialog(data, reload) });
+  const remove = button(t("app.remove"), {
+    iconName: "trash",
+    disabled: !(ready && selected && selected.managed),
+    onClick: () => removeDialog(selected, cautious, reload),
+  });
+  root.append(toolbar(add, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
 
   if (!status.installed) {
     root.append(notice("warn", "", t("shares.not_installed")));
     return root;
   }
   if (status.support !== "full") {
-    root.append(
-      notice(status.support === "cautious" ? "warn" : "error", "", t("shares.support", { explanation: status.explanation })),
-    );
+    root.append(notice(status.support === "cautious" ? "warn" : "error", "", t("shares.support", { explanation: status.explanation })));
   }
   if (samba.shares === null) {
     root.append(notice("error", "", t("shares.unreadable", { error: samba.error || t("err.generic") })));
     return root;
   }
-  const canChange = status.support === "full" || status.support === "cautious";
   if (canChange && !status.include_enabled) root.append(prepareNotice(status, reload));
 
-  const add = h("button", { type: "button", class: "btn primary", disabled: !(canChange && status.include_enabled) }, icon("plus"), t("shares.add"));
-  add.addEventListener("click", () => addDialog(data, reload));
-  toolbar.append(add);
-
-  if (!samba.shares.length) {
-    root.append(h("p", { class: "muted" }, t("shares.none")));
-    return root;
-  }
-
-  const rows = samba.shares.map((s) =>
-    h(
-      "tr",
-      {},
-      h("th", { scope: "row" }, s.name, s.comment ? h("div", { class: "muted small" }, s.comment) : null),
-      h("td", {}, h("code", {}, s.path)),
-      h("td", {}, accessOf(s)),
-      h("td", {}, s.valid_users.length ? s.valid_users.join(", ") : t("shares.everyone")),
-      h(
-        "td",
-        { class: "actions" },
-        s.managed
-          ? h(
-              "button",
-              { type: "button", class: "btn small danger-text", onclick: () => removeDialog(s, status.support === "cautious", reload), "aria-label": `${t("app.remove")} ${s.name}` },
-              icon("trash"),
-              t("app.remove"),
-            )
-          : badge("neutral", "smb.conf", "lock"),
-      ),
-    ),
-  );
-  root.append(
-    h(
-      "div",
-      { class: "table-wrap" },
-      h(
-        "table",
-        { class: "table" },
-        h("thead", {}, h("tr", {}, h("th", {}, t("shares.name")), h("th", {}, t("shares.path")), h("th", {}, t("shares.access")), h("th", {}, t("shares.users")), h("th", {}))),
-        h("tbody", {}, rows),
-      ),
-    ),
-    h("p", { class: "muted small" }, t("shares.in_smb_conf")),
-  );
+  const table = () =>
+    grid(
+      [
+        {
+          title: t("shares.name"),
+          cell: (s) => h("span", { class: "strong" }, icon("folder"), s.name),
+        },
+        { title: t("shares.path"), cell: (s) => h("code", {}, s.path) },
+        { title: t("shares.access"), cell: (s) => accessOf(s) },
+        { title: t("shares.users"), cell: (s) => (s.valid_users.length ? s.valid_users.join(", ") : t("shares.everyone")) },
+        { title: t("shares.comment"), cell: (s) => s.comment || "" },
+        {
+          title: t("shares.origin"),
+          cell: (s) =>
+            s.managed
+              ? h("span", {}, t("shares.origin.feroxd"))
+              : h("span", { class: "muted" }, icon("lock"), " ", t("shares.origin.smb")),
+        },
+      ],
+      shares,
+      {
+        empty: t("shares.none"),
+        onSelect: (s) => {
+          selectedName = s.name;
+          reload();
+        },
+        isSelected: (s) => s.name === selectedName,
+      },
+    );
+  root.append(table());
+  if (selected && !selected.managed) root.append(h("p", { class: "muted" }, t("shares.in_smb_conf")));
   return root;
 }

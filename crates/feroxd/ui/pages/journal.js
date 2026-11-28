@@ -1,36 +1,26 @@
-// Journal page, and the tables of the bottom panel.
+// Journal page, and the grid used by the log panel at the bottom.
 
 import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
 import * as fmt from "../format.js";
+import { toolbar, button, grid } from "../components.js";
 
 export const load = () => api.journal(500);
 
 const LEVELS = ["DEBUG", "INFO", "WARN", "ERROR"];
 
-/** The table of journal entries, newest first. */
+/** The grid of journal entries, newest first. */
 export function table(entries) {
-  if (!entries.length) return h("p", { class: "muted" }, t("journal.empty"));
-  const rows = [...entries].reverse().map((e) =>
-    h(
-      "tr",
-      { class: `lvl-${e.level.toLowerCase()}` },
-      h("td", { class: "nowrap" }, fmt.time(e.time)),
-      h("td", {}, h("span", { class: `lvl ${e.level.toLowerCase()}` }, e.level)),
-      h("td", {}, e.source),
-      h("td", { class: "wrap" }, e.message),
-    ),
-  );
-  return h(
-    "div",
-    { class: "table-wrap" },
-    h(
-      "table",
-      { class: "table compact" },
-      h("thead", {}, h("tr", {}, h("th", {}, t("journal.time")), h("th", {}, t("journal.level")), h("th", {}, t("journal.source")), h("th", {}, t("journal.message")))),
-      h("tbody", {}, rows),
-    ),
+  return grid(
+    [
+      { title: t("journal.time"), cell: (e) => fmt.time(e.time), class: "nowrap" },
+      { title: t("journal.level"), cell: (e) => h("span", { class: `lvl ${e.level.toLowerCase()}` }, e.level) },
+      { title: t("journal.source"), cell: (e) => e.source },
+      { title: t("journal.message"), cell: (e) => e.message },
+    ],
+    [...entries].reverse(),
+    { empty: t("journal.empty"), rowClass: (e) => `lvl-${e.level.toLowerCase()}` },
   );
 }
 
@@ -48,11 +38,10 @@ export function render(entries, { reload }) {
   level.addEventListener("change", redraw);
   text.addEventListener("input", redraw);
   redraw();
-  const refresh = h("button", { type: "button", class: "btn", onclick: reload }, t("app.refresh"));
   return h(
     "div",
     { class: "page" },
-    h("div", { class: "toolbar" }, h("h2", {}, t("journal.title")), level, text, refresh),
+    toolbar(button(t("app.reload"), { iconName: "refresh", onClick: reload }), level, text),
     holder,
     h("p", { class: "muted small" }, t("journal.files")),
   );
