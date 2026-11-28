@@ -67,6 +67,8 @@ pub enum ErrorKind {
     Unavailable,
     /// Something went wrong while doing it.
     Failed,
+    /// The person is not allowed to do it.
+    Forbidden,
 }
 
 /// Why an operation did not happen.
@@ -118,8 +120,12 @@ pub struct Share {
     pub read_only: bool,
     /// Clients need no password.
     pub guest_ok: bool,
-    /// Who may use it (empty: every user of Samba).
+    /// The users and groups (`@group`) that may use it.
     pub valid_users: Vec<String>,
+    /// Every user of Samba may use it (nobody is named, and the share is served).
+    pub everyone: bool,
+    /// Samba serves it. A share nobody may use is not served at all.
+    pub available: bool,
     /// True when Feroxd created it and can change it; false when it comes from the rest of `smb.conf`.
     pub managed: bool,
 }
@@ -135,8 +141,10 @@ pub struct NewShare {
     pub read_only: bool,
     /// Clients need no password.
     pub guest_ok: bool,
-    /// Who may use it (empty: every user of Samba).
+    /// The users and groups (`@group`) that may use it.
     pub valid_users: Vec<String>,
+    /// Every user of Samba may use it. Without this and without users, nobody may.
+    pub everyone: bool,
 }
 
 /// What to change in a share Feroxd created. What is `None` stays as it is.
@@ -148,8 +156,10 @@ pub struct ShareChanges {
     pub read_only: Option<bool>,
     /// Clients need no password.
     pub guest_ok: Option<bool>,
-    /// Who may use it (an empty list means every user of Samba).
+    /// The users and groups that may use it (an empty list means nobody, unless `everyone` says otherwise).
     pub valid_users: Option<Vec<String>>,
+    /// Every user of Samba may use it.
+    pub everyone: Option<bool>,
 }
 
 /// What is known about Samba on this machine.
@@ -298,6 +308,11 @@ fn share_of(section: &Section, managed: bool) -> Option<Share> {
         (None, Some(w)) => !truth(Some(w), false),
         (None, None) => true,
     };
+    let available = truth(section.get("available"), true);
+    let valid_users = section
+        .get("valid users")
+        .map(split_names)
+        .unwrap_or_default();
     Some(Share {
         name: section.name.clone(),
         path,
@@ -307,10 +322,9 @@ fn share_of(section: &Section, managed: bool) -> Option<Share> {
             .filter(|c| !c.is_empty()),
         read_only,
         guest_ok: truth(section.first_of(&["guest ok", "public"]), false),
-        valid_users: section
-            .get("valid users")
-            .map(split_names)
-            .unwrap_or_default(),
+        valid_users: valid_users.clone(),
+        everyone: available && valid_users.is_empty(),
+        available,
         managed,
     })
 }
@@ -403,12 +417,26 @@ fn section_of(share: &NewShare, path: &str) -> Section {
     }
     params.push(("read only".to_owned(), yes_no(share.read_only).to_owned()));
     params.push(("guest ok".to_owned(), yes_no(share.guest_ok).to_owned()));
-    if !share.valid_users.is_empty() {
-        params.push(("valid users".to_owned(), share.valid_users.join(" ")));
-    }
-    Section {
+    let mut section = Section {
         name: share.name.clone(),
         params,
+    };
+    set_access(&mut section, &share.valid_users, share.everyone);
+    section
+}
+
+/// Says who may use a share. Samba reads an empty `valid users` as "everybody", so "nobody" is written as a share
+/// that is not available.
+fn set_access(section: &mut Section, users: &[String], everyone: bool) {
+    if everyone {
+        set_param(section, "valid users", None);
+        set_param(section, "available", None);
+    } else if users.is_empty() {
+        set_param(section, "valid users", None);
+        set_param(section, "available", Some("no"));
+    } else {
+        set_param(section, "valid users", Some(users.join(" ").as_str()));
+        set_param(section, "available", None);
     }
 }
 
@@ -678,6 +706,11 @@ impl<'a> Samba<'a> {
         for user in &share.valid_users {
             validate_user(user)?;
         }
+        if share.everyone && !share.valid_users.is_empty() {
+            return Err(SambaError::invalid(
+                "a share cannot be open to everybody and to some users at the same time",
+            ));
+        }
         let _lock = CHANGE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -752,6 +785,13 @@ impl<'a> Samba<'a> {
         for user in changes.valid_users.iter().flatten() {
             validate_user(user)?;
         }
+        if changes.everyone == Some(true)
+            && changes.valid_users.as_ref().is_some_and(|u| !u.is_empty())
+        {
+            return Err(SambaError::invalid(
+                "a share cannot be open to everybody and to some users at the same time",
+            ));
+        }
         let _lock = CHANGE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -795,13 +835,15 @@ impl<'a> Samba<'a> {
         if let Some(guest) = changes.guest_ok {
             set_param(section, "guest ok", Some(yes_no(guest)));
         }
-        if let Some(users) = &changes.valid_users {
-            let joined = users.join(" ");
-            set_param(
-                section,
-                "valid users",
-                Some(joined.as_str()).filter(|u| !u.is_empty()),
-            );
+        if changes.valid_users.is_some() || changes.everyone.is_some() {
+            let now_users = section
+                .get("valid users")
+                .map(split_names)
+                .unwrap_or_default();
+            let now_everyone = truth(section.get("available"), true) && now_users.is_empty();
+            let users = changes.valid_users.clone().unwrap_or(now_users);
+            let everyone = changes.everyone.unwrap_or(now_everyone);
+            set_access(section, &users, everyone);
         }
         self.write_checked(&managed, &share_name, true)
     }

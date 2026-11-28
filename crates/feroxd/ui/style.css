@@ -225,6 +225,10 @@ tr.lvl-warn td { background: var(--msg-warn-bg); }
 .win > footer { display: flex; justify-content: flex-end; gap: 6px; padding: 8px 12px; background: var(--bar); border-top: 1px solid var(--line); }
 
 .panel-text { margin: 0; padding: 6px 10px; }
+.menu li a.menu-link { display: flex; align-items: center; gap: 6px; padding: 5px 10px; color: var(--ink); }
+.menu li a.menu-link:hover { background: var(--select); text-decoration: none; }
+.access-detail { margin: 4px 0 0 22px; }
+.shell.no-log { grid-template-areas: "top top" "nav view" "nav view"; }
 .access-list { max-height: 150px; overflow: auto; padding: 4px 8px; border: 1px solid var(--field-line); background: var(--panel); margin-bottom: 4px; }
 .access .check { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
 .access-other { display: block; margin: 8px 0 3px; }

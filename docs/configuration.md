@@ -31,6 +31,9 @@ does not start on a file it only half understands.
 | `log_retention_days` | `7` | Journal files older than this are deleted. `0` keeps them by size only. |
 | `log_max_megabytes` | `20` | Size limit of the journal. `0` keeps it by age only. |
 
+The users of the interface and their permissions are in `users.toml`, in the same folder. It is written by Feroxd
+(`feroxd user ...`): see [permissions.md](permissions.md).
+
 ## Changing the password
 
 ```

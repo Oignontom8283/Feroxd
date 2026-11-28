@@ -15,6 +15,8 @@ pub const GROUP: &str = "root:x:0:\nusers:x:100:\nmaman:x:1000:\nstaff:x:50:mama
 pub struct Fake {
     pub dir: tempfile::TempDir,
     pub runner: FakeRunner,
+    /// The users of the interface, in the same folder.
+    pub web: crate::webusers::WebUsers,
 }
 
 pub fn passwd(dir: &Path) -> PathBuf {
@@ -210,5 +212,6 @@ pub fn fake(version: &str) -> Fake {
                 stderr: String::new(),
             }
         });
-    Fake { dir, runner }
+    let web = crate::webusers::WebUsers::new(dir.path().join("users.toml"));
+    Fake { dir, runner, web }
 }

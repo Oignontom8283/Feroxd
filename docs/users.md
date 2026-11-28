@@ -60,15 +60,21 @@ Names are lowercase letters, digits, `-` and `_`, and start with a letter. Passw
 Removing a user deletes its Samba password and its account, **not its files**. A user or a group that a share still
 names cannot be removed: change the share first.
 
+## Logging in to the interface
+
+Users can also log in to the web interface with their name and password, with the permissions the administrator
+gives them (none at first): see [permissions.md](permissions.md).
+
 ## Who can use a share
 
 ```
 feroxd share add Photos /srv/photos --user anna --user @family
 feroxd share set Photos --user anna            # only anna
 feroxd share set Photos --user anna --user @family
-feroxd share set Photos --all-users            # every Samba user
+feroxd share set Photos --everyone             # every user who has a password for the shares
+feroxd share set Photos --nobody               # nobody: the share is not served
 feroxd share set Photos --read-only --no-guest
 ```
 
-Without `--user`, every user who has a Samba password may use the share. The web interface does the same with tick
-boxes (Shares, then Edit). See [shares.md](shares.md).
+A new share is open to **nobody** until you choose: `--user` for some users or groups, `--everyone` for everybody who
+has a password for the shares. The web interface does the same (Shares, then Edit). See [shares.md](shares.md).

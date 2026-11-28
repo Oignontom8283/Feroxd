@@ -7,9 +7,11 @@ use crate::accounts::{Accounts, Overview};
 use crate::auth::{self, Credentials, LoginLimiter, Sessions, verify_password};
 use crate::config::{self, Settings};
 use crate::machine::{PlaceError, Summary, authorize_share_directory, collect_summary};
+use crate::permissions;
 use crate::samba::{
     ErrorKind as SambaErrorKind, NewShare, Samba, SambaError, SambaStatus, Share, ShareChanges,
 };
+use crate::webusers::{ADMIN, WebUsers};
 use axum::Json;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
@@ -25,7 +27,7 @@ use feroxd_sys::guard::Anchor;
 use feroxd_sys::source::Source;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 /// Name of the session cookie.
@@ -47,6 +49,8 @@ pub struct AppState {
     /// What the configuration says, and where the file is.
     pub settings: Settings,
     config_path: PathBuf,
+    /// The users of the interface and their permissions.
+    pub webusers: WebUsers,
     /// Where machine state is read from.
     pub source: Arc<dyn Source + Send + Sync>,
     /// Runs the programs of the system (Samba...).
@@ -75,6 +79,20 @@ impl AppState {
             .clone()
     }
 
+    /// What a user may do: everything for the administrator, what the file of the users says for the others.
+    #[must_use]
+    pub fn permissions_of(&self, user: &str) -> Vec<String> {
+        if user == ADMIN {
+            return vec![permissions::ALL.to_owned()];
+        }
+        self.webusers
+            .get(user)
+            .ok()
+            .flatten()
+            .map(|r| r.permissions)
+            .unwrap_or_default()
+    }
+
     /// Builds the shared state.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -95,6 +113,7 @@ impl AppState {
             limiter: LoginLimiter::new(5, Duration::from_secs(60)),
             credentials: RwLock::new(credentials),
             settings,
+            webusers: WebUsers::new(WebUsers::beside(&config_path)),
             config_path,
             source,
             runner,
@@ -119,14 +138,16 @@ pub fn router(state: Shared) -> Router {
         .route("/api/health", get(health))
         .route("/api/login", post(login).layer(DefaultBodyLimit::max(4096)))
         .route("/api/logout", post(logout))
+        .route("/api/me", get(me))
+        .route(
+            "/api/me/password",
+            post(change_own_password).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/permissions", get(permission_catalog))
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
         .route("/api/tasks", get(tasks))
         .route("/api/settings", get(settings))
-        .route(
-            "/api/settings/password",
-            post(change_password).layer(DefaultBodyLimit::max(4096)),
-        )
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
         .route(
@@ -150,6 +171,10 @@ pub fn router(state: Shared) -> Router {
             post(other_grant)
                 .delete(other_revoke)
                 .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/users/{name}/permissions",
+            put(user_permissions).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/users/{name}/password",
@@ -244,22 +269,57 @@ fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(|(_, v)| v.to_owned())
 }
 
-/// Proof that the request carries a valid session.
-struct Authed(String);
+/// Who is making a request, once their session is checked.
+struct Authed {
+    token: String,
+    user: String,
+}
+
+impl Authed {
+    /// What this user may do.
+    fn permissions(&self, state: &AppState) -> Vec<String> {
+        state.permissions_of(&self.user)
+    }
+
+    /// Refuses (403) unless the user may do `needed`.
+    fn require(&self, state: &AppState, needed: &str) -> Result<(), ApiError> {
+        self.require_any(state, &[needed])
+    }
+
+    /// Refuses (403) unless the user may do at least one of these.
+    fn require_any(&self, state: &AppState, needed: &[&str]) -> Result<(), ApiError> {
+        if permissions::allows_any(&self.permissions(state), needed) {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!("you do not have the permission {}", needed.join(" or ")),
+            ))
+        }
+    }
+}
 
 impl FromRequestParts<Shared> for Authed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, ApiError> {
         if state.credentials() == Credentials::Open {
-            return Ok(Self(String::new()));
+            // nobody has to log in: everybody is the administrator
+            return Ok(Self {
+                token: String::new(),
+                user: ADMIN.to_owned(),
+            });
         }
         let token =
             cookie_value(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
-        if state.sessions.is_valid(&token) {
-            Ok(Self(token))
-        } else {
-            Err(ApiError::unauthorized())
+        match state.sessions.user_of(&token) {
+            // a user taken out of the file (by the command line, say) is logged out at their next request
+            Some(user) if user != ADMIN && !matches!(state.webusers.get(&user), Ok(Some(_))) => {
+                state.sessions.revoke(&token);
+                Err(ApiError::unauthorized())
+            }
+            Some(user) => Ok(Self { token, user }),
+            None => Err(ApiError::unauthorized()),
         }
     }
 }
@@ -282,9 +342,15 @@ async fn health(State(state): State<Shared>) -> Json<Health> {
 
 #[derive(Deserialize)]
 struct LoginBody {
+    /// Who logs in; empty means the administrator.
+    #[serde(default)]
+    username: String,
     #[serde(default)]
     password: String,
 }
+
+/// A hash to check against when the user does not exist, so that answering takes the same time either way.
+static DUMMY_HASH: OnceLock<String> = OnceLock::new();
 
 async fn login(
     State(state): State<Shared>,
@@ -301,26 +367,54 @@ async fn login(
         err.retry_after = Some(wait.as_secs() + 1);
         return Err(err);
     }
-    let Credentials::Password(hash) = state.credentials() else {
+    if state.credentials() == Credentials::Open {
         // nobody has to log in: there is nothing to check and no session to open
         return Ok(Json(serde_json::json!({ "ok": true })).into_response());
+    }
+    let username = match body.username.trim() {
+        "" => ADMIN.to_owned(),
+        name => name.to_owned(),
+    };
+    let hash: Option<String> = if username == ADMIN {
+        match state.credentials() {
+            Credentials::Password(hash) => Some(hash),
+            Credentials::Open => None,
+        }
+    } else {
+        state
+            .webusers
+            .get(&username)
+            .ok()
+            .flatten()
+            .map(|r| r.hashed_password)
+            .filter(|h| !h.is_empty())
     };
     let password = body.password;
-    let ok = tokio::task::spawn_blocking(move || verify_password(&hash, &password))
-        .await
-        .unwrap_or(false);
+    let ok = tokio::task::spawn_blocking(move || {
+        let known = hash.is_some();
+        let hash = hash.unwrap_or_else(|| {
+            DUMMY_HASH
+                .get_or_init(|| auth::hash_password("nobody has this password").unwrap_or_default())
+                .clone()
+        });
+        verify_password(&hash, &password) && known
+    })
+    .await
+    .unwrap_or(false);
     if !ok {
         state.limiter.failure();
-        state.journal.warn("login", "wrong password");
+        state.journal.warn("login", "wrong user name or password");
         tokio::time::sleep(Duration::from_millis(300)).await;
         return Err(ApiError::unauthorized());
     }
     state.limiter.success();
-    let token = state.sessions.create().map_err(|e| {
+    let token = state.sessions.create(&username).map_err(|e| {
         state.journal.error("login", &e.to_string());
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "cannot open a session")
     })?;
-    state.journal.info("login", "administrator logged in");
+    state
+        .journal
+        .info("login", &format!("{username} logged in"));
     let cookie = format!(
         "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         state.sessions.ttl().as_secs()
@@ -332,9 +426,11 @@ async fn login(
     Ok(response)
 }
 
-async fn logout(State(state): State<Shared>, Authed(token): Authed) -> Response {
-    state.sessions.revoke(&token);
-    state.journal.info("login", "administrator logged out");
+async fn logout(State(state): State<Shared>, who: Authed) -> Response {
+    state.sessions.revoke(&who.token);
+    state
+        .journal
+        .info("login", &format!("{} logged out", who.user));
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     let expired = format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
     if let Ok(value) = HeaderValue::from_str(&expired) {
@@ -343,7 +439,35 @@ async fn logout(State(state): State<Shared>, Authed(token): Authed) -> Response 
     response
 }
 
-async fn summary(State(state): State<Shared>, _auth: Authed) -> Json<Summary> {
+#[derive(Serialize)]
+struct Me {
+    user: String,
+    admin: bool,
+    permissions: Vec<String>,
+    hostname: Option<String>,
+}
+
+/// Who is logged in, and what they may do. The interface shows only what they can use.
+async fn me(State(state): State<Shared>, who: Authed) -> Json<Me> {
+    Json(Me {
+        permissions: who.permissions(&state),
+        admin: who.user == ADMIN,
+        hostname: state
+            .source
+            .read("/proc/sys/kernel/hostname")
+            .ok()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty()),
+        user: who.user,
+    })
+}
+
+async fn permission_catalog(_who: Authed) -> Json<&'static [permissions::Permission]> {
+    Json(permissions::CATALOG)
+}
+
+async fn summary(State(state): State<Shared>, who: Authed) -> Result<Json<Summary>, ApiError> {
+    who.require_any(&state, &["home.view", "disks.view", "shares.manage"])?;
     let result = collect_summary(
         state.source.as_ref(),
         state.started.elapsed(),
@@ -361,7 +485,7 @@ async fn summary(State(state): State<Shared>, _auth: Authed) -> Json<Summary> {
         last.clone_from(&result.warnings);
     }
     drop(last);
-    Json(result)
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]
@@ -379,11 +503,12 @@ struct JournalRow {
 
 async fn journal_entries(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Query(q): Query<JournalQuery>,
-) -> Json<Vec<JournalRow>> {
+) -> Result<Json<Vec<JournalRow>>, ApiError> {
+    who.require(&state, "logs.view")?;
     let limit = q.limit.unwrap_or(100).clamp(1, MAX_JOURNAL_ROWS);
-    Json(
+    Ok(Json(
         state
             .journal
             .recent(limit)
@@ -395,7 +520,7 @@ async fn journal_entries(
                 message: e.message,
             })
             .collect(),
-    )
+    ))
 }
 
 #[derive(Serialize)]
@@ -409,8 +534,9 @@ struct TaskRow {
     lines: Vec<String>,
 }
 
-async fn tasks(State(state): State<Shared>, _auth: Authed) -> Json<Vec<TaskRow>> {
-    Json(
+async fn tasks(State(state): State<Shared>, who: Authed) -> Result<Json<Vec<TaskRow>>, ApiError> {
+    who.require(&state, "logs.view")?;
+    Ok(Json(
         state
             .tasks
             .list()
@@ -433,7 +559,7 @@ async fn tasks(State(state): State<Shared>, _auth: Authed) -> Json<Vec<TaskRow>>
                 }
             })
             .collect(),
-    )
+    ))
 }
 
 // -------------------------------------------------------------------------------------------- settings
@@ -444,26 +570,33 @@ struct SettingsView<'a> {
     settings: &'a Settings,
 }
 
-async fn settings(State(state): State<Shared>, _auth: Authed) -> Json<serde_json::Value> {
+async fn settings(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    who.require(&state, "settings.view")?;
     let view = SettingsView {
         version: env!("CARGO_PKG_VERSION"),
         settings: &state.settings,
     };
-    Json(serde_json::to_value(view).unwrap_or_default())
+    Ok(Json(serde_json::to_value(view).unwrap_or_default()))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PasswordBody {
+struct OwnPasswordBody {
+    /// The password in use now, asked again so that somebody at an unlocked screen cannot change it.
+    current: String,
     password: String,
 }
 
-/// Changes the administrator password: written in the configuration file, and applied at once. The other
-/// browsers have to log in again.
-async fn change_password(
+/// Changes the password of the person logged in. For the administrator it is written in the configuration file and
+/// applies at once; for any other user it is the password for the shares and for the interface. The other sessions of
+/// that person have to log in again.
+async fn change_own_password(
     State(state): State<Shared>,
-    Authed(token): Authed,
-    Json(body): Json<PasswordBody>,
+    who: Authed,
+    Json(body): Json<OwnPasswordBody>,
 ) -> Result<Json<Changed>, ApiError> {
     if state.credentials() == Credentials::Open {
         return Err(ApiError::new(
@@ -471,31 +604,106 @@ async fn change_password(
             "login is disabled (auth = \"none\"): there is no password to change",
         ));
     }
+    if let Err(wait) = state.limiter.check() {
+        let mut err = ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts, try again later",
+        );
+        err.retry_after = Some(wait.as_secs() + 1);
+        return Err(err);
+    }
     blocking(move || {
         auth::check_new_password(&body.password)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-        let hash = auth::hash_password(&body.password).map_err(|e| {
-            state.journal.error("settings", &e.to_string());
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        })?;
-        config::store_hashed_password(&state.config_path, &hash).map_err(|e| {
+        let current_hash = if who.user == ADMIN {
+            match state.credentials() {
+                Credentials::Password(h) => h,
+                Credentials::Open => String::new(),
+            }
+        } else {
+            state
+                .webusers
+                .get(&who.user)
+                .ok()
+                .flatten()
+                .map(|r| r.hashed_password)
+                .unwrap_or_default()
+        };
+        if !verify_password(&current_hash, &body.current) {
+            state.limiter.failure();
             state
                 .journal
-                .error("settings", &format!("password not changed: {e}"));
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        })?;
-        *state
-            .credentials
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Credentials::Password(hash);
-        state.sessions.revoke_others(&token);
+                .warn("settings", &format!("{}: wrong current password", who.user));
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "the current password is not right",
+            ));
+        }
+        state.limiter.success();
+        if who.user == ADMIN {
+            let hash = auth::hash_password(&body.password).map_err(|e| {
+                state.journal.error("settings", &e.to_string());
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            })?;
+            config::store_hashed_password(&state.config_path, &hash).map_err(|e| {
+                state
+                    .journal
+                    .error("settings", &format!("password not changed: {e}"));
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            })?;
+            *state
+                .credentials
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Credentials::Password(hash);
+        } else {
+            let samba = samba_of(&state);
+            let accounts = Accounts::new(
+                state.runner.as_ref(),
+                &samba,
+                &state.webusers,
+                state.account_files.0.clone(),
+                state.account_files.1.clone(),
+            );
+            accounts
+                .change_own_password(&who.user, &body.password, false)
+                .map_err(|e| {
+                    state.journal.warn(
+                        "settings",
+                        &format!("{}: password not changed: {e}", who.user),
+                    );
+                    samba_error(e)
+                })?;
+        }
+        state.sessions.revoke_user_except(&who.user, &who.token);
         state
             .journal
-            .info("settings", "administrator password changed");
+            .info("settings", &format!("password of {} changed", who.user));
         Ok(Json(Changed {
             ok: true,
             warning: None,
         }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PermissionsBody {
+    permissions: Vec<String>,
+}
+
+async fn user_permissions(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<PermissionsBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
+    let actor = who.user.clone();
+    let actor_permissions = who.permissions(&state);
+    let done = format!("permissions of {name} changed");
+    account_change(state, done, move |a| {
+        a.set_permissions(&actor, &actor_permissions, &name, &body.permissions)
     })
     .await
 }
@@ -509,6 +717,7 @@ fn samba_error(e: SambaError) -> ApiError {
         SambaErrorKind::NotFound => StatusCode::NOT_FOUND,
         SambaErrorKind::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         SambaErrorKind::Failed => StatusCode::INTERNAL_SERVER_ERROR,
+        SambaErrorKind::Forbidden => StatusCode::FORBIDDEN,
     };
     ApiError::new(status, e.message)
 }
@@ -552,8 +761,9 @@ struct SambaOverview {
 
 async fn samba_overview(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
 ) -> Result<Json<SambaOverview>, ApiError> {
+    who.require(&state, "shares.view")?;
     blocking(move || {
         let samba = samba_of(&state);
         let (shares, error) = match samba.shares() {
@@ -581,6 +791,9 @@ struct ShareBody {
     guest_ok: bool,
     #[serde(default)]
     valid_users: Vec<String>,
+    /// Every user of Samba may use it. Without this and without users, nobody may.
+    #[serde(default)]
+    everyone: bool,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
@@ -594,9 +807,10 @@ struct Changed {
 
 async fn share_add(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Json(body): Json<ShareBody>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "shares.manage")?;
     blocking(move || {
         let place = authorize_share_directory(state.source.as_ref(), &state.anchors, &body.path)
             .map_err(|e| {
@@ -611,6 +825,7 @@ async fn share_add(
             read_only: body.read_only,
             guest_ok: body.guest_ok,
             valid_users: body.valid_users,
+            everyone: body.everyone,
         };
         let applied = samba_of(&state)
             .add_share(&place, &share, body.confirm)
@@ -634,9 +849,10 @@ async fn share_add(
 
 async fn samba_enable(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Query(q): Query<ConfirmQuery>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "shares.manage")?;
     blocking(move || {
         let applied = samba_of(&state).enable(q.confirm).map_err(|e| {
             state
@@ -664,10 +880,11 @@ struct ConfirmQuery {
 
 async fn share_remove(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Path(name): Path<String>,
     Query(q): Query<ConfirmQuery>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "shares.manage")?;
     blocking(move || {
         let applied = samba_of(&state)
             .remove_share(&name, q.confirm)
@@ -696,22 +913,25 @@ struct ShareUpdateBody {
     read_only: Option<bool>,
     guest_ok: Option<bool>,
     valid_users: Option<Vec<String>>,
+    everyone: Option<bool>,
     #[serde(default)]
     confirm: bool,
 }
 
 async fn share_update(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Path(name): Path<String>,
     Json(body): Json<ShareUpdateBody>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "shares.manage")?;
     blocking(move || {
         let changes = ShareChanges {
             comment: body.comment,
             read_only: body.read_only,
             guest_ok: body.guest_ok,
             valid_users: body.valid_users,
+            everyone: body.everyone,
         };
         let applied = samba_of(&state)
             .update_share(&name, &changes, body.confirm)
@@ -745,6 +965,7 @@ async fn account_change(
         let accounts = Accounts::new(
             state.runner.as_ref(),
             &samba,
+            &state.webusers,
             state.account_files.0.clone(),
             state.account_files.1.clone(),
         );
@@ -765,18 +986,34 @@ async fn account_change(
 
 async fn accounts_overview(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
 ) -> Result<Json<Overview>, ApiError> {
+    who.require_any(&state, &["users.view", "shares.manage"])?;
+    let seen_by = who.permissions(&state);
     blocking(move || {
         let samba = samba_of(&state);
         Accounts::new(
             state.runner.as_ref(),
             &samba,
+            &state.webusers,
             state.account_files.0.clone(),
             state.account_files.1.clone(),
         )
         .overview()
-        .map(Json)
+        .map(|mut overview| {
+            // only who may see the users sees what they are allowed to do
+            if !permissions::allows(&seen_by, "users.view") {
+                overview
+                    .users
+                    .iter_mut()
+                    .for_each(|u| u.permissions.clear());
+                overview
+                    .others
+                    .iter_mut()
+                    .for_each(|u| u.permissions.clear());
+            }
+            Json(overview)
+        })
         .map_err(samba_error)
     })
     .await
@@ -795,9 +1032,10 @@ struct NewUserBody {
 
 async fn user_add(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Json(b): Json<NewUserBody>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
     let done = format!("user {} created", b.name);
     account_change(state, done, move |a| {
         a.add_user(&b.name, &b.password, &b.groups, b.confirm)
@@ -815,10 +1053,11 @@ struct PasswordOfBody {
 
 async fn user_password(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Path(name): Path<String>,
     Json(b): Json<PasswordOfBody>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
     let done = format!("password of user {name} changed");
     account_change(state, done, move |a| {
         a.set_password(&name, &b.password, b.confirm)
@@ -828,10 +1067,11 @@ async fn user_password(
 
 async fn other_grant(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Path(name): Path<String>,
     Json(b): Json<PasswordOfBody>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
     let done = format!("account {name} can now open shares");
     account_change(state, done, move |a| {
         a.grant_access(&name, &b.password, b.confirm)
@@ -841,22 +1081,36 @@ async fn other_grant(
 
 async fn other_revoke(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Path(name): Path<String>,
     Query(q): Query<ConfirmQuery>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
     let done = format!("account {name} can no longer open shares");
-    account_change(state, done, move |a| a.revoke_access(&name, q.confirm)).await
+    let who_gone = name.clone();
+    let sessions = state.clone();
+    let result = account_change(state, done, move |a| a.revoke_access(&name, q.confirm)).await;
+    if result.is_ok() {
+        sessions.sessions.revoke_user(&who_gone);
+    }
+    result
 }
 
 async fn user_remove(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Path(name): Path<String>,
     Query(q): Query<ConfirmQuery>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
     let done = format!("user {name} removed");
-    account_change(state, done, move |a| a.remove_user(&name, q.confirm)).await
+    let who_gone = name.clone();
+    let sessions = state.clone();
+    let result = account_change(state, done, move |a| a.remove_user(&name, q.confirm)).await;
+    if result.is_ok() {
+        sessions.sessions.revoke_user(&who_gone);
+    }
+    result
 }
 
 #[derive(Deserialize)]
@@ -869,29 +1123,32 @@ struct NewGroupBody {
 
 async fn group_add(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Json(b): Json<NewGroupBody>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
     let done = format!("group {} created", b.name);
     account_change(state, done, move |a| a.add_group(&b.name, b.confirm)).await
 }
 
 async fn group_remove(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Path(name): Path<String>,
     Query(q): Query<ConfirmQuery>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
     let done = format!("group {name} removed");
     account_change(state, done, move |a| a.remove_group(&name, q.confirm)).await
 }
 
 async fn member_add(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Path((group, user)): Path<(String, String)>,
     Query(q): Query<ConfirmQuery>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
     let done = format!("user {user} added to group {group}");
     account_change(state, done, move |a| {
         a.set_member(&group, &user, true, q.confirm)
@@ -901,10 +1158,11 @@ async fn member_add(
 
 async fn member_remove(
     State(state): State<Shared>,
-    _auth: Authed,
+    who: Authed,
     Path((group, user)): Path<(String, String)>,
     Query(q): Query<ConfirmQuery>,
 ) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
     let done = format!("user {user} removed from group {group}");
     account_change(state, done, move |a| {
         a.set_member(&group, &user, false, q.confirm)

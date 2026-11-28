@@ -12,7 +12,13 @@ fn samba_of(f: &Fake) -> Samba<'_> {
 }
 
 fn accounts<'a>(f: &'a Fake, samba: &'a Samba<'a>) -> Accounts<'a> {
-    Accounts::new(&f.runner, samba, passwd(f.dir.path()), group(f.dir.path()))
+    Accounts::new(
+        &f.runner,
+        samba,
+        &f.web,
+        passwd(f.dir.path()),
+        group(f.dir.path()),
+    )
 }
 
 fn text(path: &std::path::Path) -> String {
@@ -355,7 +361,8 @@ fn a_machine_without_the_account_tools_says_so() {
     std::fs::write(main_in(dir.path()), crate::samba::testing::SMB_CONF).unwrap();
     let runner = samba_runner(dir.path(), "4.17.12");
     let samba = Samba::new(&runner, main_in(dir.path()), include_in(dir.path()));
-    let acc = Accounts::new(&runner, &samba, passwd(dir.path()), group(dir.path()));
+    let web = crate::webusers::WebUsers::new(dir.path().join("users.toml"));
+    let acc = Accounts::new(&runner, &samba, &web, passwd(dir.path()), group(dir.path()));
     let e = acc.add_user("anna", PW, &[], false).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unavailable);
     assert!(e.message.contains("groupadd is not installed"), "{e}");
@@ -546,4 +553,48 @@ fn an_account_made_by_hand_is_never_taken_for_one_of_feroxd_even_with_a_number_o
     acc.grant_access("bob", PW, false).unwrap();
     acc.add_user("anna", PW, &[], false).unwrap();
     assert_eq!(acc.overview().unwrap().users[0].uid, ID_START);
+}
+
+#[test]
+fn only_the_permissions_that_change_must_be_held_by_who_changes_them() {
+    let f = fake("4.17.12");
+    let samba = samba_of(&f);
+    let acc = accounts(&f, &samba);
+    acc.add_user("paul", PW, &[], false).unwrap();
+    let all = vec!["*".to_owned()];
+    let list = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    acc.set_permissions("admin", &all, "paul", &list(&["users.manage", "logs.view"]))
+        .unwrap();
+
+    // somebody who only holds users.manage can neither remove logs.view nor add shares.manage
+    let helper = list(&["users.manage"]);
+    let e = acc
+        .set_permissions("anna", &helper, "paul", &list(&["users.manage"]))
+        .unwrap_err();
+    assert_eq!(
+        e.kind,
+        ErrorKind::Forbidden,
+        "taking away what you do not hold: {e}"
+    );
+    let e = acc
+        .set_permissions(
+            "anna",
+            &helper,
+            "paul",
+            &list(&["users.manage", "logs.view", "shares.manage"]),
+        )
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Forbidden);
+    // but the permissions that stay as they are do not have to be held: only what changes
+    acc.set_permissions(
+        "anna",
+        &helper,
+        "paul",
+        &list(&["users.manage", "logs.view", "users.view"]),
+    )
+    .unwrap();
+    assert_eq!(
+        acc.overview().unwrap().users[0].permissions,
+        vec!["logs.view", "users.manage", "users.view"]
+    );
 }

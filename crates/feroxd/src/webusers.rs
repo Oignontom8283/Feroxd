@@ -1,0 +1,344 @@
+//! The users who can log in to the interface, and what they may do.
+//!
+//! This is the one thing Feroxd keeps for itself, because Linux and Samba know nothing about it: a password for the
+//! interface and a list of permissions for each user, in `users.toml` beside the configuration file (readable by
+//! root only). The file is the truth: it is read again whenever it changes, so the commands and the running service
+//! always agree.
+//!
+//! The administrator, `admin`, is not in this file: its password is in the configuration file and it holds every
+//! permission.
+
+use crate::permissions;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
+use toml_edit::{Array, DocumentMut, Item, Table, value};
+
+/// The name of the administrator, which is not an account of Linux or Samba.
+pub const ADMIN: &str = "admin";
+
+const HEADER: &str = "# The users of the interface of Feroxd: their password and their permissions.\n# Written by Feroxd (feroxd user ...); read again by the service when it changes.\n";
+
+/// What is kept for one user.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Record {
+    /// The password for the interface, as an Argon2id hash.
+    pub hashed_password: String,
+    /// What the user may do.
+    pub permissions: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FileContent {
+    #[serde(default)]
+    users: BTreeMap<String, Record>,
+}
+
+type Cache = Option<(SystemTime, u64, BTreeMap<String, Record>)>;
+
+/// The file of the users of the interface.
+pub struct WebUsers {
+    path: PathBuf,
+    cache: Mutex<Cache>,
+    write: Mutex<()>,
+}
+
+impl WebUsers {
+    /// The file at `path` (it does not have to exist: nobody has a login then).
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            cache: Mutex::new(None),
+            write: Mutex::new(()),
+        }
+    }
+
+    /// The file that goes with a configuration file: `users.toml` in the same folder.
+    #[must_use]
+    pub fn beside(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("users.toml")
+    }
+
+    fn read_file(&self) -> Result<BTreeMap<String, Record>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => toml::from_str::<FileContent>(&text)
+                .map(|f| f.users)
+                .map_err(|e| format!("{} cannot be read: {e}", self.path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(format!("cannot read {}: {e}", self.path.display())),
+        }
+    }
+
+    /// Everybody, as the file says now.
+    ///
+    /// # Errors
+    /// If the file exists and cannot be read or understood.
+    pub fn all(&self) -> Result<BTreeMap<String, Record>, String> {
+        let stamp = std::fs::metadata(&self.path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let (Some((time, len)), Some((cached_time, cached_len, users))) = (stamp, cache.as_ref())
+        {
+            if time == *cached_time && len == *cached_len {
+                return Ok(users.clone());
+            }
+        }
+        let users = self.read_file()?;
+        *cache = stamp.map(|(time, len)| (time, len, users.clone()));
+        Ok(users)
+    }
+
+    /// One user.
+    ///
+    /// # Errors
+    /// If the file cannot be read.
+    pub fn get(&self, name: &str) -> Result<Option<Record>, String> {
+        Ok(self.all()?.remove(name))
+    }
+
+    /// Changes the file: reads it, lets `change` edit the document, writes it back whole.
+    fn edit(&self, change: impl FnOnce(&mut Table) -> Result<(), String>) -> Result<(), String> {
+        let _w = self
+            .write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (text, created) = match std::fs::read_to_string(&self.path) {
+            Ok(t) => (t, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), true),
+            Err(e) => return Err(format!("cannot read {}: {e}", self.path.display())),
+        };
+        // the file must be understood before it is modified
+        toml::from_str::<FileContent>(&text)
+            .map_err(|e| format!("{} cannot be read: {e}", self.path.display()))?;
+        let mut doc: DocumentMut = text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| e.to_string())?;
+        let users = doc
+            .entry("users")
+            .or_insert_with(|| {
+                let mut t = Table::new();
+                t.set_implicit(true);
+                Item::Table(t)
+            })
+            .as_table_mut()
+            .ok_or("the file has a \"users\" that is not a table")?;
+        users.set_implicit(true);
+        change(users)?;
+        let out = if created {
+            format!(
+                "{HEADER}
+{doc}"
+            )
+        } else {
+            doc.to_string()
+        };
+        crate::fsutil::write_private(&self.path, &out)
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
+        *self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        Ok(())
+    }
+
+    /// Gives a user a password for the interface (creating the user without permissions if it is new).
+    ///
+    /// # Errors
+    /// If the file cannot be read or written.
+    pub fn set_password_hash(&self, name: &str, hash: &str) -> Result<(), String> {
+        self.edit(|users| {
+            let user = users
+                .entry(name)
+                .or_insert_with(|| {
+                    let mut t = Table::new();
+                    t["hashed_password"] = value("");
+                    t["permissions"] = value(Array::new());
+                    Item::Table(t)
+                })
+                .as_table_mut()
+                .ok_or_else(|| format!("{name} is not a table in the file"))?;
+            user["hashed_password"] = value(hash);
+            Ok(())
+        })
+    }
+
+    /// Sets what a user may do.
+    ///
+    /// # Errors
+    /// If the user has no login, a word is not a permission, or the file cannot be read or written.
+    pub fn set_permissions(&self, name: &str, list: &[String]) -> Result<(), String> {
+        let list = permissions::validate(list)?;
+        self.edit(|users| {
+            let user = users
+                .get_mut(name)
+                .and_then(Item::as_table_mut)
+                .ok_or_else(|| format!("{name} has no login for the interface"))?;
+            let mut array = Array::new();
+            for p in &list {
+                array.push(p.as_str());
+            }
+            user["permissions"] = value(array);
+            Ok(())
+        })
+    }
+
+    /// Takes a user out (nothing happens if it is not there).
+    ///
+    /// # Errors
+    /// If the file cannot be read or written.
+    pub fn remove(&self, name: &str) -> Result<(), String> {
+        self.edit(|users| {
+            users.remove(name);
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, WebUsers) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = WebUsers::new(dir.path().join("users.toml"));
+        (dir, s)
+    }
+
+    #[test]
+    fn a_missing_file_means_nobody_has_a_login() {
+        let (_d, s) = store();
+        assert!(s.all().unwrap().is_empty());
+        assert_eq!(s.get("anna").unwrap(), None);
+    }
+
+    #[test]
+    fn a_new_login_has_no_permission() {
+        let (_d, s) = store();
+        s.set_password_hash("anna", "$argon2id$x").unwrap();
+        let r = s.get("anna").unwrap().unwrap();
+        assert_eq!(r.hashed_password, "$argon2id$x");
+        assert!(r.permissions.is_empty());
+    }
+
+    #[test]
+    fn permissions_are_checked_stored_and_replaced() {
+        let (_d, s) = store();
+        assert!(
+            s.set_permissions("anna", &["shares.view".to_owned()])
+                .is_err(),
+            "no login yet"
+        );
+        s.set_password_hash("anna", "h").unwrap();
+        assert!(s.set_permissions("anna", &["nonsense".to_owned()]).is_err());
+        s.set_permissions(
+            "anna",
+            &["users.view".to_owned(), "shares.manage".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(
+            s.get("anna").unwrap().unwrap().permissions,
+            vec!["shares.manage", "users.view"]
+        );
+        s.set_permissions("anna", &[]).unwrap();
+        assert!(s.get("anna").unwrap().unwrap().permissions.is_empty());
+        // a new password keeps the permissions
+        s.set_permissions("anna", &["*".to_owned()]).unwrap();
+        s.set_password_hash("anna", "new").unwrap();
+        let r = s.get("anna").unwrap().unwrap();
+        assert_eq!(
+            (r.hashed_password.as_str(), r.permissions.as_slice()),
+            ("new", &["*".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn users_can_be_removed_and_the_others_stay() {
+        let (_d, s) = store();
+        s.set_password_hash("anna", "a").unwrap();
+        s.set_password_hash("paul", "p").unwrap();
+        s.remove("anna").unwrap();
+        s.remove("ghost").unwrap();
+        let all = s.all().unwrap();
+        assert_eq!(all.keys().collect::<Vec<_>>(), vec!["paul"]);
+    }
+
+    #[test]
+    fn the_file_is_private_readable_text_and_comments_survive() {
+        let (d, s) = store();
+        s.set_password_hash("anna", "h").unwrap();
+        let text = std::fs::read_to_string(d.path().join("users.toml")).unwrap();
+        assert!(text.starts_with("# The users of the interface"), "{text}");
+        assert!(
+            text.contains("[users.anna]") && !text.contains("[users]\n"),
+            "{text}"
+        );
+        let mut with_note = text.replace("[users.anna]", "# my note\n[users.anna]");
+        with_note.push('\n');
+        std::fs::write(d.path().join("users.toml"), with_note).unwrap();
+        s.set_permissions("anna", &["logs.view".to_owned()])
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(d.path().join("users.toml"))
+                .unwrap()
+                .contains("# my note")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(d.path().join("users.toml"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_change_made_by_another_program_is_seen() {
+        let (d, s) = store();
+        s.set_password_hash("anna", "h").unwrap();
+        assert!(s.get("anna").unwrap().is_some());
+        // the command line edits the file while the service runs
+        let other = WebUsers::new(d.path().join("users.toml"));
+        other.remove("anna").unwrap();
+        other.set_password_hash("zoe", "z").unwrap();
+        assert_eq!(s.get("anna").unwrap(), None);
+        assert!(s.get("zoe").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_broken_file_is_an_error_and_is_left_alone() {
+        let (d, s) = store();
+        std::fs::write(d.path().join("users.toml"), "this is not toml").unwrap();
+        assert!(s.all().is_err());
+        assert!(s.set_password_hash("anna", "h").is_err());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("users.toml")).unwrap(),
+            "this is not toml"
+        );
+        std::fs::write(
+            d.path().join("users.toml"),
+            "[users.anna]\nunknown_key = 1\n",
+        )
+        .unwrap();
+        assert!(s.all().is_err(), "an unknown key is refused, not ignored");
+    }
+
+    #[test]
+    fn the_file_sits_beside_the_configuration() {
+        assert_eq!(
+            WebUsers::beside(Path::new("/etc/feroxd/config.toml")),
+            PathBuf::from("/etc/feroxd/users.toml")
+        );
+    }
+}

@@ -7,6 +7,10 @@ switches it.
 
 ## Logging in
 
+Log in with a user name and a password: `admin` and the administrator password, or one of the users you created. Users
+see only the pages they have a permission for ([permissions.md](permissions.md)), and always **My account**, where they
+change their password.
+
 With `auth = "password"` the interface asks for the administrator password. After five wrong passwords in a minute,
 logins are paused for a while. A login lasts `session_hours` hours; restarting Feroxd logs everybody out.
 
@@ -26,10 +30,10 @@ the page; and a panel of tasks and logs at the bottom (the arrow at its right hi
 | Shares | The shares Samba serves. **Add** creates one on an existing folder, **Edit** changes who can use it, **Remove** stops sharing one that Feroxd created; the ones written in `smb.conf` are shown but not changed. When Samba has not been prepared yet, a button does it. See [shares.md](shares.md). |
 | Users | The users and groups that can be given access to shares: create them, change a password, put users in groups. See [users.md](users.md). |
 | Logs | What Feroxd recorded since it started, with a filter by level and by text. |
-| Settings | What the [configuration](configuration.md) says (to change it, edit the file and restart Feroxd), the Samba version and what Feroxd allows with it, the places Feroxd never alters, and the form to change the administrator password. |
+| Settings | What the [configuration](configuration.md) says (to change it, edit the file and restart Feroxd) and the Samba version and what Feroxd allows with it. |
+| My account | Who you are, what you may do, and the form to change your password (for the administrator: the password of the configuration). |
 
-Changing the password writes it in the configuration file and applies at once; the other browsers have to log in
-again.
+Changing a password applies at once; the other sessions of that person have to log in again.
 
 ## Security
 

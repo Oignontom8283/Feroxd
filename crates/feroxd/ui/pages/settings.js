@@ -4,7 +4,7 @@
 import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { panel, properties, field, button, toast, notice, pageBar } from "../components.js";
+import { panel, properties, notice, pageBar } from "../components.js";
 
 export async function load() {
   const [settings, samba] = await Promise.all([api.settings(), api.samba()]);
@@ -45,47 +45,6 @@ function sambaPanel(samba) {
   );
 }
 
-function passwordPanel(info) {
-  if (info.settings.auth === "none") return panel(t("settings.password.title"), h("p", { class: "muted" }, t("settings.password.none")));
-  const first = h("input", { id: "pw1", type: "password", autocomplete: "new-password" });
-  const second = h("input", { id: "pw2", type: "password", autocomplete: "new-password" });
-  const error = h("p", { class: "win-error", role: "alert" });
-  error.hidden = true;
-  const submit = button(t("settings.password.change"), { kind: "primary" });
-  const form = h(
-    "form",
-    {
-      class: "inline-form",
-      onsubmit: async (event) => {
-        event.preventDefault();
-        error.hidden = true;
-        if (first.value !== second.value) {
-          error.textContent = t("settings.password.differ");
-          error.hidden = false;
-          return;
-        }
-        submit.disabled = true;
-        try {
-          await api.changePassword(first.value);
-          first.value = "";
-          second.value = "";
-          toast(t("settings.password.changed"));
-        } catch (e) {
-          error.textContent = e.message;
-          error.hidden = false;
-        }
-        submit.disabled = false;
-      },
-    },
-    field("pw1", t("settings.password.new"), first, t("settings.password.help")),
-    field("pw2", t("settings.password.repeat"), second),
-    error,
-    h("div", { class: "form-actions" }, submit),
-  );
-  submit.type = "submit";
-  return panel(t("settings.password.title"), form);
-}
-
 export function render(data) {
   const root = h("div", { class: "page" }, pageBar(t("settings.title")));
   if (data.samba.status.support === "refused" || data.samba.status.support === "unknown") {
@@ -95,7 +54,7 @@ export function render(data) {
     h(
       "div",
       { class: "cols" },
-      h("div", { class: "col" }, configPanel(data.settings, data.settings.version), passwordPanel(data.settings)),
+      h("div", { class: "col" }, configPanel(data.settings, data.settings.version)),
       h("div", { class: "col" }, sambaPanel(data.samba)),
     ),
   );

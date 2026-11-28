@@ -8,10 +8,12 @@ mod cli;
 mod config;
 mod fsutil;
 mod machine;
+mod permissions;
 mod prompt;
 mod samba;
 mod serve;
 mod ui;
+mod webusers;
 
 use std::process::ExitCode;
 

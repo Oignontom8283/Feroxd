@@ -41,13 +41,16 @@ async function request(method, url, body) {
 
 export const api = {
   health: () => request("GET", "/api/health"),
-  login: (password) => request("POST", "/api/login", { password }),
+  login: (username, password) => request("POST", "/api/login", { username, password }),
+  me: () => request("GET", "/api/me"),
+  permissions: () => request("GET", "/api/permissions"),
+  changeOwnPassword: (current, password) => request("POST", "/api/me/password", { current, password }),
+  setUserPermissions: (name, permissions) => request("PUT", `/api/users/${encodeURIComponent(name)}/permissions`, { permissions }),
   logout: () => request("POST", "/api/logout"),
   summary: () => request("GET", "/api/summary"),
   journal: (limit = 200) => request("GET", `/api/journal?limit=${limit}`),
   tasks: () => request("GET", "/api/tasks"),
   settings: () => request("GET", "/api/settings"),
-  changePassword: (password) => request("POST", "/api/settings/password", { password }),
   accounts: () => request("GET", "/api/accounts"),
   addUser: (body) => request("POST", "/api/users", body),
   setUserPassword: (name, password, confirm) =>

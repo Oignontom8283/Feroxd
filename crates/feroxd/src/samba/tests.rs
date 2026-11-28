@@ -44,6 +44,7 @@ fn photos() -> NewShare {
         read_only: false,
         guest_ok: false,
         valid_users: vec!["maman".to_owned(), "@family".to_owned()],
+        everyone: false,
     }
 }
 
@@ -596,6 +597,7 @@ fn a_share_can_be_changed_in_place() {
         .unwrap();
 
     let changes = ShareChanges {
+        everyone: None,
         comment: Some(String::new()),
         read_only: Some(true),
         guest_ok: Some(true),
@@ -710,4 +712,161 @@ fn a_change_that_samba_refuses_is_rolled_back_too() {
         fs::read_to_string(include_in(s.dir.path())).unwrap(),
         before
     );
+}
+
+fn only(samba: &Samba<'_>, name: &str) -> Share {
+    samba
+        .shares()
+        .unwrap()
+        .into_iter()
+        .find(|s| s.name == name)
+        .unwrap()
+}
+
+#[test]
+fn a_new_share_is_open_to_nobody_until_somebody_is_named() {
+    let s = setup("4.17.12");
+    let samba = s.samba();
+    samba.enable(false).unwrap();
+    let nobody = NewShare {
+        name: "Photos".to_owned(),
+        ..NewShare::default()
+    };
+    samba
+        .add_share(&allowed("/srv/photos"), &nobody, false)
+        .unwrap();
+    let share = only(&samba, "Photos");
+    assert!(
+        !share.available && !share.everyone && share.valid_users.is_empty(),
+        "{share:?}"
+    );
+    let text = fs::read_to_string(include_in(s.dir.path())).unwrap();
+    assert!(
+        text.contains("available = no") && !text.contains("valid users"),
+        "{text}"
+    );
+    // the other shares are not affected
+    assert!(only(&samba, "Public").everyone);
+}
+
+#[test]
+fn a_share_can_be_open_to_everybody() {
+    let s = setup("4.17.12");
+    let samba = s.samba();
+    samba.enable(false).unwrap();
+    let all = NewShare {
+        name: "Photos".to_owned(),
+        everyone: true,
+        ..NewShare::default()
+    };
+    samba
+        .add_share(&allowed("/srv/photos"), &all, false)
+        .unwrap();
+    let share = only(&samba, "Photos");
+    assert!(share.everyone && share.available && share.valid_users.is_empty());
+    let text = fs::read_to_string(include_in(s.dir.path())).unwrap();
+    assert!(
+        !text.contains("available") && !text.contains("valid users"),
+        "{text}"
+    );
+}
+
+#[test]
+fn everybody_and_some_users_at_the_same_time_is_refused() {
+    let s = setup("4.17.12");
+    let samba = s.samba();
+    samba.enable(false).unwrap();
+    let both = NewShare {
+        everyone: true,
+        valid_users: vec!["anna".to_owned()],
+        ..photos()
+    };
+    assert_eq!(
+        samba
+            .add_share(&allowed("/srv/photos"), &both, false)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+    samba
+        .add_share(&allowed("/srv/photos"), &photos(), false)
+        .unwrap();
+    let change = ShareChanges {
+        everyone: Some(true),
+        valid_users: Some(vec!["anna".to_owned()]),
+        ..ShareChanges::default()
+    };
+    assert_eq!(
+        samba
+            .update_share("Photos", &change, false)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Invalid
+    );
+}
+
+#[test]
+fn the_access_of_a_share_moves_between_nobody_everybody_and_some_users() {
+    let s = setup("4.17.12");
+    let samba = s.samba();
+    samba.enable(false).unwrap();
+    samba
+        .add_share(&allowed("/srv/photos"), &photos(), false)
+        .unwrap();
+    let share = only(&samba, "Photos");
+    assert!(share.available && !share.everyone);
+    assert_eq!(share.valid_users, vec!["maman", "@family"]);
+
+    // to everybody: the users go away
+    let everybody = ShareChanges {
+        everyone: Some(true),
+        ..ShareChanges::default()
+    };
+    samba.update_share("Photos", &everybody, false).unwrap();
+    let share = only(&samba, "Photos");
+    assert!(share.everyone && share.valid_users.is_empty());
+
+    // to some users again
+    let some = ShareChanges {
+        valid_users: Some(vec!["paul".to_owned()]),
+        everyone: Some(false),
+        ..ShareChanges::default()
+    };
+    samba.update_share("Photos", &some, false).unwrap();
+    let share = only(&samba, "Photos");
+    assert!(!share.everyone && share.available && share.valid_users == vec!["paul"]);
+
+    // to nobody: the share is not served
+    let nobody = ShareChanges {
+        valid_users: Some(vec![]),
+        everyone: Some(false),
+        ..ShareChanges::default()
+    };
+    samba.update_share("Photos", &nobody, false).unwrap();
+    let share = only(&samba, "Photos");
+    assert!(!share.available && !share.everyone && share.valid_users.is_empty());
+    let text = fs::read_to_string(include_in(s.dir.path())).unwrap();
+    assert!(
+        text.contains("available = no") && !text.contains("valid users"),
+        "{text}"
+    );
+
+    // naming a user alone is enough to serve it again
+    let back = ShareChanges {
+        valid_users: Some(vec!["maman".to_owned()]),
+        ..ShareChanges::default()
+    };
+    samba.update_share("Photos", &back, false).unwrap();
+    assert!(only(&samba, "Photos").available);
+    let text = fs::read_to_string(include_in(s.dir.path())).unwrap();
+    assert!(!text.contains("available"), "{text}");
+}
+
+#[test]
+fn a_share_of_smb_conf_that_is_not_available_is_read_as_such() {
+    let sections = parse_conf("[Old]\n\tpath = /srv/old\n\tavailable = no\n[Open]\n\tpath = /srv/open\n[Some]\n\tpath = /srv/some\n\tvalid users = anna\n").unwrap();
+    let shares: Vec<Share> = sections.iter().filter_map(|s| share_of(s, false)).collect();
+    assert!(!shares[0].available && !shares[0].everyone);
+    assert!(shares[1].available && shares[1].everyone);
+    assert!(shares[2].available && !shares[2].everyone);
 }
