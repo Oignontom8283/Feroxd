@@ -7,6 +7,7 @@ mod auth;
 mod cli;
 mod config;
 mod fsutil;
+mod limits;
 mod machine;
 mod metrics;
 mod permissions;

@@ -30,5 +30,6 @@ rustix = { version = "1", default-features = false, features = ["std", "termios"
 [dev-dependencies]
 feroxd-sys = { path = "../feroxd-sys", features = ["testing"] }
 tempfile = "3"
+tokio = { version = "1", features = ["io-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 http-body-util = "0.1"
