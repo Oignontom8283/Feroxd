@@ -1,0 +1,57 @@
+# Users and groups
+
+## How Samba sees users
+
+To use a share, somebody needs two things:
+
+- a **Linux account** on the NAS, because the files they create belong to it;
+- a **Samba password**, which Samba keeps itself. It is separate from the Linux password: knowing one says nothing
+  about the other.
+
+Groups are ordinary Linux groups; a share given to `@family` is open to the members of the group `family`.
+
+## What Feroxd creates
+
+A user made by Feroxd is a Linux account that **cannot log in** (no shell, no home folder) with a Samba password. It
+exists only to open shares.
+
+Feroxd only ever creates, changes or deletes the users and groups it created. It recognises them by their numbers
+(20000 to 29999), so the accounts of the system, and the ones you made by hand, are never touched. A share can still
+name any other account of the machine by its name (`--user maman`), but Feroxd does not manage it.
+
+## Commands
+
+```
+feroxd user add anna                      # asks for the password (twice, not shown)
+feroxd user add paul --group family       # and puts the user in a group
+feroxd user passwd anna
+feroxd user remove anna
+feroxd user list
+
+feroxd group add family
+feroxd group join family anna
+feroxd group leave family anna
+feroxd group remove family
+feroxd group list
+```
+
+In a script, the password is read on the standard input: `echo 'a long password' | feroxd user add anna`. It is never
+put in an argument, where every user of the machine could read it.
+
+Names are lowercase letters, digits, `-` and `_`, and start with a letter. Passwords have at least 8 characters.
+
+Removing a user deletes its Samba password and its account, **not its files**. A user or a group that a share still
+names cannot be removed: change the share first.
+
+## Who can use a share
+
+```
+feroxd share add Photos /srv/photos --user anna --user @family
+feroxd share set Photos --user anna            # only anna
+feroxd share set Photos --user anna --user @family
+feroxd share set Photos --all-users            # every Samba user
+feroxd share set Photos --read-only --no-guest
+```
+
+Without `--user`, every user who has a Samba password may use the share. The web interface does the same with tick
+boxes (Shares, then Edit). See [shares.md](shares.md).

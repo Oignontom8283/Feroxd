@@ -8,6 +8,7 @@ import { grid, button } from "./components.js";
 import * as home from "./pages/home.js";
 import * as disks from "./pages/disks.js";
 import * as shares from "./pages/shares.js";
+import * as users from "./pages/users.js";
 import * as journal from "./pages/journal.js";
 import * as settings from "./pages/settings.js";
 
@@ -18,6 +19,7 @@ const ROUTES = {
   "/": { label: "nav.home", icon: "home", load: api.summary, render: home.render, refresh: 10000 },
   "/disks": { label: "nav.disks", icon: "disk", load: api.summary, render: disks.render, refresh: 0 },
   "/shares": { label: "nav.shares", icon: "folder", load: shares.load, render: shares.render, refresh: 0 },
+  "/users": { label: "nav.users", icon: "users", load: users.load, render: users.render, refresh: 0 },
   "/journal": { label: "nav.journal", icon: "list", load: journal.load, render: journal.render, refresh: 0 },
   "/settings": { label: "nav.settings", icon: "gear", load: settings.load, render: settings.render, refresh: 0 },
 };

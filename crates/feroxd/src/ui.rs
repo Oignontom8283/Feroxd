@@ -38,6 +38,7 @@ const ASSETS: &[Asset] = &[
     asset!("/pages/journal.js", JS, "pages/journal.js"),
     asset!("/pages/settings.js", JS, "pages/settings.js"),
     asset!("/pages/shares.js", JS, "pages/shares.js"),
+    asset!("/pages/users.js", JS, "pages/users.js"),
 ];
 
 /// Answers every request that is not an API call: the file asked for, or "not found".

@@ -48,6 +48,18 @@ export const api = {
   tasks: () => request("GET", "/api/tasks"),
   settings: () => request("GET", "/api/settings"),
   changePassword: (password) => request("POST", "/api/settings/password", { password }),
+  accounts: () => request("GET", "/api/accounts"),
+  addUser: (body) => request("POST", "/api/users", body),
+  setUserPassword: (name, password, confirm) =>
+    request("POST", `/api/users/${encodeURIComponent(name)}/password`, { password, confirm }),
+  removeUser: (name, confirm) => request("DELETE", `/api/users/${encodeURIComponent(name)}?confirm=${confirm ? "true" : "false"}`),
+  addGroup: (name, confirm) => request("POST", "/api/groups", { name, confirm }),
+  removeGroup: (name, confirm) => request("DELETE", `/api/groups/${encodeURIComponent(name)}?confirm=${confirm ? "true" : "false"}`),
+  addMember: (group, user, confirm) =>
+    request("PUT", `/api/groups/${encodeURIComponent(group)}/members/${encodeURIComponent(user)}?confirm=${confirm ? "true" : "false"}`),
+  removeMember: (group, user, confirm) =>
+    request("DELETE", `/api/groups/${encodeURIComponent(group)}/members/${encodeURIComponent(user)}?confirm=${confirm ? "true" : "false"}`),
+  updateShare: (name, changes) => request("PATCH", `/api/shares/${encodeURIComponent(name)}`, changes),
   samba: () => request("GET", "/api/samba"),
   enableSamba: (confirm) => request("POST", `/api/samba/enable?confirm=${confirm ? "true" : "false"}`),
   addShare: (share) => request("POST", "/api/shares", share),

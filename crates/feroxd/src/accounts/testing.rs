@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 //! A pretend system for the tests: `/etc/passwd`, `/etc/group` and a Samba password list in a folder, and the
 //! tools that change them (`useradd`, `groupadd`, `gpasswd`, `userdel`, `groupdel`, `smbpasswd`, `pdbedit`).
 

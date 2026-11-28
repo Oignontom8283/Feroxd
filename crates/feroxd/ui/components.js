@@ -125,6 +125,43 @@ export function checkbox(id, label, checked = false) {
 }
 
 /**
+ * Who may use a share: a tick for each user and group Feroxd manages, and a free text for the other names
+ * (accounts Feroxd did not create). `selected` is the list of names now allowed (groups as @name).
+ * Returns {node, value()}: the node to show and the list of names chosen.
+ */
+export function accessPicker(accounts, selected, labels) {
+  const known = new Set();
+  const items = [];
+  const add = (name, text) => {
+    known.add(name);
+    const input = h("input", { type: "checkbox", id: `acc-${items.length}` });
+    input.checked = selected.includes(name);
+    items.push({ name, input });
+    return h("div", { class: "check" }, input, h("label", { for: `acc-${items.length - 1}` }, text));
+  };
+  const rows = [
+    ...((accounts && accounts.users) || []).map((u) => add(u.name, u.name)),
+    ...((accounts && accounts.groups) || []).map((g) => add(`@${g.name}`, `@${g.name}`)),
+  ];
+  const others = selected.filter((n) => !known.has(n));
+  const extra = h("input", { id: "acc-other", type: "text", autocomplete: "off", "aria-describedby": "acc-other-help" });
+  extra.value = others.join(" ");
+  const node = h(
+    "div",
+    { class: "access" },
+    rows.length ? h("div", { class: "access-list" }, rows) : null,
+    h("p", { class: "help" }, labels.help),
+    h("label", { for: "acc-other", class: "access-other" }, labels.other),
+    extra,
+    h("p", { class: "help", id: "acc-other-help" }, labels.otherHelp),
+  );
+  return {
+    node,
+    value: () => [...items.filter((i) => i.input.checked).map((i) => i.name), ...extra.value.split(/[\s,]+/).filter(Boolean)],
+  };
+}
+
+/**
  * Opens a window. `actions` are buttons: {label, kind: "primary"|"danger"|"", run: async () => void}.
  * If run throws, the message is shown in the window and it stays open; otherwise it closes.
  */

@@ -328,7 +328,7 @@ impl<'a> Accounts<'a> {
             .map(|shares| {
                 shares
                     .into_iter()
-                    .filter(|s| s.valid_users.iter().any(|u| *u == wanted))
+                    .filter(|s| s.valid_users.contains(&wanted))
                     .map(|s| s.name)
                     .collect()
             })
