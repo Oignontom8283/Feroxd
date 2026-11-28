@@ -313,6 +313,11 @@ impl FromRequestParts<Shared> for Authed {
         let token =
             cookie_value(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
         match state.sessions.user_of(&token) {
+            // a user taken out of the file (by the command line, say) is logged out at their next request
+            Some(user) if user != ADMIN && !matches!(state.webusers.get(&user), Ok(Some(_))) => {
+                state.sessions.revoke(&token);
+                Err(ApiError::unauthorized())
+            }
             Some(user) => Ok(Self { token, user }),
             None => Err(ApiError::unauthorized()),
         }

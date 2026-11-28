@@ -1496,3 +1496,20 @@ async fn without_a_login_everybody_is_the_administrator() {
     );
     assert_eq!(me["permissions"], serde_json::json!(["*"]));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_user_taken_out_of_the_file_by_another_program_is_logged_out() {
+    let (app, dir, _admin, anna) = app_with_anna().await;
+    assert_eq!(
+        send(&app, get("/api/me", Some(&anna))).await.0,
+        StatusCode::OK
+    );
+    // the command line edits the file behind the back of the running service
+    crate::webusers::WebUsers::new(dir.path().join("users.toml"))
+        .remove("anna")
+        .unwrap();
+    assert_eq!(
+        send(&app, get("/api/me", Some(&anna))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
