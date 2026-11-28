@@ -243,6 +243,18 @@ pub fn collect_summary(
         note("volumes", problem);
     }
 
+    // devices used as swap space: nothing mounted shows it, and wiping one under a running system is a disaster
+    let swap: Vec<String> = src
+        .read("/proc/swaps")
+        .map(|t| {
+            t.lines()
+                .skip(1)
+                .filter_map(|l| l.split_whitespace().next())
+                .filter_map(|d| d.strip_prefix("/dev/"))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut disks = Vec::new();
     match blockdev::list_devices(src) {
         Ok(devices) => {
@@ -270,8 +282,10 @@ pub fn collect_summary(
                 for p in &d.partitions {
                     let at = mounted(p.dev);
                     let mut reasons = guard.reasons_for(&p.name);
-                    reasons.extend(at.iter().map(|m| format!("mounted at {m}")));
                     reasons.extend(p.holders.iter().map(|h| format!("used by {h}")));
+                    if swap.contains(&p.name) {
+                        reasons.push("used as swap space".to_owned());
+                    }
                     if !mounts_known {
                         reasons.push(unreadable.to_owned());
                     }
@@ -290,8 +304,10 @@ pub fn collect_summary(
                         protected_reasons: reasons,
                     });
                 }
-                disk_reasons.extend(own.iter().map(|m| format!("mounted at {m}")));
                 disk_reasons.extend(d.holders.iter().map(|h| format!("used by {h}")));
+                if swap.contains(&d.name) {
+                    disk_reasons.push("used as swap space".to_owned());
+                }
                 if !mounts_known {
                     disk_reasons.push(unreadable.to_owned());
                 }
@@ -301,12 +317,7 @@ pub fn collect_summary(
                     .iter()
                     .map(|p| (p.start_sector, p.size_sectors))
                     .collect();
-                let (free_regions, add_partition_blocked) = if d.kind != Kind::Disk {
-                    (
-                        Vec::new(),
-                        Some("only disks are partitioned here".to_owned()),
-                    )
-                } else if !mounts_known {
+                let (free_regions, add_partition_blocked) = if !mounts_known {
                     (Vec::new(), Some(unreadable.to_owned()))
                 } else if !own.is_empty() || !d.holders.is_empty() {
                     (

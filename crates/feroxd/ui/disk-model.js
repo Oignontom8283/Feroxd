@@ -115,6 +115,9 @@ export function diskRows(summary, volumes = []) {
   for (const disk of summary.disks.filter((d) => d.kind === "raid")) {
     const array = arrayOf(summary, disk.name);
     const fs = fsOf(summary, disk.name);
+    // an array that carries partitions, or nothing at all, is drawn like a disk: its room can be used
+    const hasFileSystem = Boolean(fs) || disk.mounted_at.length > 0 || disk.held_by.length > 0;
+    const asDisk = disk.partitions.length > 0 || (!hasFileSystem && !isSystem(disk));
     rows.push({
       id: `a:${disk.name}`,
       kind: "array",
@@ -123,7 +126,9 @@ export function diskRows(summary, volumes = []) {
       item: disk,
       array,
       members: array ? array.members.map((m) => m.device) : [],
-      blocks: [
+      blocks: asDisk
+        ? blocksOfDisk(disk, summary)
+        : [
         {
           id: `a:${disk.name}`,
           type: "array",
@@ -237,8 +242,17 @@ export function actionsFor(summary, selection, volumes = []) {
 
   const { row, block } = found[0];
   if (!block) {
-    // a disk as a whole: what is done to it is done to its blocks, or to a blank disk
-    return raidPossible && row.kind === "disk" && row.item.free_regions.length ? [ok("createRaid")] : [];
+    if (row.kind === "array") {
+      const d = row.item;
+      const why = firstReason(d);
+      return [
+        d.protected ? no("addToRaid", why) : ok("addToRaid"),
+        d.protected ? no("dissolveRaid", why) : ok("dissolveRaid"),
+        d.protected ? no("stopRaid", why) : ok("stopRaid"),
+      ];
+    }
+    // a disk as a whole: what is done to it is done to its blocks
+    return raidPossible && row.item.free_regions.length ? [ok("createRaid")] : [];
   }
   const protectedReason = block.item ? firstReason(block.item) : "";
   const list = [];
@@ -260,7 +274,7 @@ export function actionsFor(summary, selection, volumes = []) {
       const blocked = p.protected || p.held_by.length;
       const why = firstReason(p);
       list.push(blocked ? no("newVolume", why) : block.volume ? no("newVolume", "has-volume") : ok("newVolume"));
-      list.push(blocked ? no("format", why) : block.volume ? no("format", "has-volume") : ok("format"));
+      list.push(blocked ? no("format", why) : ok("format"));
       list.push(blocked ? no("deletePartition", why) : ok("deletePartition"));
       list.push(blocked ? no("addToRaid", why) : arraysExist ? ok("addToRaid") : no("addToRaid", "no-array"));
       if (block.volume) list.push(ok("removeVolume"));
@@ -269,7 +283,8 @@ export function actionsFor(summary, selection, volumes = []) {
     case "array": {
       const d = block.item;
       list.push(d.protected ? no("newVolume", firstReason(d)) : block.fs ? no("newVolume", "has-fs") : ok("newVolume"));
-      list.push(d.protected ? no("format", firstReason(d)) : block.volume ? no("format", "has-volume") : ok("format"));
+      list.push(d.protected ? no("format", firstReason(d)) : ok("format"));
+      list.push(d.protected ? no("prepareDisk", firstReason(d)) : ok("prepareDisk"));
       list.push(ok("addToRaid"));
       list.push(d.protected ? no("dissolveRaid", firstReason(d)) : ok("dissolveRaid"));
       list.push(d.protected ? no("stopRaid", firstReason(d)) : ok("stopRaid"));

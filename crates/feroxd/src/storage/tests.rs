@@ -101,13 +101,20 @@ fn only_what_nothing_uses_is_free() {
         ("sda", "in use"),
         ("sda1", "used by md0"),
         ("sdb1", "used by md0"),
-        ("sde1", "mounted at /mnt/usb"),
-        ("sde", "in use"),
     ] {
         let e = free_device(&s, busy).unwrap_err();
         assert_eq!(e.kind, ErrorKind::Forbidden, "{busy}");
         assert!(e.message.contains(why), "{busy}: {e}");
     }
+    // a mount alone protects nothing: the device is free, and what is mounted is unmounted first
+    assert_eq!(
+        free_device(&s, "sde1").unwrap().mounted_at,
+        vec!["/mnt/usb".to_owned()]
+    );
+    assert_eq!(
+        free_device(&s, "sde").unwrap().mounted_at,
+        vec!["/mnt/usb".to_owned()]
+    );
     assert_eq!(
         free_device(&s, "sdz").unwrap_err().kind,
         ErrorKind::NotFound
@@ -162,6 +169,7 @@ fn bad_partition_requests_are_refused_before_any_tool_runs() {
         name: "sdc1".to_owned(),
         whole_disk: false,
         size_bytes: 1 << 30,
+        mounted_at: Vec::new(),
     };
     assert_eq!(
         st.partition(&a_partition, &[rest], &t).unwrap_err().kind,
@@ -674,13 +682,15 @@ fn a_partition_that_does_not_fit_or_a_failed_backup_changes_nothing() {
 #[test]
 fn a_partition_in_use_cannot_be_deleted_and_a_free_one_is_deleted_alone() {
     let summary = summary();
-    for name in ["sda1", "sde1"] {
-        assert_eq!(
-            free_partition(&summary, name).unwrap_err().kind,
-            ErrorKind::Forbidden,
-            "{name}"
-        );
-    }
+    assert_eq!(
+        free_partition(&summary, "sda1").unwrap_err().kind,
+        ErrorKind::Forbidden,
+        "a member of the array of the system"
+    );
+    assert!(
+        free_partition(&summary, "sde1").is_ok(),
+        "a mount only has to be released"
+    );
     assert_eq!(
         free_partition(&summary, "sdc").unwrap_err().kind,
         ErrorKind::Invalid,
@@ -817,5 +827,60 @@ fn a_full_mbr_table_is_refused_with_a_clear_message_before_anything_is_changed()
             .all(|c| !c.starts_with("sfdisk --append")),
         "{:?}",
         runner.calls()
+    );
+}
+
+#[test]
+fn what_is_mounted_is_unmounted_before_it_is_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = tools();
+    let (_r, t) = task();
+    // a mount somebody wrote by hand: unmounted, its line left alone
+    std::fs::write(
+        dir.path().join("fstab"),
+        "# system
+/dev/sde1 /mnt/usb vfat defaults 0 0
+",
+    )
+    .unwrap();
+    storage(&runner, dir.path())
+        .format(&free("sde1"), "usb", &t)
+        .unwrap();
+    let calls = runner.calls();
+    let umount = calls.iter().position(|c| c == "umount /mnt/usb").unwrap();
+    let mkfs = calls
+        .iter()
+        .position(|c| c.starts_with("mkfs.ext4 -F"))
+        .unwrap();
+    assert!(umount < mkfs, "{calls:?}");
+    assert!(
+        std::fs::read_to_string(dir.path().join("fstab"))
+            .unwrap()
+            .contains("/dev/sde1 /mnt/usb")
+    );
+}
+
+#[test]
+fn a_volume_of_feroxd_is_removed_when_its_device_is_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = tools();
+    let (_r, t) = task();
+    std::fs::write(
+        dir.path().join("fstab"),
+        "# system
+# feroxd:volume usb
+UUID=aaaa-bbbb /mnt/usb ext4 defaults,nofail 0 2
+",
+    )
+    .unwrap();
+    storage(&runner, dir.path())
+        .format(&free("sde1"), "", &t)
+        .unwrap();
+    assert!(runner.calls().iter().any(|c| c == "umount /mnt/usb"));
+    assert!(
+        !std::fs::read_to_string(dir.path().join("fstab"))
+            .unwrap()
+            .contains("feroxd:volume"),
+        "the line of the volume is gone"
     );
 }

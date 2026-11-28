@@ -3,9 +3,12 @@
 Feroxd can partition and format disks, build RAID arrays and create volumes. All of it destroys what is on the disks
 it is given, so it is guarded in several ways:
 
-- Only a **free** disk or partition is accepted: nothing mounted from it, nothing running on it, not part of a RAID
-  array, and not the disk of the system. `feroxd disks` shows the others as `PROTECTED`, with the reasons. This is
-  checked again by the server, whatever the interface or the command line says.
+- Only what carries the system or Feroxd is protected: the partition or array the running system lives on, the one that
+  holds the Feroxd program, its configuration, its state or its journal, a partition that is part of a RAID array
+  (stop or undo the array first), and swap space. `feroxd disks` shows them as `PROTECTED`, with the reasons. Everything
+  else can be changed, **including what is mounted**: it is unmounted first (a volume of Feroxd is removed from the
+  list; a mount you wrote in `/etc/fstab` yourself is only unmounted and its line stays). This is checked again by the
+  server, whatever the interface or the command line says.
 - You must **type the name** of what is erased (`--confirm sdc` on the command line, a text box in the interface).
 - The tools that do the work (`sfdisk`, `mdadm`, `mkfs.ext4`, `blkid`) must be installed, and in a version Feroxd has
   been tested with. Otherwise it refuses and says which one is missing.
@@ -73,6 +76,13 @@ feroxd volume remove data
 `/etc/fstab` (by UUID, with `nofail` so a missing disk never stops the machine from starting) and mounts it.
 `volume remove` unmounts it and deletes that line only: the data stays on the disk. A volume that is in use cannot be
 removed, and an array that holds a volume cannot be stopped.
+
+## Arrays are disks too
+
+A RAID array can carry partitions like a disk: `feroxd disk partition md1 --part 200 --part rest --confirm md1` gives it a
+partition table (what was on it, a mounted file system included, is erased), and `disk add-partition`, `disk
+delete-partition` and `volume create md1p1 ...` work on its partitions. The Disks page draws such an array as a disk of
+its own, with its room.
 
 ## From the web interface
 

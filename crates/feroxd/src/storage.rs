@@ -56,6 +56,8 @@ pub struct Free {
     name: String,
     whole_disk: bool,
     size_bytes: u64,
+    /// Where it (or, for a disk, one of its partitions) is mounted: it is unmounted before anything is changed.
+    mounted_at: Vec<String>,
 }
 
 impl Free {
@@ -182,11 +184,14 @@ pub fn free_device(summary: &Summary, name: &str) -> Result<Free, StorageError> 
     }
     let find = |disk: &DiskDto| -> Option<Result<Free, StorageError>> {
         if disk.name == name {
+            let mut mounts = disk.mounted_at.clone();
+            mounts.extend(disk.partitions.iter().flat_map(|p| p.mounted_at.clone()));
             return Some(refuse_or_free(
                 &disk.protected_reasons,
                 name,
                 true,
                 disk.size_bytes,
+                mounts,
             ));
         }
         disk.partitions.iter().find(|p| p.name == name).map(|p| {
@@ -195,6 +200,7 @@ pub fn free_device(summary: &Summary, name: &str) -> Result<Free, StorageError> 
                 name,
                 false,
                 p.size_sectors.saturating_mul(512),
+                p.mounted_at.clone(),
             )
         })
     };
@@ -211,12 +217,14 @@ fn refuse_or_free(
     name: &str,
     whole_disk: bool,
     size_bytes: u64,
+    mounted_at: Vec<String>,
 ) -> Result<Free, StorageError> {
     if reasons.is_empty() {
         Ok(Free {
             name: name.to_owned(),
             whole_disk,
             size_bytes,
+            mounted_at,
         })
     } else {
         Err(StorageError::new(
@@ -391,6 +399,34 @@ impl<'a> Storage<'a> {
         }
     }
 
+    /// Unmounts what is mounted from a device that is about to be changed. A volume of Feroxd is forgotten (its line in
+    /// the list of file systems goes); a mount somebody wrote by hand is only unmounted, and its line stays.
+    fn release(&self, device: &Free, task: &TaskHandle) -> Result<(), StorageError> {
+        for place in &device.mounted_at {
+            let volumes = self.volumes().unwrap_or_default();
+            if let Some((name, _, _)) = volumes.iter().find(|(_, _, mount)| mount == place) {
+                task.log(&format!(
+                    "{} is mounted at {place}: the volume {name} is removed first",
+                    device.name
+                ));
+                self.volume_remove(name, task)?;
+            } else {
+                task.log(&format!(
+                    "{} is mounted at {place}: it is unmounted first",
+                    device.name
+                ));
+                self.run(task, "umount", &[place], None)?;
+                if std::fs::read_to_string(&self.fstab).is_ok_and(|t| t.contains(place.as_str())) {
+                    task.log(&format!(
+                        "{place} is listed in {} by hand: that line is left as it is",
+                        self.fstab.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn run(
         &self,
         task: &TaskHandle,
@@ -456,6 +492,7 @@ impl<'a> Storage<'a> {
             ));
         }
         self.require_tool("sfdisk", "sfdisk", &["--version"])?;
+        self.release(disk, task)?;
         let mut script = String::from("label: gpt\n");
         for spec in specs {
             match spec.size_mib {
@@ -704,6 +741,7 @@ impl<'a> Storage<'a> {
         task: &TaskHandle,
     ) -> Result<(), StorageError> {
         self.require_tool("sfdisk", "sfdisk", &["--version"])?;
+        self.release(&partition.free, task)?;
         let disk = partition.disk.clone();
         let path = format!("/dev/{disk}");
         let number = partition.number.to_string();
@@ -747,6 +785,7 @@ impl<'a> Storage<'a> {
             ));
         }
         self.require_tool("mke2fs", "mkfs.ext4", &["-V"])?;
+        self.release(device, task)?;
         let path = device.path();
         let mut args = vec!["-F", "-q"];
         if !label.is_empty() {
@@ -778,6 +817,9 @@ impl<'a> Storage<'a> {
             ));
         }
         self.require_tool("mdadm", "mdadm", &["--version"])?;
+        for member in members {
+            self.release(member, task)?;
+        }
         let device = format!("/dev/{array}");
         let count = members.len().to_string();
         let level_arg = format!("--level={level}");
@@ -812,6 +854,7 @@ impl<'a> Storage<'a> {
             ));
         }
         self.require_tool("mdadm", "mdadm", &["--version"])?;
+        self.release(device, task)?;
         self.run(
             task,
             "mdadm",
@@ -832,6 +875,7 @@ impl<'a> Storage<'a> {
             ));
         }
         self.require_tool("mdadm", "mdadm", &["--version"])?;
+        self.release(array, task)?;
         self.run(task, "mdadm", &["--stop", &array.path()], None)
     }
 

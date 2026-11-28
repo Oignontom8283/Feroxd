@@ -110,23 +110,25 @@ test("the label of a disk stands for the disk, and two labels can become an arra
   assert.deepEqual(actionsFor(m, ["d:vda"]).map((a) => a.id), ["createRaid"]);
 });
 
-test("the volumes of Feroxd can be removed, and a partition that holds one is not formatted", () => {
+test("the volumes of Feroxd can be removed, and a partition that holds one can still be changed: the volume is released", () => {
   const m = machine();
   m.disks.push(disk("vde", 1024, [part("vde1", 1, 2048, 1000 * MIB, { mounted_at: ["/srv/volumes/data"] })]));
   m.volumes.push({ mount_point: "/srv/volumes/data", source: "/dev/vde1", fs_type: "ext4", total_bytes: 900e6, used_bytes: 1e6, available_bytes: 800e6 });
   const feroxd = [{ name: "data", mount_point: "/srv/volumes/data", device: "UUID=x" }];
   const a = Object.fromEntries(actionsFor(m, ["p:vde1"], feroxd).map((x) => [x.id, x]));
   assert.equal(a.removeVolume.enabled, true);
-  assert.equal(a.format.enabled, false);
+  assert.equal(a.format.enabled, true);
+  assert.equal(a.deletePartition.enabled, true);
+  assert.equal(a.newVolume.enabled, false, "it already holds a volume");
 });
 
-test("a partition that is only mounted is not the system: it is in use, and can still not be changed", () => {
+test("a partition that is only mounted is not the system: it can be changed (it is unmounted first)", () => {
   const m = machine();
-  m.disks.push(disk("vde", 1024, [part("vde1", 1, 2048, 500 * MIB, { mounted_at: ["/srv/volumes/data"], protected: true, protected_reasons: ["mounted at /srv/volumes/data"] })]));
+  m.disks.push(disk("vde", 1024, [part("vde1", 1, 2048, 500 * MIB, { mounted_at: ["/srv/volumes/data"] })]));
   const block = findBlock(m, "p:vde1").block;
   assert.equal(block.state, "mounted");
   assert.equal(findBlock(m, "p:vda1").block.state, "member");
-  assert.equal(actionsFor(m, ["p:vde1"]).find((a) => a.id === "format").enabled, false);
+  assert.equal(actionsFor(m, ["p:vde1"]).find((a) => a.id === "format").enabled, true);
   assert.equal(diskRows(m)[0].blocks[0].state, "system", "the array that carries the system");
 });
 
@@ -138,4 +140,43 @@ test("an array whose level is not known does not break the page", () => {
   m.raids[0].members = [];
   assert.doesNotThrow(() => diskRows(m));
   assert.doesNotThrow(() => volumeRows(m));
+});
+
+test("an array that carries partitions is drawn like a disk, with its room", () => {
+  const m = machine();
+  m.disks.push(
+    disk("md1", 700, [part("md1p1", 1, 2048, 300 * MIB)], {
+      kind: "raid",
+      free_regions: [{ start_sector: 2048 + 300 * MIB, size_sectors: 390 * MIB }],
+    }),
+  );
+  m.raids.push({ name: "md1", level: "raid1", state: "clean", degraded: 0, members: [{ device: "vdc1" }, { device: "vdd1" }], activity: null });
+  const row = diskRows(m).find((r) => r.id === "a:md1");
+  assert.equal(row.kind, "array");
+  assert.deepEqual(row.blocks.map((b) => [b.type, b.name]), [["partition", "md1p1"], ["free", ""]]);
+  // the room in an array takes a volume like the room of a disk
+  const free = row.blocks[1];
+  assert.equal(actionsFor(m, [free.id]).find((a) => a.id === "newVolume").enabled, true);
+  // and the array itself, seen by its label, can be undone, stopped or extended
+  assert.deepEqual(actionsFor(m, ["a:md1"]).map((a) => [a.id, a.enabled]), [["addToRaid", true], ["dissolveRaid", true], ["stopRaid", true]]);
+});
+
+test("an array with nothing on it is a blank disk: it can be prepared and given a volume", () => {
+  const m = machine();
+  m.disks.push(disk("md1", 700, [], { kind: "raid", add_partition_blocked: "it has no partitions: prepare the whole disk instead" }));
+  m.raids.push({ name: "md1", level: "raid1", state: "clean", degraded: 0, members: [], activity: null });
+  const row = diskRows(m).find((r) => r.id === "a:md1");
+  assert.equal(row.blocks[0].type, "blank");
+  assert.equal(actionsFor(m, ["a:md1"]).length, 3);
+});
+
+test("an array with a file system can be prepared as a partitioned disk, which removes the file system", () => {
+  const m = machine();
+  m.disks.push(disk("md1", 700, [], { kind: "raid", mounted_at: ["/srv/volumes/data"] }));
+  m.raids.push({ name: "md1", level: "raid1", state: "clean", degraded: 0, members: [], activity: null });
+  m.volumes.push({ mount_point: "/srv/volumes/data", source: "/dev/md1", fs_type: "ext4", total_bytes: 600e6, used_bytes: 1e6, available_bytes: 500e6 });
+  const a = Object.fromEntries(actionsFor(m, ["a:md1"]).map((x) => [x.id, x]));
+  assert.equal(a.prepareDisk.enabled, true);
+  assert.equal(a.format.enabled, true);
+  assert.equal(a.dissolveRaid.enabled, true);
 });
