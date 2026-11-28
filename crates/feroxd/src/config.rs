@@ -8,7 +8,7 @@
 //! start on a configuration it cannot fully understand.
 
 use crate::auth::{self, Credentials, MIN_PASSWORD_LEN};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -253,6 +253,50 @@ impl Config {
                     ))
                 }
             }
+        }
+    }
+}
+
+/// What the configuration says, without the passwords, for the interface and the commands to show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Settings {
+    /// The configuration file.
+    pub config_file: String,
+    /// Where the interface listens.
+    pub bind: String,
+    /// `password` or `none`.
+    pub auth: &'static str,
+    /// How the password is written in the file (never the password itself).
+    pub password: &'static str,
+    /// How long a login lasts.
+    pub session_hours: u32,
+    /// Where the journal is kept.
+    pub log_dir: String,
+    /// Journal files older than this are deleted (0 = by size only).
+    pub log_retention_days: u32,
+    /// Size limit of the journal in megabytes (0 = by age only).
+    pub log_max_megabytes: u64,
+    /// Certificate for HTTPS, if one is set.
+    pub cert: Option<String>,
+    /// Key of the certificate.
+    pub cert_key: Option<String>,
+}
+
+impl Config {
+    /// The settings to show. The passwords are not part of them.
+    #[must_use]
+    pub fn settings(&self, path: &Path) -> Settings {
+        Settings {
+            config_file: path.display().to_string(),
+            bind: self.bind.clone(),
+            auth: self.auth.as_str(),
+            password: self.password_state(),
+            session_hours: self.session_hours,
+            log_dir: self.log_dir.display().to_string(),
+            log_retention_days: self.log_retention_days,
+            log_max_megabytes: self.log_max_megabytes,
+            cert: self.cert.as_ref().map(|p| p.display().to_string()),
+            cert_key: self.cert_key.as_ref().map(|p| p.display().to_string()),
         }
     }
 }

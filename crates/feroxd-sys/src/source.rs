@@ -19,6 +19,28 @@ pub trait Source {
     /// # Errors
     /// Any I/O error, including "not found".
     fn list(&self, path: &str) -> io::Result<Vec<String>>;
+
+    /// How much room a mounted file system has.
+    ///
+    /// # Errors
+    /// Any I/O error; sources that cannot tell answer "unsupported".
+    fn usage(&self, _path: &str) -> io::Result<FsUsage> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this source cannot tell the room left on a file system",
+        ))
+    }
+}
+
+/// The room on a file system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsUsage {
+    /// Size of the file system.
+    pub total_bytes: u64,
+    /// What files take, including what is reserved for the administrator.
+    pub used_bytes: u64,
+    /// What an ordinary user can still write.
+    pub available_bytes: u64,
 }
 
 /// The real file system, optionally under another root (used to read a copied tree).
@@ -68,6 +90,21 @@ impl Source for RealFs {
         names.sort();
         Ok(names)
     }
+
+    #[cfg(unix)]
+    fn usage(&self, path: &str) -> io::Result<FsUsage> {
+        let st = rustix::fs::statvfs(self.resolve(path))?;
+        let unit = if st.f_frsize == 0 {
+            st.f_bsize
+        } else {
+            st.f_frsize
+        };
+        Ok(FsUsage {
+            total_bytes: st.f_blocks.saturating_mul(unit),
+            used_bytes: st.f_blocks.saturating_sub(st.f_bfree).saturating_mul(unit),
+            available_bytes: st.f_bavail.saturating_mul(unit),
+        })
+    }
 }
 
 /// An in-memory tree for tests.
@@ -75,6 +112,7 @@ impl Source for RealFs {
 #[derive(Debug, Default, Clone)]
 pub struct FakeFs {
     files: std::collections::BTreeMap<String, String>,
+    usages: std::collections::BTreeMap<String, FsUsage>,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -82,6 +120,19 @@ impl FakeFs {
     /// Creates an empty tree.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Says how much room the file system mounted at `path` has.
+    pub fn with_usage(mut self, path: &str, total: u64, used: u64, available: u64) -> Self {
+        self.usages.insert(
+            path.to_owned(),
+            FsUsage {
+                total_bytes: total,
+                used_bytes: used,
+                available_bytes: available,
+            },
+        );
+        self
     }
 
     /// Adds a file (its parent directories exist implicitly).
@@ -115,6 +166,13 @@ impl Source for FakeFs {
         } else {
             Ok(names)
         }
+    }
+
+    fn usage(&self, path: &str) -> io::Result<FsUsage> {
+        self.usages
+            .get(path)
+            .copied()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_owned()))
     }
 }
 

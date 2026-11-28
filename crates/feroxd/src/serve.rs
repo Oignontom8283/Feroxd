@@ -92,6 +92,8 @@ pub fn run(config_path: &Path) -> ExitCode {
     let state = api::AppState::new(
         journal.clone(),
         credentials,
+        config.settings(config_path),
+        config_path.to_owned(),
         Arc::new(RealFs::new()),
         Arc::new(RealRunner::new()),
         Duration::from_secs(u64::from(config.session_hours) * 3600),

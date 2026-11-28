@@ -14,20 +14,21 @@ With `auth = "none"` there is no login screen. Only do that on a machine that no
 
 ## Layout
 
-The layout is that of a classic administration console: a header bar, the server and its disks as a tree on the left
-("Server View"), the pages of the server in a vertical menu next to the content, toolbars above the grids, and a
-panel of tasks and journal at the bottom.
+A header bar with the name of the NAS, a language button and the administrator menu; a navigation column at the left;
+the page; and a panel of tasks and logs at the bottom (the arrow at its right hides it).
 
 ## Pages
 
 | Page | What it shows and does |
 |---|---|
-| Summary | Host name, uptime, load, memory, the disks at a glance, the places Feroxd never alters, and anything Feroxd could not read. Refreshes by itself. |
-| Disks | Each disk as a bar of its partitions, with the free space between them. Select a disk or a partition to see its details and, when it is protected, why (the system lives on it, something is mounted from it, a RAID array uses it...). Changing disks is not available yet. |
-| Shares | The shares Samba serves. Shares created by Feroxd can be removed; the ones written in `smb.conf` are shown but not changed. **Add a share** creates one on an existing folder. When Samba has not been prepared yet, a button does it. See [shares.md](shares.md). |
-| Journal | What Feroxd recorded since it started, with a filter by level and by text. |
+| Home | The NAS at a glance: name, uptime, load, memory, how full each volume is, the disks, and anything Feroxd could not read. Refreshes by itself. |
+| Disks | A grid of the disks and their partitions with their usage, and for the selected one its layout as a bar of partitions (free space between them included) and its details. When it is protected, it says why (the system lives on it, something is mounted from it, a RAID array uses it...). Changing disks is not available yet. |
+| Shares | The shares Samba serves. **Add** creates one on an existing folder, **Remove** stops sharing one that Feroxd created; the ones written in `smb.conf` are shown but not changed. When Samba has not been prepared yet, a button does it. See [shares.md](shares.md). |
+| Logs | What Feroxd recorded since it started, with a filter by level and by text. |
+| Settings | What the [configuration](configuration.md) says (to change it, edit the file and restart Feroxd), the Samba version and what Feroxd allows with it, the places Feroxd never alters, and the form to change the administrator password. |
 
-The panel at the bottom lists the tasks and the journal and updates by itself. The arrow on its right hides it.
+Changing the password writes it in the configuration file and applies at once; the other browsers have to log in
+again.
 
 ## Security
 

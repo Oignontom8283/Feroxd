@@ -1,26 +1,28 @@
-// The interface: login window, frame (header, resource tree, node view with its menu, log panel) and routing.
+// The interface of the NAS: login window, frame (header bar, navigation, page, log panel) and routing.
 
 import { h, icon, clear } from "./dom.js";
 import { api, ApiError } from "./api.js";
 import { initLanguage, t, lang, setLanguage, otherLanguage } from "./i18n.js";
 import * as fmt from "./format.js";
 import { grid, button } from "./components.js";
-import * as dashboard from "./pages/dashboard.js";
+import * as home from "./pages/home.js";
 import * as disks from "./pages/disks.js";
 import * as shares from "./pages/shares.js";
 import * as journal from "./pages/journal.js";
+import * as settings from "./pages/settings.js";
 
 const root = document.getElementById("app");
 
 /** Pages: what to fetch, how to show it, and how often to refresh it by itself (ms, 0 = only on request). */
 const ROUTES = {
-  "/": { label: "nav.dashboard", icon: "dashboard", load: api.summary, render: dashboard.render, refresh: 10000 },
+  "/": { label: "nav.home", icon: "home", load: api.summary, render: home.render, refresh: 10000 },
   "/disks": { label: "nav.disks", icon: "disk", load: api.summary, render: disks.render, refresh: 0 },
   "/shares": { label: "nav.shares", icon: "folder", load: shares.load, render: shares.render, refresh: 0 },
   "/journal": { label: "nav.journal", icon: "list", load: journal.load, render: journal.render, refresh: 0 },
+  "/settings": { label: "nav.settings", icon: "gear", load: settings.load, render: settings.render, refresh: 0 },
 };
 
-const app = { health: null, hostname: "", disks: [], timers: [], logOpen: true, logTab: "tasks" };
+const app = { health: null, hostname: "", timers: [], logOpen: true, logTab: "tasks" };
 
 function stopTimers() {
   app.timers.forEach(clearInterval);
@@ -105,7 +107,7 @@ function showLogin(message = "") {
         }
       },
     },
-    h("header", {}, h("img", { src: "/logo.svg", alt: "", width: "22", height: "22" }), h("h1", {}, `Feroxd – ${t("login.title")}`)),
+    h("header", {}, h("img", { src: "/logo.svg", alt: "", width: "20", height: "20" }), h("h1", {}, `Feroxd – ${t("login.title")}`)),
     h(
       "div",
       { class: "win-body" },
@@ -123,7 +125,7 @@ function showLogin(message = "") {
 // ------------------------------------------------------------------------------------------------ frame
 
 function userMenu() {
-  if (app.health.auth !== "password") return h("span", { class: "muted" }, t("app.user"));
+  if (app.health.auth !== "password") return h("span", { class: "top-note" }, t("app.user"));
   const list = h("ul", { role: "menu" }, h("li", {}, h("button", { type: "button", role: "menuitem", onclick: logout }, icon("logout"), t("app.logout"))));
   list.hidden = true;
   const toggle = h("button", { type: "button", class: "btn", "aria-haspopup": "true", "aria-expanded": "false" }, icon("user"), t("app.user"), icon("chevron"));
@@ -158,27 +160,21 @@ function showApp() {
   const top = h(
     "header",
     { class: "top" },
-    h("a", { class: "brand", href: "#/" }, h("img", { src: "/logo.svg", alt: "", width: "26", height: "26" }), "Feroxd", h("small", {}, "NAS")),
+    h("a", { class: "brand", href: "#/" }, h("img", { src: "/logo.svg", alt: "", width: "24", height: "24" }), "Feroxd"),
+    h("span", { class: "top-host", id: "top-host" }, app.hostname),
     h("span", { class: "spacer" }),
     languageButton(),
     userMenu(),
   );
-  const tree = h("nav", { class: "tree", "aria-label": t("tree.title") }, h("header", {}, t("tree.title")), h("div", { class: "tree-body", id: "tree-body" }));
-  const menu = h(
+  const nav = h(
     "nav",
-    { class: "sidemenu", "aria-label": t("nav.server") },
-    h(
-      "ul",
-      {},
-      Object.entries(ROUTES).map(([path, route]) => h("li", {}, h("a", { href: `#${path}`, dataset: { path } }, icon(route.icon), t(route.label)))),
-    ),
+    { class: "nav", "aria-label": t("nav.server") },
+    h("ul", {}, Object.entries(ROUTES).map(([path, route]) => h("li", {}, h("a", { href: `#${path}`, dataset: { path } }, icon(route.icon), t(route.label))))),
   );
-  const bar = h("div", { class: "nodebar" }, h("h2", { id: "node-title" }, t("node.title", { name: app.hostname })));
   const view = h("main", { class: "view", id: "page", tabindex: "-1" });
   const log = h("section", { class: "log", id: "log", "aria-label": t("panel.tasks") });
-  clear(root).append(h("div", { class: "shell" }, top, tree, h("div", { class: "main" }, bar, menu, view), log));
+  clear(root).append(h("div", { class: "shell" }, top, nav, view, log));
   window.onhashchange = openRoute;
-  drawTree();
   drawLog(log);
   openRoute();
   refreshSummary();
@@ -187,37 +183,16 @@ function showApp() {
 
 async function refreshSummary() {
   try {
-    const summary = await api.summary();
-    remember(summary);
+    remember(await api.summary());
   } catch {
-    // the page shows its own errors; the tree just keeps what it had
+    // the page shows its own errors
   }
 }
 
 function remember(summary) {
   app.hostname = summary.hostname || "";
-  app.disks = summary.disks.map((d) => ({ name: d.name, protected: d.protected }));
-  const title = document.getElementById("node-title");
-  if (title) title.textContent = t("node.title", { name: app.hostname || t("app.unknown") });
-  drawTree();
-}
-
-/** The resource tree: the server, its node, and the disks of the node. */
-function drawTree() {
-  const body = document.getElementById("tree-body");
-  if (!body) return;
-  const path = currentRoute();
-  const item = (depth, iconName, label, href, extra, active = false) =>
-    h("li", {}, h("a", { href, class: active ? "active" : "", style: { "--depth": depth } }, icon(iconName), h("span", {}, label), extra));
-  clear(body).append(
-    h(
-      "ul",
-      {},
-      item(0, "server", t("tree.root"), "#/", null),
-      item(1, "server", app.hostname || t("app.unknown"), "#/", h("span", { class: "dot", "aria-hidden": "true" }), path === "/"),
-      ...app.disks.map((d) => item(2, "disk", d.name, "#/disks", d.protected ? h("span", { class: "lock" }, icon("lock", t("disks.protected"))) : null)),
-    ),
-  );
+  const host = document.getElementById("top-host");
+  if (host) host.textContent = app.hostname;
 }
 
 // -------------------------------------------------------------------------------------------------- pages
@@ -229,13 +204,12 @@ async function openRoute() {
   const route = ROUTES[path];
   const page = document.getElementById("page");
   if (!page) return;
-  document.querySelectorAll(".sidemenu a").forEach((a) => {
+  document.querySelectorAll(".nav a").forEach((a) => {
     const active = a.dataset.path === path;
     a.classList.toggle("active", active);
     if (active) a.setAttribute("aria-current", "page");
     else a.removeAttribute("aria-current");
   });
-  drawTree();
   const token = ++routeToken;
   const show = async (first) => {
     try {

@@ -4,7 +4,7 @@ import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
 import * as fmt from "../format.js";
-import { toolbar, button, grid } from "../components.js";
+import { pageBar, button, grid } from "../components.js";
 
 export const load = () => api.journal(500);
 
@@ -41,7 +41,7 @@ export function render(entries, { reload }) {
   return h(
     "div",
     { class: "page" },
-    toolbar(button(t("app.reload"), { iconName: "refresh", onClick: reload }), level, text),
+    pageBar(t("journal.title"), button(t("app.reload"), { iconName: "refresh", onClick: reload }), level, text),
     holder,
     h("p", { class: "muted small" }, t("journal.files")),
   );

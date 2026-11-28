@@ -208,6 +208,11 @@ impl Sessions {
     pub fn revoke(&self, token: &str) {
         self.lock().remove(token);
     }
+
+    /// Ends every session but one (after the password changed, the other browsers must log in again).
+    pub fn revoke_others(&self, keep: &str) {
+        self.lock().retain(|token, _| token == keep);
+    }
 }
 
 /// Slows down password guessing: after too many failures everyone must wait.
@@ -363,6 +368,17 @@ mod tests {
             !sessions.is_valid_at(&tokens[0], t0),
             "the oldest was dropped"
         );
+    }
+
+    #[test]
+    fn the_other_sessions_can_be_ended_and_one_kept() {
+        let sessions = Sessions::new(Duration::from_secs(60));
+        let t0 = Instant::now();
+        let mine = sessions.create_at(t0).unwrap();
+        let other = sessions.create_at(t0).unwrap();
+        sessions.revoke_others(&mine);
+        assert!(sessions.is_valid_at(&mine, t0));
+        assert!(!sessions.is_valid_at(&other, t0));
     }
 
     #[test]
