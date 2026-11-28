@@ -55,6 +55,21 @@ pub const CATALOG: &[Permission] = &[
         includes: &["users.view"],
     },
     Permission {
+        id: "disks.manage",
+        group: "disks",
+        includes: &["disks.view"],
+    },
+    Permission {
+        id: "raid.manage",
+        group: "raid",
+        includes: &["disks.view"],
+    },
+    Permission {
+        id: "volumes.manage",
+        group: "volumes",
+        includes: &["disks.view"],
+    },
+    Permission {
         id: "settings.view",
         group: "settings",
         includes: &[],

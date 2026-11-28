@@ -13,6 +13,7 @@ mod permissions;
 mod prompt;
 mod samba;
 mod serve;
+mod storage;
 mod ui;
 mod updates;
 mod webusers;

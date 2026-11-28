@@ -56,6 +56,11 @@ pub struct AppState {
     /// The automatic updates: what the configuration says, and where the record is kept.
     pub updates: crate::config::UpdatesConfig,
     pub state_dir: PathBuf,
+    /// The list of file systems to mount, and the folder where the volumes of Feroxd are mounted.
+    pub fstab: PathBuf,
+    pub volumes_dir: PathBuf,
+    /// How long to wait for the kernel to show what a disk tool just made.
+    pub storage_settle: Duration,
     /// Where machine state is read from.
     pub source: Arc<dyn Source + Send + Sync>,
     /// Runs the programs of the system (Samba...).
@@ -122,6 +127,9 @@ impl AppState {
             metrics: crate::metrics::Metrics::new(),
             updates: crate::config::UpdatesConfig::default(),
             state_dir: PathBuf::from("/var/lib/feroxd"),
+            fstab: PathBuf::from(crate::storage::FSTAB),
+            volumes_dir: PathBuf::from(crate::storage::VOLUMES_DIR),
+            storage_settle: Duration::from_secs(10),
             config_path,
             source,
             runner,
@@ -161,6 +169,30 @@ pub fn router(state: Shared) -> Router {
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
         .route("/api/metrics", get(metrics))
+        .route(
+            "/api/disks/{name}/partition",
+            post(disk_partition).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/devices/{name}/format",
+            post(device_format).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/raid",
+            post(raid_create).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/raid/{name}/add",
+            post(raid_add).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/raid/{name}/stop", post(raid_stop))
+        .route(
+            "/api/volumes",
+            get(volumes_list)
+                .post(volume_create)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/volumes/{name}", delete(volume_remove))
         .route("/api/updates", get(updates_status))
         .route("/api/updates/run", post(updates_run))
         .route("/api/tasks", get(tasks))
@@ -856,6 +888,350 @@ async fn user_permissions(
     let done = format!("permissions of {name} changed");
     account_change(state, done, move |a| {
         a.set_permissions(&actor, &actor_permissions, &name, &body.permissions)
+    })
+    .await
+}
+
+// ------------------------------------------------------------------------------------------------ storage
+
+fn storage_error(e: crate::storage::StorageError) -> ApiError {
+    samba_error(SambaError::new(e.kind, e.message))
+}
+
+/// The machine as it is right now, to decide what is free.
+fn fresh_summary(state: &AppState) -> Summary {
+    collect_summary(state.source.as_ref(), Duration::ZERO, &state.anchors)
+}
+
+fn confirmed(given: &str, expected: &str) -> Result<(), ApiError> {
+    if given == expected {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            format!("to confirm, type the name {expected:?}"),
+        ))
+    }
+}
+
+#[derive(Serialize)]
+struct Started {
+    ok: bool,
+    /// The task that does it: its progress is in the tasks.
+    task: u32,
+}
+
+/// Starts an operation on the disks in the background, as a task, and answers at once.
+fn start_storage_task(
+    state: &Shared,
+    who: &Authed,
+    title: String,
+    work: impl FnOnce(
+        &crate::storage::Storage<'_>,
+        &feroxd_core::tasks::TaskHandle,
+    ) -> Result<(), crate::storage::StorageError>
+    + Send
+    + 'static,
+) -> Json<Started> {
+    let task = state.tasks.start(&title);
+    let id = task.id().0;
+    state
+        .journal
+        .info("storage", &format!("{title} (started by {})", who.user));
+    let shared = state.clone();
+    std::thread::spawn(move || {
+        let storage = crate::storage::Storage::new(
+            shared.runner.as_ref(),
+            shared.fstab.clone(),
+            shared.volumes_dir.clone(),
+            shared.storage_settle,
+        );
+        match work(&storage, &task) {
+            Ok(()) => task.succeed(),
+            Err(e) => {
+                shared.journal.warn("storage", &format!("{title}: {e}"));
+                task.fail(&e.message);
+            }
+        }
+    });
+    Json(Started { ok: true, task: id })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartitionBody {
+    /// Sizes in MiB, in order; a missing size takes the rest of the disk.
+    partitions: Vec<PartitionItem>,
+    confirm: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartitionItem {
+    size_mib: Option<u64>,
+}
+
+async fn disk_partition(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<PartitionBody>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "disks.manage")?;
+    blocking(move || {
+        confirmed(&body.confirm, &name)?;
+        let disk =
+            crate::storage::free_device(&fresh_summary(&state), &name).map_err(storage_error)?;
+        let specs: Vec<_> = body
+            .partitions
+            .iter()
+            .map(|p| crate::storage::PartitionSpec {
+                size_mib: p.size_mib,
+            })
+            .collect();
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Partition {name}"),
+            move |s, t| s.partition(&disk, &specs, t),
+        ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FormatBody {
+    #[serde(default)]
+    label: String,
+    confirm: String,
+}
+
+async fn device_format(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<FormatBody>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "disks.manage")?;
+    blocking(move || {
+        confirmed(&body.confirm, &name)?;
+        crate::storage::check_label(&body.label).map_err(storage_error)?;
+        let device =
+            crate::storage::free_device(&fresh_summary(&state), &name).map_err(storage_error)?;
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Format {name}"),
+            move |s, t| s.format(&device, &body.label, t),
+        ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RaidBody {
+    name: String,
+    level: String,
+    devices: Vec<String>,
+    confirm: String,
+}
+
+async fn raid_create(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<RaidBody>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "raid.manage")?;
+    blocking(move || {
+        confirmed(&body.confirm, &body.name)?;
+        crate::storage::check_raid_request(&body.name, &body.level, body.devices.len())
+            .map_err(storage_error)?;
+        let summary = fresh_summary(&state);
+        if summary.disks.iter().any(|d| d.name == body.name) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("{} already exists", body.name),
+            ));
+        }
+        let members = body
+            .devices
+            .iter()
+            .map(|d| crate::storage::free_device(&summary, d))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage_error)?;
+        let (name, level) = (body.name, body.level);
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Create RAID {name}"),
+            move |s, t| s.raid_create(&name, &level, &members, t),
+        ))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RaidAddBody {
+    device: String,
+    confirm: String,
+}
+
+async fn raid_add(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(array): Path<String>,
+    Json(body): Json<RaidAddBody>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "raid.manage")?;
+    blocking(move || {
+        confirmed(&body.confirm, &body.device)?;
+        let summary = fresh_summary(&state);
+        if !summary.raids.iter().any(|r| r.name == array) {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("there is no array named {array:?}"),
+            ));
+        }
+        let device = crate::storage::free_device(&summary, &body.device).map_err(storage_error)?;
+        let title = format!("Add {} to {array}", body.device);
+        Ok(start_storage_task(&state, &who, title, move |s, t| {
+            s.raid_add(&array, &device, t)
+        }))
+    })
+    .await
+}
+
+async fn raid_stop(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(array): Path<String>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "raid.manage")?;
+    blocking(move || {
+        let summary = fresh_summary(&state);
+        if !summary.raids.iter().any(|r| r.name == array) {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("there is no array named {array:?}"),
+            ));
+        }
+        let device = crate::storage::free_device(&summary, &array).map_err(storage_error)?;
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Stop RAID {array}"),
+            move |s, t| s.raid_stop(&device, t),
+        ))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct VolumeRow {
+    name: String,
+    device: String,
+    mount_point: String,
+    mounted: bool,
+}
+
+async fn volumes_list(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<Vec<VolumeRow>>, ApiError> {
+    who.require(&state, "disks.view")?;
+    blocking(move || {
+        let storage = crate::storage::Storage::new(
+            state.runner.as_ref(),
+            state.fstab.clone(),
+            state.volumes_dir.clone(),
+            Duration::ZERO,
+        );
+        let mounted: Vec<String> = state
+            .source
+            .read("/proc/self/mountinfo")
+            .ok()
+            .and_then(|t| feroxd_sys::mounts::parse_mountinfo(&t).ok())
+            .map(|m| m.into_iter().map(|e| e.mount_point).collect())
+            .unwrap_or_default();
+        let rows = storage
+            .volumes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, device, mount_point)| VolumeRow {
+                mounted: mounted.contains(&mount_point),
+                name,
+                device,
+                mount_point,
+            })
+            .collect();
+        Ok(Json(rows))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VolumeBody {
+    name: String,
+    device: String,
+    confirm: String,
+}
+
+async fn volume_create(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<VolumeBody>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "volumes.manage")?;
+    blocking(move || {
+        confirmed(&body.confirm, &body.device)?;
+        crate::storage::check_volume_name(&body.name).map_err(storage_error)?;
+        let device = crate::storage::free_device(&fresh_summary(&state), &body.device)
+            .map_err(storage_error)?;
+        let name = body.name;
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Create volume {name}"),
+            move |s, t| s.volume_create(&name, &device, t).map(|_| ()),
+        ))
+    })
+    .await
+}
+
+async fn volume_remove(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "volumes.manage")?;
+    blocking(move || {
+        let storage = crate::storage::Storage::new(
+            state.runner.as_ref(),
+            state.fstab.clone(),
+            state.volumes_dir.clone(),
+            Duration::ZERO,
+        );
+        if !storage
+            .volumes()
+            .map_err(storage_error)?
+            .iter()
+            .any(|(n, _, _)| *n == name)
+        {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("there is no volume of Feroxd named {name:?}"),
+            ));
+        }
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Remove volume {name}"),
+            move |s, t| s.volume_remove(&name, t),
+        ))
     })
     .await
 }
