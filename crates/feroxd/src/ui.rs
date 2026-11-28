@@ -32,7 +32,9 @@ const ASSETS: &[Asset] = &[
     asset!("/components.js", JS, "components.js"),
     asset!("/dom.js", JS, "dom.js"),
     asset!("/format.js", JS, "format.js"),
+    asset!("/perm.js", JS, "perm.js"),
     asset!("/i18n.js", JS, "i18n.js"),
+    asset!("/pages/account.js", JS, "pages/account.js"),
     asset!("/pages/disks.js", JS, "pages/disks.js"),
     asset!("/pages/home.js", JS, "pages/home.js"),
     asset!("/pages/journal.js", JS, "pages/journal.js"),
@@ -189,6 +191,10 @@ mod tests {
                     }
                 }
             }
+        }
+        wanted.insert("perm.*".to_owned());
+        for p in crate::permissions::CATALOG {
+            wanted.insert(format!("perm.{}", p.id));
         }
         for kind in ["disk", "raid", "virtual"] {
             wanted.insert(format!("disks.kind.{kind}"));

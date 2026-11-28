@@ -613,12 +613,12 @@ impl<'a> Accounts<'a> {
             .map_err(|e| AccountError::new(ErrorKind::Failed, e))
     }
 
-    /// Sets what a user may do in the interface. Nobody can give what they do not have themselves, and only the
-    /// administrator can change their own permissions.
+    /// Sets what a user may do in the interface. Nobody can give or take away a permission they do not have
+    /// themselves (the ones that stay as they are do not matter), and only the administrator can change their own.
     ///
     /// # Errors
-    /// If the user has no login for the interface, a word is not a permission, `actor` lacks one of the permissions it
-    /// wants to give, or the file cannot be written.
+    /// If the user has no login for the interface, a word is not a permission, `actor` lacks one of the permissions
+    /// that change, or the file cannot be written.
     pub fn set_permissions(
         &self,
         actor: &str,
@@ -634,30 +634,33 @@ impl<'a> Accounts<'a> {
                 "you cannot change your own permissions",
             ));
         }
-        if let Some(missing) = list
-            .iter()
-            .find(|p| !permissions::allows(actor_permissions, p))
-        {
-            return Err(AccountError::new(
-                ErrorKind::Forbidden,
-                format!(
-                    "you cannot give the permission {missing:?}, because you do not have it yourself"
-                ),
-            ));
-        }
         let _lock = CHANGE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self
+        let current = self
             .web
             .get(target)
             .map_err(|e| AccountError::new(ErrorKind::Failed, e))?
-            .is_none()
-        {
-            return Err(AccountError::new(
-                ErrorKind::NotFound,
-                format!("{target} has no login for the interface"),
-            ));
+            .ok_or_else(|| {
+                AccountError::new(
+                    ErrorKind::NotFound,
+                    format!("{target} has no login for the interface"),
+                )
+            })?
+            .permissions;
+        let changed = list
+            .iter()
+            .filter(|p| !current.contains(p))
+            .chain(current.iter().filter(|p| !list.contains(p)));
+        for permission in changed {
+            if !permissions::allows(actor_permissions, permission) {
+                return Err(AccountError::new(
+                    ErrorKind::Forbidden,
+                    format!(
+                        "you cannot change the permission {permission:?}, because you do not have it yourself"
+                    ),
+                ));
+            }
         }
         self.web
             .set_permissions(target, &list)

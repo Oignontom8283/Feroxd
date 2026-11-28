@@ -125,17 +125,17 @@ export function checkbox(id, label, checked = false) {
 }
 
 /**
- * Who may use a share: a tick for each user and group Feroxd manages, and a free text for the other names
- * (accounts Feroxd did not create). `selected` is the list of names now allowed (groups as @name).
- * Returns {node, value()}: the node to show and the list of names chosen.
+ * Who may use a share: nobody, everybody, or the users and groups ticked (those Feroxd manages, plus a free text for
+ * the names of other accounts). `access` is {everyone, users}: what is set now. Returns {node, value()}, where value is
+ * {everyone, valid_users} as the API wants it.
  */
-export function accessPicker(accounts, selected, labels) {
+export function accessPicker(accounts, access, labels) {
   const known = new Set();
   const items = [];
   const add = (name, text) => {
     known.add(name);
     const input = h("input", { type: "checkbox", id: `acc-${items.length}` });
-    input.checked = selected.includes(name);
+    input.checked = access.users.includes(name);
     items.push({ name, input });
     return h("div", { class: "check" }, input, h("label", { for: `acc-${items.length - 1}` }, text));
   };
@@ -144,21 +144,34 @@ export function accessPicker(accounts, selected, labels) {
     ...((accounts && accounts.others) || []).filter((o) => o.samba).map((o) => add(o.name, o.name)),
     ...((accounts && accounts.groups) || []).map((g) => add(`@${g.name}`, `@${g.name}`)),
   ];
-  const others = selected.filter((n) => !known.has(n));
+  const others = access.users.filter((n) => !known.has(n));
   const extra = h("input", { id: "acc-other", type: "text", autocomplete: "off", "aria-describedby": "acc-other-help" });
   extra.value = others.join(" ");
-  const node = h(
-    "div",
-    { class: "access" },
-    rows.length ? h("div", { class: "access-list" }, rows) : null,
-    h("p", { class: "help" }, labels.help),
-    h("label", { for: "acc-other", class: "access-other" }, labels.other),
-    extra,
-    h("p", { class: "help", id: "acc-other-help" }, labels.otherHelp),
-  );
+
+  const mode = access.everyone ? "everyone" : access.users.length ? "users" : "nobody";
+  const radios = ["nobody", "everyone", "users"].map((value) => {
+    const input = h("input", { type: "radio", name: "acc-mode", id: `acc-mode-${value}`, value });
+    input.checked = value === mode;
+    return { value, input, row: h("div", { class: "check" }, input, h("label", { for: `acc-mode-${value}` }, labels[value])) };
+  });
+  const list = h("div", { class: "access-list" }, rows);
+  const detail = h("div", { class: "access-detail" }, rows.length ? list : null, h("p", { class: "help" }, labels.help), h("label", { for: "acc-other", class: "access-other" }, labels.other), extra, h("p", { class: "help", id: "acc-other-help" }, labels.otherHelp));
+  const chosen = () => radios.find((r) => r.input.checked).value;
+  const refresh = () => {
+    const on = chosen() === "users";
+    detail.hidden = !on;
+  };
+  radios.forEach((r) => r.input.addEventListener("change", refresh));
+  refresh();
   return {
-    node,
-    value: () => [...items.filter((i) => i.input.checked).map((i) => i.name), ...extra.value.split(/[\s,]+/).filter(Boolean)],
+    node: h("div", { class: "access" }, radios.map((r) => r.row), detail),
+    value: () => {
+      const m = chosen();
+      if (m === "everyone") return { everyone: true, valid_users: [] };
+      if (m === "nobody") return { everyone: false, valid_users: [] };
+      const users = [...items.filter((i) => i.input.checked).map((i) => i.name), ...extra.value.split(/[\s,]+/).filter(Boolean)];
+      return { everyone: false, valid_users: users };
+    },
   };
 }
 

@@ -36,6 +36,7 @@ feroxd [--config FILE] [--json] COMMAND
 | `share set NAME` | Changes who can use a share, its description or its mode. |
 | `share remove NAME` | Stops sharing a directory that Feroxd shared. |
 | `user list`, `user add`, `user passwd`, `user remove` | The users of the shares: see [users.md](users.md). |
+| `user perms`, `permissions` | What a user may do in the interface, and the list of permissions: see [permissions.md](permissions.md). |
 | `user grant`, `user revoke` | Let an account that already exists on the machine open shares, or take that back. |
 | `group list`, `group add`, `group remove`, `group join`, `group leave` | The groups of users. |
 

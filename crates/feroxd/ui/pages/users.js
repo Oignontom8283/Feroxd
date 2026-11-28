@@ -4,6 +4,7 @@ import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
 import { notice, field, checkbox, openDialog, toast, toolbar, button, grid, panel, pageBar } from "../components.js";
+import { can, permissionCatalog } from "../perm.js";
 
 let selectedUser = null;
 let selectedGroup = null;
@@ -12,6 +13,44 @@ let selectedOther = null;
 export async function load() {
   const [accounts, samba] = await Promise.all([api.accounts(), api.samba()]);
   return { accounts, samba };
+}
+
+function permissionsText(list) {
+  return list.length ? list.map((p) => (p === "*" ? t("users.permissions_all") : p)).join(", ") : t("users.permissions_none");
+}
+
+/** The permissions of somebody, as tick boxes. What you do not hold yourself is shown but cannot be changed. */
+function permissionsDialog(target, reload) {
+  const rows = [];
+  if (can("*")) rows.push({ id: "*", label: t("perm.*") });
+  permissionCatalog().forEach((p) => rows.push({ id: p.id, label: t(`perm.${p.id}`) }));
+  const boxes = rows.map((r, i) => {
+    const box = checkbox(`perm-${i}`, `${r.label} (${r.id})`, target.permissions.includes(r.id));
+    box.input.disabled = !can(r.id);
+    return { id: r.id, box, text: `${r.label} (${r.id})` };
+  });
+  // words that have no box (a group such as shares.*) stay as they are
+  const kept = target.permissions.filter((p) => !rows.some((r) => r.id === p));
+  openDialog({
+    title: t("users.permissions_title", { name: target.name }),
+    body: h(
+      "div",
+      { class: "access" },
+      h("p", { class: "help" }, t("users.permissions_help")),
+      ...boxes.map((b) => h("div", { class: "check" }, b.box.input, h("label", { for: b.box.input.id }, b.text))),
+    ),
+    actions: [
+      {
+        label: t("users.save"),
+        kind: "primary",
+        run: async () => {
+          await api.setUserPermissions(target.name, [...kept, ...boxes.filter((b) => b.box.input.checked).map((b) => b.id)]);
+          toast(t("users.permissions_saved", { name: target.name }));
+          reload();
+        },
+      },
+    ],
+  });
 }
 
 function confirmRow(cautious, id) {
@@ -225,7 +264,7 @@ export function render(data, { reload }) {
   const { accounts, samba } = data;
   const status = samba.status;
   const root = h("div", { class: "page" });
-  const canChange = status.installed && (status.support === "full" || status.support === "cautious");
+  const canChange = status.installed && (status.support === "full" || status.support === "cautious") && can("users.manage");
   const cautious = status.support === "cautious";
   if (!accounts.users.some((u) => u.name === selectedUser)) selectedUser = null;
   if (!accounts.groups.some((g) => g.name === selectedGroup)) selectedGroup = null;
@@ -240,6 +279,7 @@ export function render(data, { reload }) {
       button(t("users.add"), { iconName: "plus", disabled: !canChange, onClick: () => addUserDialog(accounts, cautious, reload) }),
       button(t("users.password"), { iconName: "gear", disabled: !(canChange && user), onClick: () => passwordDialog(user, cautious, reload) }),
       button(t("users.remove"), { iconName: "trash", disabled: !(canChange && user), onClick: () => removeUserDialog(user, cautious, reload) }),
+      button(t("users.permissions_button"), { iconName: "lock", disabled: !(canChange && user && user.web_login), onClick: () => permissionsDialog(user, reload) }),
       button(t("app.reload"), { iconName: "refresh", onClick: reload }),
     ),
     notice("info", "", t("users.note")),
@@ -253,6 +293,8 @@ export function render(data, { reload }) {
         { title: t("users.number"), cell: (u) => String(u.uid), class: "num" },
         { title: t("users.samba"), cell: (u) => (u.samba === null ? "?" : u.samba ? t("app.yes") : t("app.no")) },
         { title: t("users.member_of"), cell: (u) => u.groups.join(", ") },
+        { title: t("users.login"), cell: (u) => (u.web_login ? t("users.can_login") : h("span", { class: "muted" }, t("users.no_login"))) },
+        { title: t("users.permissions"), cell: (u) => permissionsText(u.permissions) },
       ],
       accounts.users,
       {
@@ -300,6 +342,7 @@ export function render(data, { reload }) {
         toolbar(
           button(t("others.grant"), { iconName: "plus", disabled: !(canChange && other), onClick: () => grantDialog(other, cautious, reload) }),
           button(t("others.revoke"), { iconName: "trash", disabled: !(canChange && other && other.samba), onClick: () => revokeDialog(other, cautious, reload) }),
+          button(t("users.permissions_button"), { iconName: "lock", disabled: !(canChange && other && other.web_login), onClick: () => permissionsDialog(other, reload) }),
         ),
         grid(
           [
@@ -307,6 +350,7 @@ export function render(data, { reload }) {
             { title: t("users.number"), cell: (o) => String(o.uid), class: "num" },
             { title: t("others.login"), cell: (o) => (o.login ? t("app.yes") : t("app.no")) },
             { title: t("others.can_open"), cell: (o) => (o.samba === null ? "?" : o.samba ? t("app.yes") : t("app.no")) },
+            { title: t("users.permissions"), cell: (o) => (o.web_login ? permissionsText(o.permissions) : "") },
           ],
           accounts.others,
           {

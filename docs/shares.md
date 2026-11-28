@@ -42,13 +42,16 @@ feroxd share remove Photos
 | `--comment TEXT` | A description. |
 | `--read-only` | Clients cannot write. |
 | `--guest` | Clients need no password. |
-| `--user NAME` | Who may use the share: a user, or `@group`. Repeat it for several. Without it, every Samba user may. See [users.md](users.md). |
+| `--user NAME` | Who may use the share: a user, or `@group`. Repeat it for several. See [users.md](users.md). |
+| `--everyone` | Every user who has a password for the shares may use it. |
 | `--confirm` | Accept to change a Samba newer than the tested versions. |
 
 Names of shares have at most 80 characters: letters, digits, space, `-`, `_` and `.`. Names reserved by Samba
 (`global`, `homes`, `printers`...) are refused.
 
-`feroxd share set NAME` changes who can use a share, its description (`--comment`), `--read-only` or `--read-write`, `--guest` or `--no-guest`.
+A share created without `--user` and without `--everyone` is open to **nobody**: it is not served until you choose.
+
+`feroxd share set NAME` changes who can use a share (`--user`, `--everyone` or `--nobody`), its description (`--comment`), `--read-only` or `--read-write`, `--guest` or `--no-guest`.
 
 `feroxd share remove` only stops sharing: the directory and its files are never touched. It only removes shares that
 Feroxd created; the ones written in `smb.conf` are left alone.
