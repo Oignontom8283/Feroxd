@@ -5,8 +5,7 @@
 
 use crate::config::Config;
 use feroxd_sys::blockdev::{self, Kind};
-use feroxd_sys::guard::Anchor;
-use feroxd_sys::guard::Guard;
+use feroxd_sys::guard::{Anchor, Guard, PathAuthorization};
 use feroxd_sys::mounts;
 use feroxd_sys::procfs;
 use feroxd_sys::source::Source;
@@ -279,4 +278,83 @@ pub fn anchors_for(config: &Config, config_path: &Path) -> Vec<Anchor> {
         anchors.push(Anchor::new(resolve(file), "the certificate of Feroxd"));
     }
     anchors
+}
+
+/// Why a place was not accepted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlaceError {
+    /// The state of the machine could not be read, so nothing can be said.
+    Unreadable(String),
+    /// It is not a directory that exists.
+    NotADirectory(String),
+    /// A protected place is, contains or lies inside it.
+    Refused {
+        /// The place, with symbolic links resolved.
+        path: String,
+        /// Why it is refused.
+        reasons: Vec<String>,
+    },
+}
+
+impl std::fmt::Display for PlaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable(why) => f.write_str(why),
+            Self::NotADirectory(path) => write!(f, "{path} is not an existing directory"),
+            Self::Refused { path, reasons } => {
+                write!(f, "{path} is protected: {}", reasons.join("; "))
+            }
+        }
+    }
+}
+
+/// Resolves symbolic links first, so a link cannot hide a protected place.
+fn resolve(target: &str) -> String {
+    std::fs::canonicalize(target)
+        .map_or_else(|_| target.to_owned(), |p| p.to_string_lossy().into_owned())
+}
+
+/// Asks the guard whether a place may be deleted, replaced or shared.
+///
+/// # Errors
+/// [`PlaceError::Unreadable`] when the mounts or the disks cannot be read, [`PlaceError::Refused`] when the guard
+/// says no.
+pub fn authorize_place(
+    src: &(dyn Source + Send + Sync),
+    anchors: &[Anchor],
+    target: &str,
+) -> Result<PathAuthorization, PlaceError> {
+    let table = src
+        .read("/proc/self/mountinfo")
+        .map_err(|e| e.to_string())
+        .and_then(|t| mounts::parse_mountinfo(&t).map_err(|e| e.to_string()))
+        .map_err(|e| {
+            PlaceError::Unreadable(format!("cannot read the mounted file systems: {e}"))
+        })?;
+    let devices = blockdev::list_devices(src)
+        .map_err(|e| PlaceError::Unreadable(format!("cannot read the disks: {e}")))?;
+    let guard = Guard::new(&table, &devices, anchors);
+    let path = resolve(target);
+    guard
+        .authorize_path(&table, &path)
+        .map_err(|refusal| PlaceError::Refused {
+            path,
+            reasons: refusal.reasons,
+        })
+}
+
+/// Like [`authorize_place`], and the place must be an existing directory (what a share needs).
+///
+/// # Errors
+/// As [`authorize_place`], and [`PlaceError::NotADirectory`].
+pub fn authorize_share_directory(
+    src: &(dyn Source + Send + Sync),
+    anchors: &[Anchor],
+    target: &str,
+) -> Result<PathAuthorization, PlaceError> {
+    let authorization = authorize_place(src, anchors, target)?;
+    if src.list(authorization.path()).is_err() {
+        return Err(PlaceError::NotADirectory(authorization.path().to_owned()));
+    }
+    Ok(authorization)
 }

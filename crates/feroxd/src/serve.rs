@@ -6,6 +6,7 @@ use crate::cli::fail;
 use crate::config::{self, Config};
 use crate::machine::anchors_for;
 use feroxd_core::journal::{Journal, Retention};
+use feroxd_sys::exec::RealRunner;
 use feroxd_sys::source::RealFs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -14,7 +15,7 @@ use std::time::Duration;
 
 /// Opens the journal. Never refuses to start only because logs cannot be written: says so and keeps them in
 /// memory.
-fn open_journal(config: &Config) -> Journal {
+pub fn open_journal(config: &Config) -> Journal {
     let retention = Retention {
         max_age_days: config.log_retention_days,
         max_total_bytes: config.log_max_megabytes.saturating_mul(1024 * 1024),
@@ -92,6 +93,7 @@ pub fn run(config_path: &Path) -> ExitCode {
         journal.clone(),
         credentials,
         Arc::new(RealFs::new()),
+        Arc::new(RealRunner::new()),
         Duration::from_secs(u64::from(config.session_hours) * 3600),
         anchors_for(&config, config_path),
     );

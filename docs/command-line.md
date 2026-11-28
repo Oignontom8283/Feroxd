@@ -26,6 +26,13 @@ feroxd [--config FILE] [--json] COMMAND
 | `config show` | Prints the settings in force. Passwords are never printed. |
 | `config check` | Checks that the file is acceptable. Exit code `1` when it is not. |
 | `config init` | Creates the file with a random administrator password if it does not exist. An existing file is left alone. |
+| `samba status` | The version of Samba found, what Feroxd allows with it, and whether Samba is prepared for Feroxd. |
+| `samba enable` | Prepares Samba once: `smb.conf` includes the file of the shares Feroxd manages. |
+| `share list` | The shares Samba serves; the ones created by Feroxd are marked. |
+| `share add NAME PATH` | Shares a directory. |
+| `share remove NAME` | Stops sharing a directory that Feroxd shared. |
+
+The shares are described in [shares.md](shares.md).
 
 ## Examples
 

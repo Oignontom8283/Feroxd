@@ -551,7 +551,10 @@ echo "hello from the Public share" > /mnt/Public/hello.txt
 
 say "stage finish"
 rm -f $C/usr/sbin/policy-rc.d
-umount $C/dev/pts $C/dev $C/sys $C/proc
+# debootstrap and this script may both have mounted the same place: unmount each one until nothing is left
+for m in dev/pts dev sys proc; do
+  while grep -q " $C/$m " /proc/mounts; do umount $C/$m || break; done
+done
 # stop what the installation left running inside the new system (a key agent started by apt, for example)
 for p in /proc/[0-9]*; do
   for l in root cwd exe $p/fd/*; do
@@ -560,8 +563,15 @@ for p in /proc/[0-9]*; do
   done
 done
 sync
-for i in 1 2 3 4 5; do
+for i in 1 2 3 4 5 6; do
   umount /mnt && break
+  echo "--- /mnt is busy (try $i): mounts below it, then the processes that use it"
+  grep ' /mnt' /proc/mounts || true
+  for p in /proc/[0-9]*; do
+    if ls -l $p/root $p/cwd $p/exe $p/fd 2>/dev/null | grep -q ' /mnt'; then echo "holder: ${p#/proc/} $(cat $p/comm 2>/dev/null)"; fi
+    if grep -q ' /mnt/' $p/maps 2>/dev/null; then echo "mapped: ${p#/proc/} $(cat $p/comm 2>/dev/null)"; fi
+  done
+  umount -R /mnt 2>/dev/null && break
   sleep 3
 done
 mdadm --stop /dev/md0
