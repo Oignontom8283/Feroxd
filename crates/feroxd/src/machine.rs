@@ -54,6 +54,23 @@ pub struct DiskDto {
     pub partitions: Vec<PartitionDto>,
 }
 
+/// A mounted file system and the room it has.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct VolumeDto {
+    /// Where it is mounted.
+    pub mount_point: String,
+    /// What was mounted (`/dev/md0`).
+    pub source: String,
+    /// File system type (`ext4`).
+    pub fs_type: String,
+    /// Size of the file system.
+    pub total_bytes: u64,
+    /// What files take.
+    pub used_bytes: u64,
+    /// What can still be written.
+    pub available_bytes: u64,
+}
+
 #[derive(Serialize, Debug, PartialEq)]
 pub struct PlaceDto {
     pub path: String,
@@ -68,6 +85,8 @@ pub struct Summary {
     pub uptime_seconds: Option<u64>,
     pub load: Option<[f64; 3]>,
     pub memory: Option<MemoryDto>,
+    /// The mounted file systems that hold files, with their room.
+    pub volumes: Vec<VolumeDto>,
     /// The places Feroxd will never delete, replace or share.
     pub protected_places: Vec<PlaceDto>,
     pub disks: Vec<DiskDto>,
@@ -156,6 +175,10 @@ pub fn collect_summary(
     };
     let mounts_known = mount_table.is_some();
     let mount_table = mount_table.unwrap_or_default();
+    let (volumes, problems) = collect_volumes(src, &mount_table);
+    for problem in &problems {
+        note("volumes", problem);
+    }
 
     let mut disks = Vec::new();
     match blockdev::list_devices(src) {
@@ -235,6 +258,7 @@ pub fn collect_summary(
         uptime_seconds,
         load,
         memory,
+        volumes,
         protected_places: anchors
             .iter()
             .map(|a| PlaceDto {
@@ -245,6 +269,59 @@ pub fn collect_summary(
         disks,
         warnings,
     }
+}
+
+/// The file systems that hold the user's files, not the ones the kernel makes up (`proc`, `tmpfs`...).
+const REAL_FILE_SYSTEMS: [&str; 12] = [
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "jfs", "reiserfs", "vfat", "exfat", "ntfs",
+    "ntfs3",
+];
+
+/// One entry per file system (a volume mounted twice, or a folder of it bind-mounted, counts once), with its room.
+fn collect_volumes(
+    src: &(dyn Source + Send + Sync),
+    table: &[mounts::MountEntry],
+) -> (Vec<VolumeDto>, Vec<String>) {
+    let mut chosen: Vec<&mounts::MountEntry> = Vec::new();
+    for entry in table
+        .iter()
+        .filter(|m| REAL_FILE_SYSTEMS.contains(&m.fs_type.as_str()))
+    {
+        match chosen.iter().position(|c| c.dev == entry.dev) {
+            None => chosen.push(entry),
+            Some(i) => {
+                // prefer the mount of the whole file system, then the shortest path
+                let better = (
+                    entry.root == "/",
+                    std::cmp::Reverse(entry.mount_point.len()),
+                ) > (
+                    chosen[i].root == "/",
+                    std::cmp::Reverse(chosen[i].mount_point.len()),
+                );
+                if better {
+                    chosen[i] = entry;
+                }
+            }
+        }
+    }
+    let mut volumes = Vec::new();
+    let mut problems = Vec::new();
+    for entry in chosen {
+        match src.usage(&entry.mount_point) {
+            Ok(u) if u.total_bytes > 0 => volumes.push(VolumeDto {
+                mount_point: entry.mount_point.clone(),
+                source: entry.source.clone(),
+                fs_type: entry.fs_type.clone(),
+                total_bytes: u.total_bytes,
+                used_bytes: u.used_bytes,
+                available_bytes: u.available_bytes,
+            }),
+            Ok(_) => {}
+            Err(e) => problems.push(format!("room on {}: {e}", entry.mount_point)),
+        }
+    }
+    volumes.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+    (volumes, problems)
 }
 
 /// Removes repeated entries, keeping the first occurrence of each.

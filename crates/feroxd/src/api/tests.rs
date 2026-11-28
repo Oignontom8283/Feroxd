@@ -14,6 +14,16 @@ const PASSWORD: &str = "a long test password";
 /// The reference NAS: the system is the `debian` directory of the RAID volume `md0`, which is built on
 /// the third partition of both disks. A third, untouched disk has just been plugged in.
 fn reference_nas() -> FakeFs {
+    reference_nas_without_room().with_usage(
+        "/media/md0",
+        500_000_000_000,
+        120_000_000_000,
+        380_000_000_000,
+    )
+}
+
+/// The same machine, but the room left on its volume cannot be read.
+fn reference_nas_without_room() -> FakeFs {
     let mut fs = FakeFs::new()
         .with("/proc/sys/kernel/hostname", "nas\n")
         .with("/proc/uptime", "3600.50 3000.00\n")
@@ -57,6 +67,8 @@ fn state_with(source: FakeFs, credentials: Credentials) -> Shared {
     AppState::new(
         Journal::memory_only(),
         credentials,
+        crate::config::Config::default().settings(Path::new("/etc/feroxd/config.toml")),
+        PathBuf::from("/nonexistent/feroxd/config.toml"),
         Arc::new(source),
         Arc::new(feroxd_sys::exec::fake::FakeRunner::new()),
         Duration::from_secs(3600),
@@ -680,4 +692,162 @@ async fn samba_can_be_prepared_from_the_interface() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
     assert_eq!(overview["status"]["include_enabled"], true);
+}
+
+// ------------------------------------------------------------------------------------ settings, volumes
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_settings_are_shown_without_any_password() {
+    let app = router(state_with(reference_nas(), password()));
+    let (status, _, _) = send(&app, get("/api/settings", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let cookie = logged_in(&app).await;
+    let (status, raw_headers, body) = send(&app, get("/api/settings", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK);
+    drop(raw_headers);
+    assert_eq!(body["settings"]["bind"], "0.0.0.0:8080");
+    assert_eq!(body["settings"]["auth"], "password");
+    assert_eq!(body["settings"]["session_hours"], 12);
+    assert!(body["version"].is_string());
+    assert!(
+        !body.to_string().contains("argon2"),
+        "no hash either: {body}"
+    );
+}
+
+fn state_with_config(dir: &Path) -> (Router, Shared, PathBuf) {
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "bind = \"0.0.0.0:8080\"\nhashed_password = \"x\"\n").unwrap();
+    let mut state = state_with(reference_nas(), password());
+    Arc::get_mut(&mut state).unwrap().config_path = path.clone();
+    (router(state.clone()), state, path)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_password_can_be_changed_and_applies_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, state, path) = state_with_config(dir.path());
+    let mine = logged_in(&app).await;
+    let other = logged_in(&app).await;
+
+    let change = |cookie: &str, pw: &str| {
+        request(
+            "POST",
+            "/api/settings/password",
+            Some(cookie),
+            Some(serde_json::json!({ "password": pw })),
+        )
+    };
+    let (status, _, body) = send(&app, change(&mine, "short")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _, body) = send(&app, change(&mine, "a brand new password")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // written in the file, as a hash, and the rest of the file is kept
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("bind = \"0.0.0.0:8080\"") && !text.contains("a brand new password"),
+        "{text}"
+    );
+    let config = crate::config::Config::from_toml(&text).unwrap();
+    assert!(crate::auth::verify_password(
+        config.hashed_password.as_ref().unwrap(),
+        "a brand new password"
+    ));
+
+    // the new password works at once, the old one no longer does
+    assert_eq!(
+        send(&app, login_request(PASSWORD)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, login_request("a brand new password")).await.0,
+        StatusCode::OK
+    );
+    // this browser stays logged in, the other one does not
+    assert_eq!(
+        send(&app, get("/api/summary", Some(&mine))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, get("/api/summary", Some(&other))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(
+        state
+            .journal
+            .recent(20)
+            .iter()
+            .any(|e| e.message.contains("password changed"))
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_password_that_cannot_be_saved_is_not_applied() {
+    // the configuration file is in a place that cannot be written: its "directory" is a file
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+    let mut state = state_with(reference_nas(), password());
+    Arc::get_mut(&mut state).unwrap().config_path = blocker.join("config.toml");
+    let app = router(state);
+    let cookie = logged_in(&app).await;
+    let body = serde_json::json!({ "password": "a brand new password" });
+    let (status, _, _) = send(
+        &app,
+        request("POST", "/api/settings/password", Some(&cookie), Some(body)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        send(&app, login_request(PASSWORD)).await.0,
+        StatusCode::OK,
+        "the old password still works"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn there_is_no_password_to_change_without_a_login() {
+    let app = router(state_with(reference_nas(), Credentials::Open));
+    let body = serde_json::json!({ "password": "a brand new password" });
+    let (status, _, body) = send(
+        &app,
+        request("POST", "/api/settings/password", None, Some(body)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_summary_tells_how_much_room_the_volumes_have() {
+    let source = reference_nas().with_usage(
+        "/media/md0",
+        500_000_000_000,
+        120_000_000_000,
+        380_000_000_000,
+    );
+    let app = router(state_with(source, password()));
+    let cookie = logged_in(&app).await;
+    let (_, _, body) = send(&app, get("/api/summary", Some(&cookie))).await;
+    let volumes = body["volumes"].as_array().unwrap();
+    // md0 is mounted twice (as the system and as the volume): it counts once, by the mount of the whole volume
+    assert_eq!(volumes.len(), 1, "{volumes:?}");
+    assert_eq!(volumes[0]["mount_point"], "/media/md0");
+    assert_eq!(volumes[0]["source"], "/dev/md0");
+    assert_eq!(volumes[0]["fs_type"], "ext4");
+    assert_eq!(volumes[0]["used_bytes"], 120_000_000_000_u64);
+    assert_eq!(volumes[0]["available_bytes"], 380_000_000_000_u64);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_volume_whose_room_cannot_be_read_is_reported_not_invented() {
+    let app = router(state_with(reference_nas_without_room(), password()));
+    let cookie = logged_in(&app).await;
+    let (_, _, body) = send(&app, get("/api/summary", Some(&cookie))).await;
+    assert!(body["volumes"].as_array().unwrap().is_empty());
+    assert!(body["warnings"].as_array().unwrap().iter().any(|w| {
+        w.as_str()
+            .unwrap()
+            .starts_with("volumes: room on /media/md0")
+    }));
 }

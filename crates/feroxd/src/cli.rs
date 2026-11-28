@@ -293,6 +293,19 @@ fn format_status(s: &Summary) -> String {
             human_size(m.swap_total_kib * 1024)
         );
     }
+    for v in &s.volumes {
+        let percent = (v.used_bytes * 100)
+            .checked_div(v.used_bytes + v.available_bytes)
+            .unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "Volume:  {} ({}) {} used of {} ({percent}%)",
+            v.mount_point,
+            v.fs_type,
+            human_size(v.used_bytes),
+            human_size(v.total_bytes)
+        );
+    }
     let protected = s.disks.iter().filter(|d| d.protected).count();
     let _ = writeln!(
         out,
@@ -987,6 +1000,14 @@ mod tests {
                 swap_total_kib: 0,
                 swap_used_kib: 0,
             }),
+            volumes: vec![crate::machine::VolumeDto {
+                mount_point: "/media/md0".to_owned(),
+                source: "/dev/md0".to_owned(),
+                fs_type: "ext4".to_owned(),
+                total_bytes: 1000 * 1024 * 1024,
+                used_bytes: 250 * 1024 * 1024,
+                available_bytes: 750 * 1024 * 1024,
+            }],
             protected_places: vec![PlaceDto {
                 path: "/".to_owned(),
                 reason: "the running system".to_owned(),
@@ -1000,6 +1021,7 @@ mod tests {
             "1 h 1 min",
             "0.10 0.20 0.30",
             "512.0 KiB used of 1.0 MiB",
+            "/media/md0 (ext4) 250.0 MiB used of 1000.0 MiB (25%)",
             "2 (1 protected, 1 free)",
             "/  (the running system)",
             "- mounts: unreadable",
@@ -1011,6 +1033,7 @@ mod tests {
             uptime_seconds: None,
             load: None,
             memory: None,
+            volumes: vec![],
             protected_places: vec![],
             disks: vec![],
             warnings: vec![],

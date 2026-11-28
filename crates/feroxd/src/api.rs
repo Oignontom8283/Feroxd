@@ -3,7 +3,8 @@
 //! Everything except `/api/health` and `/api/login` needs a valid session cookie. Answers are JSON.
 //! What cannot be read is reported in a `warnings` list instead of being invented.
 
-use crate::auth::{Credentials, LoginLimiter, Sessions, verify_password};
+use crate::auth::{self, Credentials, LoginLimiter, Sessions, verify_password};
+use crate::config::{self, Settings};
 use crate::machine::{PlaceError, Summary, authorize_share_directory, collect_summary};
 use crate::samba::{ErrorKind as SambaErrorKind, NewShare, Samba, SambaError, SambaStatus, Share};
 use axum::Json;
@@ -21,7 +22,7 @@ use feroxd_sys::guard::Anchor;
 use feroxd_sys::source::Source;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Name of the session cookie.
@@ -38,8 +39,11 @@ pub struct AppState {
     pub sessions: Sessions,
     /// Limit on password guessing.
     pub limiter: LoginLimiter,
-    /// How logins are checked.
-    pub credentials: Credentials,
+    /// How logins are checked (the password can be changed while running).
+    credentials: RwLock<Credentials>,
+    /// What the configuration says, and where the file is.
+    pub settings: Settings,
+    config_path: PathBuf,
     /// Where machine state is read from.
     pub source: Arc<dyn Source + Send + Sync>,
     /// Runs the programs of the system (Samba...).
@@ -57,11 +61,23 @@ pub struct AppState {
 pub type Shared = Arc<AppState>;
 
 impl AppState {
+    /// How logins are checked now.
+    #[must_use]
+    pub fn credentials(&self) -> Credentials {
+        self.credentials
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Builds the shared state.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         journal: Journal,
         credentials: Credentials,
+        settings: Settings,
+        config_path: PathBuf,
         source: Arc<dyn Source + Send + Sync>,
         runner: Arc<dyn Runner>,
         session_ttl: Duration,
@@ -72,7 +88,9 @@ impl AppState {
             journal,
             sessions: Sessions::new(session_ttl),
             limiter: LoginLimiter::new(5, Duration::from_secs(60)),
-            credentials,
+            credentials: RwLock::new(credentials),
+            settings,
+            config_path,
             source,
             runner,
             samba_files: (
@@ -95,6 +113,11 @@ pub fn router(state: Shared) -> Router {
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
         .route("/api/tasks", get(tasks))
+        .route("/api/settings", get(settings))
+        .route(
+            "/api/settings/password",
+            post(change_password).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
         .route(
@@ -192,7 +215,7 @@ impl FromRequestParts<Shared> for Authed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, ApiError> {
-        if state.credentials == Credentials::Open {
+        if state.credentials() == Credentials::Open {
             return Ok(Self(String::new()));
         }
         let token =
@@ -217,7 +240,7 @@ async fn health(State(state): State<Shared>) -> Json<Health> {
     Json(Health {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
-        auth: state.credentials.method(),
+        auth: state.credentials().method(),
     })
 }
 
@@ -242,7 +265,7 @@ async fn login(
         err.retry_after = Some(wait.as_secs() + 1);
         return Err(err);
     }
-    let Credentials::Password(hash) = state.credentials.clone() else {
+    let Credentials::Password(hash) = state.credentials() else {
         // nobody has to log in: there is nothing to check and no session to open
         return Ok(Json(serde_json::json!({ "ok": true })).into_response());
     };
@@ -375,6 +398,70 @@ async fn tasks(State(state): State<Shared>, _auth: Authed) -> Json<Vec<TaskRow>>
             })
             .collect(),
     )
+}
+
+// -------------------------------------------------------------------------------------------- settings
+
+#[derive(Serialize)]
+struct SettingsView<'a> {
+    version: &'static str,
+    settings: &'a Settings,
+}
+
+async fn settings(State(state): State<Shared>, _auth: Authed) -> Json<serde_json::Value> {
+    let view = SettingsView {
+        version: env!("CARGO_PKG_VERSION"),
+        settings: &state.settings,
+    };
+    Json(serde_json::to_value(view).unwrap_or_default())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordBody {
+    password: String,
+}
+
+/// Changes the administrator password: written in the configuration file, and applied at once. The other
+/// browsers have to log in again.
+async fn change_password(
+    State(state): State<Shared>,
+    Authed(token): Authed,
+    Json(body): Json<PasswordBody>,
+) -> Result<Json<Changed>, ApiError> {
+    if state.credentials() == Credentials::Open {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "login is disabled (auth = \"none\"): there is no password to change",
+        ));
+    }
+    blocking(move || {
+        auth::check_new_password(&body.password)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let hash = auth::hash_password(&body.password).map_err(|e| {
+            state.journal.error("settings", &e.to_string());
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        })?;
+        config::store_hashed_password(&state.config_path, &hash).map_err(|e| {
+            state
+                .journal
+                .error("settings", &format!("password not changed: {e}"));
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+        })?;
+        *state
+            .credentials
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Credentials::Password(hash);
+        state.sessions.revoke_others(&token);
+        state
+            .journal
+            .info("settings", "administrator password changed");
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
+    })
+    .await
 }
 
 // ----------------------------------------------------------------------------------------------- Samba
