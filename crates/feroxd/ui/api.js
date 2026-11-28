@@ -1,0 +1,54 @@
+// Talking to the Feroxd API.
+
+import { t } from "./i18n.js";
+
+export class ApiError extends Error {
+  constructor(status, message, retryAfter = null) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+async function request(method, url, body) {
+  let response;
+  try {
+    response = await fetch(url, {
+      method,
+      credentials: "same-origin",
+      headers: body === undefined ? {} : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(0, t("err.network"));
+  }
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    // an answer without JSON: the status alone tells what happened
+  }
+  if (!response.ok) {
+    const retry = Number(response.headers.get("retry-after")) || null;
+    const error = new ApiError(response.status, (data && data.error) || t("err.generic"), retry);
+    if (response.status === 401 && url !== "/api/login") {
+      document.dispatchEvent(new CustomEvent("feroxd:unauthorized"));
+    }
+    throw error;
+  }
+  return data;
+}
+
+export const api = {
+  health: () => request("GET", "/api/health"),
+  login: (password) => request("POST", "/api/login", { password }),
+  logout: () => request("POST", "/api/logout"),
+  summary: () => request("GET", "/api/summary"),
+  journal: (limit = 200) => request("GET", `/api/journal?limit=${limit}`),
+  tasks: () => request("GET", "/api/tasks"),
+  samba: () => request("GET", "/api/samba"),
+  enableSamba: (confirm) => request("POST", `/api/samba/enable?confirm=${confirm ? "true" : "false"}`),
+  addShare: (share) => request("POST", "/api/shares", share),
+  removeShare: (name, confirm) =>
+    request("DELETE", `/api/shares/${encodeURIComponent(name)}?confirm=${confirm ? "true" : "false"}`),
+};
