@@ -11,4 +11,6 @@ pub mod guard;
 pub mod mbr;
 pub mod mounts;
 pub mod procfs;
+pub mod raid;
+pub mod sensors;
 pub mod source;

@@ -30,6 +30,18 @@ does not start on a file it only half understands.
 | `log_dir` | `"/var/log/feroxd"` | Where the journal is kept. |
 | `log_retention_days` | `7` | Journal files older than this are deleted. `0` keeps them by size only. |
 | `log_max_megabytes` | `20` | Size limit of the journal. `0` keeps it by age only. |
+| `state_dir` | `"/var/lib/feroxd"` | Where Feroxd keeps what it must remember (the record of the last update). |
+
+### Updates
+
+The `[updates]` section (see [updates.md](updates.md)):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Update the packages by itself. It only runs on a machine that can. |
+| `interval_days` | `7` | Days between two updates. |
+| `hour` | `3` | The hour (UTC, 0 to 23) the update starts at. |
+| `command` | none | A program and its arguments that replace apt. |
 
 The users of the interface and their permissions are in `users.toml`, in the same folder. It is written by Feroxd
 (`feroxd user ...`): see [permissions.md](permissions.md).

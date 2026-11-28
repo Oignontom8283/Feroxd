@@ -7,12 +7,16 @@ mod auth;
 mod cli;
 mod config;
 mod fsutil;
+mod limits;
 mod machine;
+mod metrics;
 mod permissions;
 mod prompt;
 mod samba;
 mod serve;
+mod storage;
 mod ui;
+mod updates;
 mod webusers;
 
 use std::process::ExitCode;

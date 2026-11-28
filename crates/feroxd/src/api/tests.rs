@@ -1513,3 +1513,495 @@ async fn a_user_taken_out_of_the_file_by_another_program_is_logged_out() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+// ------------------------------------------------------------------------------------------ monitoring
+
+fn nas_with_sensors_and_raid() -> FakeFs {
+    reference_nas()
+        .with("/sys/class/hwmon/hwmon0/name", "adt7475\n")
+        .with("/sys/class/hwmon/hwmon0/temp1_input", "41500\n")
+        .with("/sys/class/hwmon/hwmon0/fan1_input", "2310\n")
+        .with("/sys/block/md0/md/level", "raid1\n")
+        .with("/sys/block/md0/md/array_state", "active\n")
+        .with("/sys/block/md0/md/raid_disks", "2\n")
+        .with("/sys/block/md0/md/degraded", "1\n")
+        .with("/sys/block/md0/md/sync_action", "recover\n")
+        .with("/sys/block/md0/md/sync_completed", "1000 / 4000\n")
+        .with("/sys/block/md0/md/sync_speed", "40000\n")
+        .with("/sys/block/md0/md/dev-sda3/slot", "0\n")
+        .with("/sys/block/md0/md/dev-sda3/state", "in_sync\n")
+        .with("/sys/block/md0/md/dev-sdb3/state", "spare\n")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_summary_shows_what_the_raid_is_doing_now() {
+    let app = router(state_with(nas_with_sensors_and_raid(), password()));
+    let cookie = logged_in(&app).await;
+    let (_, _, body) = send(&app, get("/api/summary", Some(&cookie))).await;
+    let raid = &body["raids"][0];
+    assert_eq!(raid["name"], "md0");
+    assert_eq!(raid["level"], "raid1");
+    assert_eq!(raid["degraded"], 1);
+    assert_eq!(raid["activity"]["action"], "recover");
+    assert_eq!(raid["activity"]["percent"], 25.0);
+    assert_eq!(raid["members"][0]["device"], "sda3");
+    assert_eq!(raid["members"][1]["state"], "spare");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_home_page_gets_its_history_sensors_and_last_alert() {
+    let state = state_with(nas_with_sensors_and_raid(), password());
+    let app = router(state.clone());
+    assert_eq!(
+        send(&app, get("/api/metrics", None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let cookie = logged_in(&app).await;
+    state.metrics.sample(state.source.as_ref());
+    state.journal.info("test", "nothing wrong");
+    state.journal.warn("samba", "something odd");
+    state.journal.info("test", "fine again");
+    let (status, _, body) = send(&app, get("/api/metrics", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["interval_seconds"], 5);
+    assert_eq!(body["memory"].as_array().unwrap().len(), 1);
+    assert_eq!(body["temperatures"][0]["celsius"], 41.5);
+    assert_eq!(body["fans"][0]["rpm"], 2310);
+    assert_eq!(body["last_alert"]["level"], "WARN");
+    assert_eq!(body["last_alert"]["message"], "something odd");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_metrics_need_a_permission() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    assert_eq!(
+        send(&app, get("/api/metrics", Some(&anna))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        give(&app, &admin, "anna", &["home.view"]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, get("/api/metrics", Some(&anna))).await.0,
+        StatusCode::OK
+    );
+}
+
+// ------------------------------------------------------------------------------------- home widgets
+
+#[tokio::test(flavor = "current_thread")]
+async fn everybody_chooses_what_their_own_home_page_shows() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    let (status, _, view) = send(&app, get("/api/me/home", Some(&anna))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["chosen"], false);
+    assert!(
+        view["widgets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "cpu_graph"),
+        "the default set"
+    );
+    assert!(view["catalog"].as_array().unwrap().len() > view["widgets"].as_array().unwrap().len());
+
+    // no permission is needed to choose for oneself
+    let put = |cookie: &str, list: serde_json::Value| {
+        request(
+            "PUT",
+            "/api/me/home",
+            Some(cookie),
+            Some(serde_json::json!({ "widgets": list })),
+        )
+    };
+    assert_eq!(
+        send(
+            &app,
+            put(&anna, serde_json::json!(["memory_bar", "uptime"]))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, _, view) = send(&app, get("/api/me/home", Some(&anna))).await;
+    assert_eq!(
+        (view["chosen"].clone(), view["widgets"].clone()),
+        (
+            serde_json::json!(true),
+            serde_json::json!(["memory_bar", "uptime"])
+        )
+    );
+    // ... and it is theirs only
+    let (_, _, other) = send(&app, get("/api/me/home", Some(&admin))).await;
+    assert_eq!(other["chosen"], false);
+    // nonsense and repeats are refused
+    assert_eq!(
+        send(&app, put(&anna, serde_json::json!(["nonsense"])))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send(&app, put(&anna, serde_json::json!(["uptime", "uptime"])))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    // an empty page is a valid choice
+    assert_eq!(
+        send(&app, put(&anna, serde_json::json!([]))).await.0,
+        StatusCode::OK
+    );
+    let (_, _, view) = send(&app, get("/api/me/home", Some(&anna))).await;
+    assert!(view["chosen"] == true && view["widgets"].as_array().unwrap().is_empty());
+    assert_eq!(
+        send(&app, get("/api/me/home", None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+// ----------------------------------------------------------------------------------------------- storage
+
+/// The reference NAS plus a second blank disk (sdd); the tools are pretend ones that always work.
+fn storage_app() -> (
+    Router,
+    Shared,
+    tempfile::TempDir,
+    Arc<feroxd_sys::exec::fake::FakeRunner>,
+) {
+    let source = reference_nas()
+        .with("/sys/block/sdd/size", "1953525168\n")
+        .with("/sys/block/sdd/dev", "8:48\n")
+        .with("/sys/block/md0/md/level", "raid1\n")
+        .with("/sys/block/md0/md/array_state", "clean\n");
+    let runner = Arc::new(
+        feroxd_sys::exec::fake::FakeRunner::new()
+            .on("sfdisk --version", 0, "sfdisk from util-linux 2.38.1\n", "")
+            .on("mdadm --version", 0, "", "mdadm - v4.2 - 2021-12-30\n")
+            .on("mkfs.ext4 -V", 0, "", "mke2fs 1.47.0 (5-Feb-2023)\n")
+            .on("sfdisk --wipe", 0, "", "")
+            .on("mdadm --create", 0, "", "")
+            .on("mdadm /dev", 0, "", "")
+            .on("mkfs.ext4 -F", 0, "", "")
+            .on("blkid", 0, "1c3d6b8e-0a52-4d58-9f1b-3c7a1f0e9d11\n", "")
+            .on("mount", 0, "", "")
+            .on("umount", 0, "", "")
+            .on("udevadm", 0, "", ""),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fstab"), "# system\n").unwrap();
+    let mut state = state_with(source, password());
+    {
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.runner = runner.clone();
+        inner.fstab = dir.path().join("fstab");
+        inner.volumes_dir = dir.path().join("volumes");
+        inner.storage_settle = Duration::ZERO;
+    }
+    (router(state.clone()), state, dir, runner)
+}
+
+async fn finished(state: &Shared, started: &Value) -> feroxd_core::tasks::Task {
+    let id = feroxd_core::tasks::TaskId(u32::try_from(started["task"].as_u64().unwrap()).unwrap());
+    for _ in 0..100 {
+        if let Some(task) = state.tasks.get(id) {
+            if task.state.is_finished() {
+                return task;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the task did not end");
+}
+
+fn confirm_body(extra: Value, confirm: &str) -> Value {
+    let mut body = extra;
+    body["confirm"] = confirm.into();
+    body
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_free_disk_is_partitioned_in_a_task_after_a_typed_confirmation() {
+    let (app, state, _dir, runner) = storage_app();
+    let admin = logged_in(&app).await;
+    let layout = serde_json::json!({ "partitions": [{ "size_mib": 100 }, {}] });
+    let wrong = post_json(
+        "/api/disks/sdd/partition",
+        &admin,
+        confirm_body(layout.clone(), "sdc"),
+    );
+    let (status, _, body) = send(&app, wrong).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        runner.calls().is_empty(),
+        "nothing runs without the right confirmation"
+    );
+
+    let (status, _, started) = send(
+        &app,
+        post_json(
+            "/api/disks/sdd/partition",
+            &admin,
+            confirm_body(layout, "sdd"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let task = finished(&state, &started).await;
+    assert!(
+        format!("{:?}", task.state).contains("Succeeded"),
+        "{task:?}"
+    );
+    assert!(task.title.contains("Partition sdd"));
+    let inputs = runner.inputs();
+    assert_eq!(inputs[0].1, "label: gpt\nsize=100MiB, type=L\ntype=L\n");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn what_carries_the_system_is_refused_with_the_reasons_and_nothing_runs() {
+    let (app, _state, _dir, runner) = storage_app();
+    let admin = logged_in(&app).await;
+    for (uri, name, body) in [
+        (
+            "/api/disks/sda/partition",
+            "sda",
+            serde_json::json!({ "partitions": [{}] }),
+        ),
+        (
+            "/api/devices/sda3/format",
+            "sda3",
+            serde_json::json!({ "label": "x" }),
+        ),
+        ("/api/devices/md0/format", "md0", serde_json::json!({})),
+    ] {
+        let (status, _, answer) =
+            send(&app, post_json(uri, &admin, confirm_body(body, name))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("not free"),
+            "{answer}"
+        );
+    }
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/devices/nothing/format",
+            &admin,
+            confirm_body(serde_json::json!({}), "nothing"),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_raid_array_is_created_from_free_disks_and_mistakes_are_immediate_errors() {
+    let (app, state, _dir, runner) = storage_app();
+    let admin = logged_in(&app).await;
+    let create = |level: &str, devices: Value, name: &str| {
+        post_json(
+            "/api/raid",
+            &admin,
+            confirm_body(
+                serde_json::json!({ "name": name, "level": level, "devices": devices }),
+                name,
+            ),
+        )
+    };
+    let (status, _, started) =
+        send(&app, create("1", serde_json::json!(["sdc", "sdd"]), "md2")).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let task = finished(&state, &started).await;
+    assert!(
+        format!("{:?}", task.state).contains("Succeeded"),
+        "{task:?}"
+    );
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .any(|c| c.contains("mdadm --create /dev/md2") && c.contains("/dev/sdc /dev/sdd"))
+    );
+
+    assert_eq!(
+        send(&app, create("1", serde_json::json!(["sda3", "sdd"]), "md3"))
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "a disk of the system"
+    );
+    assert_eq!(
+        send(&app, create("1", serde_json::json!(["sdc", "sdd"]), "md0"))
+            .await
+            .0,
+        StatusCode::CONFLICT,
+        "the name exists"
+    );
+    assert_eq!(
+        send(&app, create("9", serde_json::json!(["sdc", "sdd"]), "md3"))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send(&app, create("5", serde_json::json!(["sdc", "sdd"]), "md3"))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST,
+        "too few disks"
+    );
+    assert_eq!(
+        send(
+            &app,
+            create("1", serde_json::json!(["sdc", "sdd"]), "disk1")
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_disk_can_be_added_to_the_array_of_the_system_but_that_array_cannot_be_stopped() {
+    let (app, state, _dir, runner) = storage_app();
+    let admin = logged_in(&app).await;
+    let add = post_json(
+        "/api/raid/md0/add",
+        &admin,
+        confirm_body(serde_json::json!({ "device": "sdd" }), "sdd"),
+    );
+    let (status, _, started) = send(&app, add).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    finished(&state, &started).await;
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .any(|c| c == "mdadm /dev/md0 --add /dev/sdd")
+    );
+    let (status, _, body) = send(
+        &app,
+        post_json("/api/raid/md0/stop", &admin, serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(runner.calls().iter().all(|c| !c.contains("--stop")));
+    let (status, _, _) = send(
+        &app,
+        post_json("/api/raid/md9/stop", &admin, serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_volume_is_created_listed_and_removed() {
+    let (app, state, dir, _runner) = storage_app();
+    let admin = logged_in(&app).await;
+    let create = post_json(
+        "/api/volumes",
+        &admin,
+        confirm_body(
+            serde_json::json!({ "name": "data", "device": "sdd" }),
+            "sdd",
+        ),
+    );
+    let (status, _, started) = send(&app, create).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let task = finished(&state, &started).await;
+    assert!(
+        format!("{:?}", task.state).contains("Succeeded"),
+        "{task:?}"
+    );
+    let (_, _, volumes) = send(&app, get("/api/volumes", Some(&admin))).await;
+    assert_eq!(volumes[0]["name"], "data");
+    assert_eq!(
+        volumes[0]["mounted"], false,
+        "the pretend machine does not really mount"
+    );
+    assert!(
+        std::fs::read_to_string(dir.path().join("fstab"))
+            .unwrap()
+            .contains("feroxd:volume data")
+    );
+    let bad = post_json(
+        "/api/volumes",
+        &admin,
+        confirm_body(serde_json::json!({ "name": "a b", "device": "sdc" }), "sdc"),
+    );
+    assert_eq!(send(&app, bad).await.0, StatusCode::BAD_REQUEST);
+    let (status, _, started) = send(
+        &app,
+        request("DELETE", "/api/volumes/data", Some(&admin), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    finished(&state, &started).await;
+    assert!(
+        !std::fs::read_to_string(dir.path().join("fstab"))
+            .unwrap()
+            .contains("feroxd:volume")
+    );
+    assert_eq!(
+        send(
+            &app,
+            request("DELETE", "/api/volumes/data", Some(&admin), None)
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn changing_the_disks_needs_its_own_permissions() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    let partition = |cookie: &str| {
+        post_json(
+            "/api/disks/sdc/partition",
+            cookie,
+            confirm_body(serde_json::json!({ "partitions": [{}] }), "sdc"),
+        )
+    };
+    assert_eq!(send(&app, partition(&anna)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        give(&app, &admin, "anna", &["disks.view"]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, partition(&anna)).await.0,
+        StatusCode::FORBIDDEN,
+        "seeing is not changing"
+    );
+    let raid = post_json(
+        "/api/raid",
+        &anna,
+        confirm_body(
+            serde_json::json!({ "name": "md2", "level": "1", "devices": ["a", "b"] }),
+            "md2",
+        ),
+    );
+    assert_eq!(send(&app, raid).await.0, StatusCode::FORBIDDEN);
+    let volume = post_json(
+        "/api/volumes",
+        &anna,
+        confirm_body(serde_json::json!({ "name": "x", "device": "sdc" }), "sdc"),
+    );
+    assert_eq!(send(&app, volume).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        send(&app, get("/api/volumes", Some(&anna))).await.0,
+        StatusCode::OK,
+        "the list needs only disks.view"
+    );
+    // managing includes seeing
+    assert_eq!(
+        give(&app, &admin, "anna", &["raid.manage"]).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, get("/api/volumes", Some(&anna))).await.0,
+        StatusCode::OK
+    );
+}

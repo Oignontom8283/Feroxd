@@ -76,6 +76,26 @@ pub enum Command {
     },
     /// List what a user of the interface may be allowed to do
     Permissions,
+    /// Partition and format disks
+    Disk {
+        #[command(subcommand)]
+        action: DiskAction,
+    },
+    /// RAID arrays
+    Raid {
+        #[command(subcommand)]
+        action: RaidAction,
+    },
+    /// The volumes of Feroxd (a file system mounted in /srv/volumes)
+    Volume {
+        #[command(subcommand)]
+        action: VolumeAction,
+    },
+    /// The automatic updates of the packages
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
     /// The users who can use the shares
     User {
         #[command(subcommand)]
@@ -201,6 +221,98 @@ pub enum GroupAction {
         #[arg(long)]
         confirm: bool,
     },
+}
+
+/// What to do with disks.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum DiskAction {
+    /// Wipe a disk and give it a new GPT partition table
+    Partition {
+        /// The disk (sdc)
+        disk: String,
+        /// A partition: a size in MiB, or `rest` for what is left (repeat, in order; default: one partition)
+        #[arg(long = "part", value_name = "MIB|rest")]
+        parts: Vec<String>,
+        /// Type the name of the disk to confirm that it is wiped
+        #[arg(long, value_name = "NAME")]
+        confirm: String,
+    },
+    /// Make an ext4 file system on a disk or partition, erasing it
+    Format {
+        /// The disk or partition (sdc1)
+        device: String,
+        /// A label (up to 16 letters, digits, - and _)
+        #[arg(long, default_value = "")]
+        label: String,
+        /// Type the name of the device to confirm that it is erased
+        #[arg(long, value_name = "NAME")]
+        confirm: String,
+    },
+}
+
+/// What to do with RAID arrays.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum RaidAction {
+    /// Create an array from free disks or partitions, erasing them
+    Create {
+        /// The name of the array (md1)
+        name: String,
+        /// 0, 1, 5, 6 or 10
+        #[arg(long)]
+        level: String,
+        /// The disks or partitions
+        #[arg(required = true)]
+        devices: Vec<String>,
+        /// Type the name of the array to confirm
+        #[arg(long, value_name = "NAME")]
+        confirm: String,
+    },
+    /// Add a free disk to an array (a spare, or the replacement of a failed disk), erasing it
+    Add {
+        /// The array (md0)
+        array: String,
+        /// The disk or partition
+        device: String,
+        /// Type the name of the device to confirm that it is erased
+        #[arg(long, value_name = "NAME")]
+        confirm: String,
+    },
+    /// Stop an array that nothing uses
+    Stop {
+        /// The array
+        array: String,
+    },
+}
+
+/// What to do with volumes.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum VolumeAction {
+    /// List the volumes of Feroxd
+    List,
+    /// Format a free disk or partition and mount it in /srv/volumes/NAME, now and at every start
+    Create {
+        /// The name of the volume
+        name: String,
+        /// The disk or partition
+        device: String,
+        /// Type the name of the device to confirm that it is erased
+        #[arg(long, value_name = "NAME")]
+        confirm: String,
+    },
+    /// Unmount a volume and forget it (the data stays on the disk)
+    Remove {
+        /// The name of the volume
+        name: String,
+    },
+}
+
+/// What to do with the automatic updates.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum UpdateAction {
+    /// Show whether updates are on, whether this machine can do them, and the last one
+    Status,
+    /// Update the packages now (apt, never the kernel, or the command set in the configuration)
+    Run,
 }
 
 /// What to do with Samba itself.
@@ -410,6 +522,69 @@ pub fn main() -> ExitCode {
             ShareAction::Remove { name, confirm } => share_remove(&cli, name, *confirm),
         },
         Command::Permissions => permissions_list(&cli),
+        Command::Disk { action } => match action {
+            DiskAction::Partition {
+                disk,
+                parts,
+                confirm,
+            } => disk_partition(&cli, disk, parts, confirm),
+            DiskAction::Format {
+                device,
+                label,
+                confirm,
+            } => storage_command(
+                &cli,
+                &format!("Format {device}"),
+                device,
+                confirm,
+                |s, free, t| s.format(free, label, t),
+            ),
+        },
+        Command::Raid { action } => match action {
+            RaidAction::Create {
+                name,
+                level,
+                devices,
+                confirm,
+            } => raid_create(&cli, name, level, devices, confirm),
+            RaidAction::Add {
+                array,
+                device,
+                confirm,
+            } => storage_command(
+                &cli,
+                &format!("Add {device} to {array}"),
+                device,
+                confirm,
+                |s, free, t| s.raid_add(array, free, t),
+            ),
+            RaidAction::Stop { array } => storage_command(
+                &cli,
+                &format!("Stop RAID {array}"),
+                array,
+                array,
+                |s, free, t| s.raid_stop(free, t),
+            ),
+        },
+        Command::Volume { action } => match action {
+            VolumeAction::List => volume_list(&cli),
+            VolumeAction::Create {
+                name,
+                device,
+                confirm,
+            } => storage_command(
+                &cli,
+                &format!("Create volume {name}"),
+                device,
+                confirm,
+                |s, free, t| s.volume_create(name, free, t).map(|_| ()),
+            ),
+            VolumeAction::Remove { name } => volume_remove(&cli, name),
+        },
+        Command::Update { action } => match action {
+            UpdateAction::Status => update_status(&cli),
+            UpdateAction::Run => update_run(&cli),
+        },
         Command::User { action } => match action {
             UserAction::List { all } => user_list(&cli, *all),
             UserAction::Grant { name, confirm } => user_grant(&cli, name, *confirm),
@@ -1062,6 +1237,260 @@ fn user_add(cli: &Cli, name: &str, groups: &[String], confirm: bool) -> ExitCode
     })
 }
 
+// ------------------------------------------------------------------------------------------------ storage
+
+/// Runs an operation on the disks as a task, prints what it did and says how it ended.
+fn run_task(
+    cli: &Cli,
+    title: &str,
+    work: impl FnOnce(
+        &crate::storage::Storage<'_>,
+        &feroxd_core::tasks::TaskHandle,
+    ) -> Result<(), crate::storage::StorageError>,
+) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let journal = serve::open_journal(&config);
+    let registry = feroxd_core::tasks::TaskRegistry::new(journal);
+    let task = registry.start(title);
+    let runner = RealRunner::new();
+    let storage = crate::storage::Storage::standard(&runner);
+    let result = work(&storage, &task);
+    let lines = registry
+        .list()
+        .into_iter()
+        .flat_map(|t| t.lines)
+        .collect::<Vec<_>>();
+    match result {
+        Ok(()) => {
+            task.succeed();
+            if cli.json {
+                print_json(&serde_json::json!({ "ok": true, "title": title, "lines": lines }));
+            } else {
+                for line in &lines {
+                    println!("  {line}");
+                }
+                println!("{title}: done");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            task.fail(&e.message);
+            report_error(cli, &e.message)
+        }
+    }
+}
+
+fn checked_confirmation(given: &str, expected: &str) -> Result<(), String> {
+    if given == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "to confirm, give the name {expected:?} with --confirm {expected}"
+        ))
+    }
+}
+
+/// An operation on one free device: the confirmation is the name of the device.
+fn storage_command(
+    cli: &Cli,
+    title: &str,
+    device: &str,
+    confirm: &str,
+    work: impl FnOnce(
+        &crate::storage::Storage<'_>,
+        &crate::storage::Free,
+        &feroxd_core::tasks::TaskHandle,
+    ) -> Result<(), crate::storage::StorageError>,
+) -> ExitCode {
+    if let Err(m) = checked_confirmation(confirm, device) {
+        return report_error(cli, &m);
+    }
+    let summary = match summary_of(cli) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let free = match crate::storage::free_device(&summary, device) {
+        Ok(f) => f,
+        Err(e) => return report_error(cli, &e.message),
+    };
+    run_task(cli, title, |s, t| work(s, &free, t))
+}
+
+fn disk_partition(cli: &Cli, disk: &str, parts: &[String], confirm: &str) -> ExitCode {
+    let mut specs = Vec::new();
+    let default_parts = ["rest".to_owned()];
+    for part in if parts.is_empty() {
+        &default_parts[..]
+    } else {
+        parts
+    } {
+        match part.as_str() {
+            "rest" => specs.push(crate::storage::PartitionSpec { size_mib: None }),
+            n => match n.parse::<u64>() {
+                Ok(mib) if mib > 0 => specs.push(crate::storage::PartitionSpec {
+                    size_mib: Some(mib),
+                }),
+                _ => return report_error(cli, &format!("{n:?} is not a size in MiB (or `rest`)")),
+            },
+        }
+    }
+    storage_command(
+        cli,
+        &format!("Partition {disk}"),
+        disk,
+        confirm,
+        |s, free, t| s.partition(free, &specs, t),
+    )
+}
+
+fn raid_create(cli: &Cli, name: &str, level: &str, devices: &[String], confirm: &str) -> ExitCode {
+    if let Err(m) = checked_confirmation(confirm, name) {
+        return report_error(cli, &m);
+    }
+    if let Err(e) = crate::storage::check_raid_request(name, level, devices.len()) {
+        return report_error(cli, &e.message);
+    }
+    let summary = match summary_of(cli) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    if summary.disks.iter().any(|d| d.name == name) {
+        return report_error(cli, &format!("{name} already exists"));
+    }
+    let mut members = Vec::new();
+    for d in devices {
+        match crate::storage::free_device(&summary, d) {
+            Ok(f) => members.push(f),
+            Err(e) => return report_error(cli, &e.message),
+        }
+    }
+    run_task(cli, &format!("Create RAID {name}"), |s, t| {
+        s.raid_create(name, level, &members, t)
+    })
+}
+
+fn volume_list(cli: &Cli) -> ExitCode {
+    let runner = RealRunner::new();
+    let storage = crate::storage::Storage::standard(&runner);
+    match storage.volumes() {
+        Ok(volumes) => {
+            if cli.json {
+                let rows: Vec<_> = volumes
+                    .iter()
+                    .map(
+                        |(n, d, m)| serde_json::json!({ "name": n, "device": d, "mount_point": m }),
+                    )
+                    .collect();
+                print_json(&rows);
+            } else if volumes.is_empty() {
+                println!("no volume");
+            } else {
+                println!("{:<18} {:<48} MOUNTED AT", "NAME", "DEVICE");
+                for (n, d, m) in &volumes {
+                    println!("{n:<18} {d:<48} {m}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e.message),
+    }
+}
+
+fn volume_remove(cli: &Cli, name: &str) -> ExitCode {
+    run_task(cli, &format!("Remove volume {name}"), |s, t| {
+        s.volume_remove(name, t)
+    })
+}
+
+fn update_status(cli: &Cli) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let runner = RealRunner::new();
+    let status = crate::updates::Updater::new(&runner, &config.state_dir).status(&config.updates);
+    if cli.json {
+        print_json(&status);
+        return ExitCode::SUCCESS;
+    }
+    println!("Updates:  {}", if status.enabled { "on" } else { "off" });
+    println!(
+        "Method:   {}{}",
+        status.method,
+        if status.command.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", status.command.join(" "))
+        }
+    );
+    println!("Capable:  {}", status.problem.as_deref().unwrap_or("yes"));
+    println!(
+        "Every:    {} days, at {:02}:00 UTC",
+        status.interval_days, status.hour
+    );
+    match &status.last {
+        Some(last) => println!(
+            "Last:     {} - {}",
+            if last.ok { "ok" } else { "FAILED" },
+            last.summary
+        ),
+        None => println!("Last:     never"),
+    }
+    ExitCode::SUCCESS
+}
+
+fn update_run(cli: &Cli) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let runner = RealRunner::new();
+    let updater = crate::updates::Updater::new(&runner, &config.state_dir);
+    let status = updater.status(&config.updates);
+    if !status.capable {
+        return report_error(
+            cli,
+            status
+                .problem
+                .as_deref()
+                .unwrap_or("this machine cannot update"),
+        );
+    }
+    let journal = serve::open_journal(&config);
+    let registry = feroxd_core::tasks::TaskRegistry::new(journal);
+    let task = registry.start("Package update");
+    let run = match updater.run(&config.updates, task, crate::updates::now()) {
+        Ok(run) => run,
+        Err(message) => return report_error(cli, &message),
+    };
+    if cli.json {
+        print_json(&run);
+    } else {
+        for task in registry.list() {
+            for line in &task.lines {
+                println!("  {line}");
+            }
+        }
+        println!(
+            "{}: {}",
+            if run.ok {
+                "update done"
+            } else {
+                "update FAILED"
+            },
+            run.summary
+        );
+    }
+    if run.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn permissions_list(cli: &Cli) -> ExitCode {
     if cli.json {
         print_json(&permissions::CATALOG);
@@ -1239,6 +1668,13 @@ fn config_show(cli: &Cli) -> ExitCode {
             "log_dir": config.log_dir.display().to_string(),
             "log_retention_days": config.log_retention_days,
             "log_max_megabytes": config.log_max_megabytes,
+            "state_dir": config.state_dir.display().to_string(),
+            "updates": {
+                "enabled": config.updates.enabled,
+                "interval_days": config.updates.interval_days,
+                "hour": config.updates.hour,
+                "command": config.updates.command,
+            },
         }));
     } else {
         println!(
@@ -1260,6 +1696,17 @@ fn config_show(cli: &Cli) -> ExitCode {
         println!("log_dir = {}", config.log_dir.display());
         println!("log_retention_days = {}", config.log_retention_days);
         println!("log_max_megabytes = {}", config.log_max_megabytes);
+        println!("state_dir = {}", config.state_dir.display());
+        println!(
+            "
+[updates]"
+        );
+        println!("enabled = {}", config.updates.enabled);
+        println!("interval_days = {}", config.updates.interval_days);
+        println!("hour = {}", config.updates.hour);
+        if !config.updates.command.is_empty() {
+            println!("command = {:?}", config.updates.command);
+        }
     }
     ExitCode::SUCCESS
 }
@@ -1556,6 +2003,65 @@ mod tests {
             parse(&["permissions"]).unwrap().command,
             Command::Permissions
         );
+        assert_eq!(
+            parse(&["update", "run"]).unwrap().command,
+            Command::Update {
+                action: UpdateAction::Run
+            }
+        );
+        assert_eq!(
+            parse(&["update", "status"]).unwrap().command,
+            Command::Update {
+                action: UpdateAction::Status
+            }
+        );
+        assert!(parse(&["update"]).is_err());
+        assert!(
+            parse(&["disk", "partition", "sdc"]).is_err(),
+            "a confirmation is required"
+        );
+        assert_eq!(
+            parse(&[
+                "disk",
+                "partition",
+                "sdc",
+                "--part",
+                "100",
+                "--part",
+                "rest",
+                "--confirm",
+                "sdc"
+            ])
+            .unwrap()
+            .command,
+            Command::Disk {
+                action: DiskAction::Partition {
+                    disk: "sdc".to_owned(),
+                    parts: vec!["100".to_owned(), "rest".to_owned()],
+                    confirm: "sdc".to_owned()
+                }
+            }
+        );
+        assert!(
+            parse(&["raid", "create", "md1", "--level", "1", "--confirm", "md1"]).is_err(),
+            "devices are required"
+        );
+        assert!(
+            parse(&[
+                "raid",
+                "create",
+                "md1",
+                "--level",
+                "1",
+                "sdc",
+                "sdd",
+                "--confirm",
+                "md1"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["volume", "create", "data", "sdc"]).is_err());
+        assert!(parse(&["volume", "list"]).is_ok() && parse(&["raid", "stop", "md1"]).is_ok());
         assert!(parse(&["share", "set", "Photos", "--user", "anna", "--everyone"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--nobody", "--everyone"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--nobody"]).is_ok());
@@ -1809,6 +2315,7 @@ mod tests {
                 used_bytes: 250 * 1024 * 1024,
                 available_bytes: 750 * 1024 * 1024,
             }],
+            raids: vec![],
             protected_places: vec![PlaceDto {
                 path: "/".to_owned(),
                 reason: "the running system".to_owned(),
@@ -1834,6 +2341,7 @@ mod tests {
             load: None,
             memory: None,
             volumes: vec![],
+            raids: vec![],
             protected_places: vec![],
             disks: vec![],
             warnings: vec![],

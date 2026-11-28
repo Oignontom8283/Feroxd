@@ -89,6 +89,44 @@ pub fn parse_uptime(text: &str) -> Result<f64, ParseError> {
         .ok_or_else(|| bad("uptime: bad value"))
 }
 
+/// What the processor has done since boot, in the units of `/proc/stat` (1/100 s per processor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTimes {
+    /// Time spent working (everything but idle and waiting for disks).
+    pub busy: u64,
+    /// All the time counted.
+    pub total: u64,
+}
+
+/// Reads the first line of `/proc/stat` (`cpu  user nice system idle iowait irq softirq steal ...`).
+///
+/// # Errors
+/// If the line is missing or has fewer than the first four numbers.
+pub fn parse_cpu_stat(text: &str) -> Result<CpuTimes, ParseError> {
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("cpu ") || l.starts_with("cpu	"))
+        .ok_or_else(|| bad("no cpu line in /proc/stat"))?;
+    let numbers: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .map(|n| {
+            n.parse()
+                .map_err(|_| bad("a counter of /proc/stat is not a number"))
+        })
+        .collect::<Result<_, _>>()?;
+    if numbers.len() < 4 {
+        return Err(bad("/proc/stat has too few counters"));
+    }
+    let total: u64 = numbers.iter().sum();
+    let idle = numbers[3] + numbers.get(4).copied().unwrap_or(0);
+    Ok(CpuTimes {
+        busy: total.saturating_sub(idle),
+        total,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -128,5 +166,44 @@ mod tests {
         assert!(parse_loadavg("high").is_err());
         assert!((parse_uptime("125.62 98.31\n").unwrap() - 125.62).abs() < 1e-9);
         assert!(parse_uptime("").is_err());
+    }
+
+    #[test]
+    fn the_cpu_line_of_proc_stat_gives_busy_and_total_time() {
+        let t = parse_cpu_stat(
+            "cpu  100 10 50 800 30 5 5 0 0 0
+cpu0 1 2 3 4 5 6 7 8 9 10
+intr 1
+",
+        )
+        .unwrap();
+        assert_eq!(t.total, 1000);
+        assert_eq!(
+            t.busy, 170,
+            "everything but idle (800) and waiting for disks (30)"
+        );
+        assert!(
+            parse_cpu_stat(
+                "cpu0 1 2 3 4
+"
+            )
+            .is_err(),
+            "a single processor line is not the total"
+        );
+        assert!(
+            parse_cpu_stat(
+                "cpu  1 2 x 4
+"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_cpu_stat(
+                "cpu  1 2
+"
+            )
+            .is_err()
+        );
+        assert!(parse_cpu_stat("").is_err());
     }
 }

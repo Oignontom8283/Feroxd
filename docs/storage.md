@@ -1,0 +1,62 @@
+# Disks, RAID arrays and volumes
+
+Feroxd can partition and format disks, build RAID arrays and create volumes. All of it destroys what is on the disks
+it is given, so it is guarded in several ways:
+
+- Only a **free** disk or partition is accepted: nothing mounted from it, nothing running on it, not part of a RAID
+  array, and not the disk of the system. `feroxd disks` shows the others as `PROTECTED`, with the reasons. This is
+  checked again by the server, whatever the interface or the command line says.
+- You must **type the name** of what is erased (`--confirm sdc` on the command line, a text box in the interface).
+- The tools that do the work (`sfdisk`, `mdadm`, `mkfs.ext4`, `blkid`) must be installed, and in a version Feroxd has
+  been tested with. Otherwise it refuses and says which one is missing.
+- Every step is a task, and is written in the journal with the commands that ran.
+
+Install the tools with `apt install fdisk mdadm e2fsprogs` (Debian).
+
+## Partitions and file systems
+
+```
+feroxd disk partition sdc --part 200 --part rest --confirm sdc
+feroxd disk format sdc2 --label photos --confirm sdc2
+```
+
+`disk partition` wipes the disk and gives it a new GPT partition table. Each `--part` is a size in MiB, or `rest`
+for what is left (only the last one). Without `--part` the disk gets one partition. `disk format` makes an ext4 file
+system on a disk or a partition; the label is optional (16 letters, digits, `-` and `_`).
+
+## RAID arrays
+
+```
+feroxd raid create md1 --level 1 sdc1 sdd1 --confirm md1
+feroxd raid add md1 sde1 --confirm sde1
+feroxd raid stop md1
+```
+
+Levels 0, 1, 5, 6 and 10. `raid add` adds a disk as a spare, or as the replacement of a failed disk (the array
+rebuilds by itself). `raid stop` stops an array that nothing uses; the disks and their data stay as they are. The
+array that carries the system cannot be stopped.
+
+The disks page shows every property of an array (level, state, size, chunk, members and which ones failed), and,
+while it checks, rebuilds or resyncs, the action with its percentage, speed and remaining time, refreshed every few
+seconds. The home page has a widget for it.
+
+## Volumes
+
+A volume is a file system that Feroxd mounts in `/srv/volumes/NAME`, now and at every start. This is the simple way to
+get a place for your shares on a new disk or array.
+
+```
+feroxd volume create data md1 --confirm md1
+feroxd volume list
+feroxd volume remove data
+```
+
+`volume create` formats the disk, partition or array (ext4), writes a line marked `# feroxd:volume NAME` in
+`/etc/fstab` (by UUID, with `nofail` so a missing disk never stops the machine from starting) and mounts it.
+`volume remove` unmounts it and deletes that line only: the data stays on the disk. A volume that is in use cannot be
+removed, and an array that holds a volume cannot be stopped.
+
+## Permissions
+
+`disks.manage` (partition and format), `raid.manage` and `volumes.manage`. Each one includes seeing the disks.
+See [permissions.md](permissions.md).

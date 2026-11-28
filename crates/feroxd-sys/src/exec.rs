@@ -98,8 +98,13 @@ impl RealRunner {
     /// Where a program is installed, if it is.
     #[must_use]
     pub fn find(program: &str) -> Option<PathBuf> {
-        if program.is_empty() || program.contains('/') {
+        if program.is_empty() {
             return None;
+        }
+        // a program with a path (a command the administrator wrote in the configuration) is used as it is
+        if program.contains('/') {
+            let path = PathBuf::from(program);
+            return (path.is_absolute() && path.is_file()).then_some(path);
         }
         PROGRAM_DIRECTORIES
             .iter()
@@ -142,6 +147,9 @@ impl Runner for RealRunner {
             .args(args)
             .env_clear()
             .env("LC_ALL", "C")
+            // package tools must never stop to ask a question nobody can answer
+            .env("DEBIAN_FRONTEND", "noninteractive")
+            .env("APT_LISTCHANGES_FRONTEND", "none")
             .env("PATH", PROGRAM_DIRECTORIES.join(":"))
             .stdin(if input.is_some() {
                 Stdio::piped()
@@ -295,7 +303,11 @@ mod tests {
     fn programs_are_found_by_bare_name_only() {
         assert!(RealRunner::find("").is_none());
         assert!(RealRunner::find("../bin/sh").is_none());
-        assert!(RealRunner::find("/bin/sh").is_none());
+        assert!(
+            RealRunner::find("bin/sh").is_none(),
+            "a relative path is not looked up"
+        );
+        assert!(RealRunner::find("/no/such/program").is_none());
         assert!(RealRunner::find("no-such-program-xyz").is_none());
     }
 

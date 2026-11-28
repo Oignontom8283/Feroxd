@@ -5,7 +5,10 @@
 import { h, icon, clear } from "../dom.js";
 import { t } from "../i18n.js";
 import * as fmt from "../format.js";
-import { notice, panel, properties, button, grid, pageBar, progress } from "../components.js";
+import { panel, properties, button, grid, pageBar, progress } from "../components.js";
+import { raidCard } from "../widgets.js";
+import { actionButtons, volumesPanel } from "./storage-actions.js";
+import { api } from "../api.js";
 
 const SECTOR = 512;
 let selectedKey = null;
@@ -117,14 +120,21 @@ function details(row) {
   return h("div", {}, properties(props), why);
 }
 
-export function render(summary, { reload }) {
+export async function load() {
+  const [summary, volumes] = await Promise.all([api.summary(), api.volumes().catch(() => [])]);
+  return { summary, volumes };
+}
+
+export function render(data, { reload }) {
+  const { summary, volumes } = data;
   const root = h("div", { class: "page" });
-  root.append(pageBar(t("nav.disks"), button(t("app.reload"), { iconName: "refresh", onClick: reload })));
+  const bar = pageBar(t("nav.disks"), button(t("app.reload"), { iconName: "refresh", onClick: reload }));
+  root.append(bar);
   if (!summary.disks.length) {
     root.append(h("p", { class: "muted pad" }, t("disks.none")));
     return root;
   }
-  root.append(notice("info", "", t("disks.read_only_note")));
+  if (summary.raids.length) root.append(h("div", { class: "widget-stack" }, summary.raids.map(raidCard)));
 
   const rows = rowsOf(summary);
   const volumeOf = (r) => summary.volumes.find((v) => v.source === `/dev/${r.item.name}`);
@@ -140,6 +150,11 @@ export function render(summary, { reload }) {
 
   function draw() {
     const current = rows.find((r) => r.key === selectedKey);
+    bar.querySelectorAll(".action").forEach((b) => b.remove());
+    actionButtons(summary, current, reload).forEach((b) => {
+      b.classList.add("action");
+      bar.append(b);
+    });
     clear(tableHolder).append(
       grid(
         [
@@ -171,6 +186,6 @@ export function render(summary, { reload }) {
     );
   }
   draw();
-  root.append(tableHolder, below);
+  root.append(tableHolder, below, volumesPanel(volumes, reload));
   return root;
 }

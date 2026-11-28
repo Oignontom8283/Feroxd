@@ -1,0 +1,48 @@
+# Running Feroxd all the time
+
+Feroxd is made to run for months on a small machine. A running service uses a few megabytes of memory (about 2 to 5 MB
+on a Debian server, and a short burst of about 20 MB while somebody logs in, because passwords are hashed with a
+deliberately costly function). Everything it remembers is bounded: the history of the graphs, the journal kept in
+memory, the tasks and their lines, the logins.
+
+## What protects it
+
+- It uses a single thread, plus at most four more while something blocks (a command, a password hash).
+- At most 128 connections are served at once, and no more than 16 from the same address; a connection that does
+  nothing for a minute is closed. A machine that opens connections and says nothing cannot starve the others.
+- Every command it runs has a time limit, and updates and disk operations run apart, as tasks, so the interface keeps
+  answering while they work.
+- The journal is kept within `log_retention_days` and `log_max_megabytes`.
+
+## As a service
+
+If Feroxd stops, the service manager must start it again. With systemd, a unit like this does it, and also puts a
+ceiling on the memory so that a fault could never take the machine down with it:
+
+```ini
+[Unit]
+Description=Feroxd NAS interface
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/feroxd --config /etc/feroxd/config.toml run
+Restart=on-failure
+RestartSec=5
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Feroxd must run as root: it creates users, mounts volumes and drives the disks. The interface should only be reachable
+from your own network.
+
+## Looking at it
+
+```
+systemctl status feroxd          # memory and uptime
+journalctl -u feroxd             # what it printed
+feroxd status                    # the state of the machine
+```
+
+The Logs page of the interface shows what Feroxd recorded since it started.
