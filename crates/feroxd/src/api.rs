@@ -3,10 +3,13 @@
 //! Everything except `/api/health` and `/api/login` needs a valid session cookie. Answers are JSON.
 //! What cannot be read is reported in a `warnings` list instead of being invented.
 
+use crate::accounts::{Accounts, Overview};
 use crate::auth::{self, Credentials, LoginLimiter, Sessions, verify_password};
 use crate::config::{self, Settings};
 use crate::machine::{PlaceError, Summary, authorize_share_directory, collect_summary};
-use crate::samba::{ErrorKind as SambaErrorKind, NewShare, Samba, SambaError, SambaStatus, Share};
+use crate::samba::{
+    ErrorKind as SambaErrorKind, NewShare, Samba, SambaError, SambaStatus, Share, ShareChanges,
+};
 use axum::Json;
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State};
@@ -14,7 +17,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use feroxd_core::journal::Journal;
 use feroxd_core::tasks::{TaskRegistry, TaskState};
 use feroxd_sys::exec::Runner;
@@ -50,6 +53,8 @@ pub struct AppState {
     pub runner: Arc<dyn Runner>,
     /// The Samba configuration files: the main one, and the one of the shares Feroxd manages.
     pub samba_files: (PathBuf, PathBuf),
+    /// The Linux lists of users and groups.
+    pub account_files: (PathBuf, PathBuf),
     /// When the daemon started.
     pub started: Instant,
     /// The places that must never be altered: the running system and Feroxd's own files.
@@ -97,6 +102,10 @@ impl AppState {
                 PathBuf::from(crate::samba::DEFAULT_MAIN_CONFIG),
                 PathBuf::from(crate::samba::DEFAULT_INCLUDE),
             ),
+            account_files: (
+                PathBuf::from(crate::accounts::DEFAULT_PASSWD),
+                PathBuf::from(crate::accounts::DEFAULT_GROUP),
+            ),
             started: Instant::now(),
             anchors,
             last_warnings: Mutex::new(Vec::new()),
@@ -124,7 +133,28 @@ pub fn router(state: Shared) -> Router {
             "/api/shares",
             post(share_add).layer(DefaultBodyLimit::max(16 * 1024)),
         )
-        .route("/api/shares/{name}", delete(share_remove))
+        .route(
+            "/api/shares/{name}",
+            delete(share_remove)
+                .patch(share_update)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route("/api/accounts", get(accounts_overview))
+        .route(
+            "/api/users",
+            post(user_add).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/users/{name}", delete(user_remove))
+        .route(
+            "/api/users/{name}/password",
+            post(user_password).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/groups", post(group_add))
+        .route("/api/groups/{name}", delete(group_remove))
+        .route(
+            "/api/groups/{name}/members/{user}",
+            put(member_add).delete(member_remove),
+        )
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
         .with_state(state)
@@ -648,6 +678,207 @@ async fn share_remove(
             ok: true,
             warning: applied.warning,
         }))
+    })
+    .await
+}
+
+/// Changes (some of) the access, description and mode of a share that Feroxd created.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShareUpdateBody {
+    comment: Option<String>,
+    read_only: Option<bool>,
+    guest_ok: Option<bool>,
+    valid_users: Option<Vec<String>>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn share_update(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<ShareUpdateBody>,
+) -> Result<Json<Changed>, ApiError> {
+    blocking(move || {
+        let changes = ShareChanges {
+            comment: body.comment,
+            read_only: body.read_only,
+            guest_ok: body.guest_ok,
+            valid_users: body.valid_users,
+        };
+        let applied = samba_of(&state)
+            .update_share(&name, &changes, body.confirm)
+            .map_err(|e| {
+                state
+                    .journal
+                    .warn("samba", &format!("share {name:?} not changed: {e}"));
+                samba_error(e)
+            })?;
+        state
+            .journal
+            .info("samba", &format!("share {name:?} changed"));
+        Ok(Json(Changed {
+            ok: true,
+            warning: applied.warning,
+        }))
+    })
+    .await
+}
+
+// ------------------------------------------------------------------------------------------- accounts
+
+/// Runs one change of the accounts off the server's thread, and records it in the journal.
+async fn account_change(
+    state: Shared,
+    done: String,
+    change: impl FnOnce(&Accounts<'_>) -> Result<(), SambaError> + Send + 'static,
+) -> Result<Json<Changed>, ApiError> {
+    blocking(move || {
+        let samba = samba_of(&state);
+        let accounts = Accounts::new(
+            state.runner.as_ref(),
+            &samba,
+            state.account_files.0.clone(),
+            state.account_files.1.clone(),
+        );
+        change(&accounts).map_err(|e| {
+            state
+                .journal
+                .warn("accounts", &format!("not done ({done}): {e}"));
+            samba_error(e)
+        })?;
+        state.journal.info("accounts", &done);
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
+    })
+    .await
+}
+
+async fn accounts_overview(
+    State(state): State<Shared>,
+    _auth: Authed,
+) -> Result<Json<Overview>, ApiError> {
+    blocking(move || {
+        let samba = samba_of(&state);
+        Accounts::new(
+            state.runner.as_ref(),
+            &samba,
+            state.account_files.0.clone(),
+            state.account_files.1.clone(),
+        )
+        .overview()
+        .map(Json)
+        .map_err(samba_error)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewUserBody {
+    name: String,
+    password: String,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn user_add(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Json(b): Json<NewUserBody>,
+) -> Result<Json<Changed>, ApiError> {
+    let done = format!("user {} created", b.name);
+    account_change(state, done, move |a| {
+        a.add_user(&b.name, &b.password, &b.groups, b.confirm)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PasswordOfBody {
+    password: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn user_password(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Path(name): Path<String>,
+    Json(b): Json<PasswordOfBody>,
+) -> Result<Json<Changed>, ApiError> {
+    let done = format!("password of user {name} changed");
+    account_change(state, done, move |a| {
+        a.set_password(&name, &b.password, b.confirm)
+    })
+    .await
+}
+
+async fn user_remove(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Path(name): Path<String>,
+    Query(q): Query<ConfirmQuery>,
+) -> Result<Json<Changed>, ApiError> {
+    let done = format!("user {name} removed");
+    account_change(state, done, move |a| a.remove_user(&name, q.confirm)).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewGroupBody {
+    name: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+async fn group_add(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Json(b): Json<NewGroupBody>,
+) -> Result<Json<Changed>, ApiError> {
+    let done = format!("group {} created", b.name);
+    account_change(state, done, move |a| a.add_group(&b.name, b.confirm)).await
+}
+
+async fn group_remove(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Path(name): Path<String>,
+    Query(q): Query<ConfirmQuery>,
+) -> Result<Json<Changed>, ApiError> {
+    let done = format!("group {name} removed");
+    account_change(state, done, move |a| a.remove_group(&name, q.confirm)).await
+}
+
+async fn member_add(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Path((group, user)): Path<(String, String)>,
+    Query(q): Query<ConfirmQuery>,
+) -> Result<Json<Changed>, ApiError> {
+    let done = format!("user {user} added to group {group}");
+    account_change(state, done, move |a| {
+        a.set_member(&group, &user, true, q.confirm)
+    })
+    .await
+}
+
+async fn member_remove(
+    State(state): State<Shared>,
+    _auth: Authed,
+    Path((group, user)): Path<(String, String)>,
+    Query(q): Query<ConfirmQuery>,
+) -> Result<Json<Changed>, ApiError> {
+    let done = format!("user {user} removed from group {group}");
+    account_change(state, done, move |a| {
+        a.set_member(&group, &user, false, q.confirm)
     })
     .await
 }
