@@ -51,6 +51,11 @@ export const api = {
   journal: (limit = 200) => request("GET", `/api/journal?limit=${limit}`),
   tasks: () => request("GET", "/api/tasks"),
   settings: () => request("GET", "/api/settings"),
+  metrics: () => request("GET", "/api/metrics"),
+  home: () => request("GET", "/api/me/home"),
+  setHome: (widgets) => request("PUT", "/api/me/home", { widgets }),
+  updates: () => request("GET", "/api/updates"),
+  runUpdate: () => request("POST", "/api/updates/run"),
   accounts: () => request("GET", "/api/accounts"),
   addUser: (body) => request("POST", "/api/users", body),
   setUserPassword: (name, password, confirm) =>

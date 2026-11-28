@@ -1587,3 +1587,76 @@ async fn the_metrics_need_a_permission() {
         StatusCode::OK
     );
 }
+
+// ------------------------------------------------------------------------------------- home widgets
+
+#[tokio::test(flavor = "current_thread")]
+async fn everybody_chooses_what_their_own_home_page_shows() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    let (status, _, view) = send(&app, get("/api/me/home", Some(&anna))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["chosen"], false);
+    assert!(
+        view["widgets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "cpu_graph"),
+        "the default set"
+    );
+    assert!(view["catalog"].as_array().unwrap().len() > view["widgets"].as_array().unwrap().len());
+
+    // no permission is needed to choose for oneself
+    let put = |cookie: &str, list: serde_json::Value| {
+        request(
+            "PUT",
+            "/api/me/home",
+            Some(cookie),
+            Some(serde_json::json!({ "widgets": list })),
+        )
+    };
+    assert_eq!(
+        send(
+            &app,
+            put(&anna, serde_json::json!(["memory_bar", "uptime"]))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, _, view) = send(&app, get("/api/me/home", Some(&anna))).await;
+    assert_eq!(
+        (view["chosen"].clone(), view["widgets"].clone()),
+        (
+            serde_json::json!(true),
+            serde_json::json!(["memory_bar", "uptime"])
+        )
+    );
+    // ... and it is theirs only
+    let (_, _, other) = send(&app, get("/api/me/home", Some(&admin))).await;
+    assert_eq!(other["chosen"], false);
+    // nonsense and repeats are refused
+    assert_eq!(
+        send(&app, put(&anna, serde_json::json!(["nonsense"])))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        send(&app, put(&anna, serde_json::json!(["uptime", "uptime"])))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    // an empty page is a valid choice
+    assert_eq!(
+        send(&app, put(&anna, serde_json::json!([]))).await.0,
+        StatusCode::OK
+    );
+    let (_, _, view) = send(&app, get("/api/me/home", Some(&anna))).await;
+    assert!(view["chosen"] == true && view["widgets"].as_array().unwrap().is_empty());
+    assert_eq!(
+        send(&app, get("/api/me/home", None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}

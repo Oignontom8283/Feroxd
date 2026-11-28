@@ -143,6 +143,22 @@ input[type="text"], input[type="password"] { width: 100%; }
 .props dt { color: var(--ink-soft); }
 .props dd { margin: 0; word-break: break-word; }
 
+/* ---- home widgets */
+.widgets { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 8px; align-items: start; }
+.widget { min-width: 0; }
+.widget-stack { display: flex; flex-direction: column; gap: 8px; }
+.widget-list { display: flex; flex-direction: column; border: 1px solid var(--line); max-height: 52vh; overflow: auto; }
+.widget-row { display: flex; align-items: center; gap: 8px; padding: 3px 8px; border-bottom: 1px solid var(--line-soft); }
+.widget-row .btn { height: 22px; padding: 0 5px; }
+.chart-box { display: flex; flex-direction: column; gap: 3px; }
+.chart { width: 100%; height: 90px; background: var(--panel); border: 1px solid var(--line); display: block; }
+.chart .grid-line { stroke: var(--line-soft); stroke-width: 1; vector-effect: non-scaling-stroke; }
+.chart .line { stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; stroke-linejoin: round; }
+.chart .area { fill: var(--accent); opacity: 0.18; }
+.chart-foot { display: flex; justify-content: space-between; }
+.raid-activity { margin: 8px 0; display: flex; flex-direction: column; gap: 3px; }
+.raid.bad .props dd .lvl { color: var(--bad); }
+
 /* ---- progress bars */
 .pbar { position: relative; height: 18px; background: var(--panel); border: 1px solid var(--field-line); border-radius: 2px; overflow: hidden; }
 .pfill { position: absolute; inset: 0 auto 0 0; }

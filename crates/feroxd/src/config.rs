@@ -57,6 +57,31 @@ impl fmt::Debug for Secret {
     }
 }
 
+/// The automatic updates of the packages.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdatesConfig {
+    /// Turned on. It only runs if the machine can do it (apt found, or a command given).
+    pub enabled: bool,
+    /// Days between two updates.
+    pub interval_days: u32,
+    /// The hour (UTC, 0 to 23) the update starts at.
+    pub hour: u32,
+    /// A command that replaces apt: the program, then its arguments. Empty means apt.
+    pub command: Vec<String>,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_days: 7,
+            hour: 3,
+            command: Vec::new(),
+        }
+    }
+}
+
 /// All settings.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -77,6 +102,10 @@ pub struct Config {
     pub session_hours: u32,
     /// Where the journal files go.
     pub log_dir: PathBuf,
+    /// Where Feroxd keeps the little it must remember (when the last update ran).
+    pub state_dir: PathBuf,
+    /// The automatic updates of the packages.
+    pub updates: UpdatesConfig,
     /// Journal files older than this many days are deleted (0 = keep by size only).
     pub log_retention_days: u32,
     /// The journal is trimmed to this many megabytes (0 = keep by age only).
@@ -94,6 +123,8 @@ impl Default for Config {
             cert_key: None,
             session_hours: 12,
             log_dir: PathBuf::from("/var/log/feroxd"),
+            state_dir: PathBuf::from("/var/lib/feroxd"),
+            updates: UpdatesConfig::default(),
             log_retention_days: 7,
             log_max_megabytes: 20,
         }
@@ -204,8 +235,22 @@ impl Config {
         if self.log_retention_days > 3650 {
             return Err(invalid("log_retention_days is above ten years"));
         }
-        if !is_absolute(&self.log_dir) {
-            return Err(invalid("log_dir must be an absolute path"));
+        if !is_absolute(&self.log_dir) || !is_absolute(&self.state_dir) {
+            return Err(invalid("log_dir and state_dir must be absolute paths"));
+        }
+        let u = &self.updates;
+        if u.interval_days == 0 || u.interval_days > 365 {
+            return Err(invalid("updates.interval_days must be between 1 and 365"));
+        }
+        if u.hour > 23 {
+            return Err(invalid("updates.hour must be between 0 and 23"));
+        }
+        if u.command
+            .first()
+            .is_some_and(|p| p.is_empty() || p.contains('\0'))
+            || u.command.iter().any(|a| a.contains('\0'))
+        {
+            return Err(invalid("updates.command must start with a program name"));
         }
         if self.cert.is_some() != self.cert_key.is_some() {
             return Err(invalid("cert and cert_key must be given together"));
@@ -272,6 +317,10 @@ pub struct Settings {
     pub session_hours: u32,
     /// Where the journal is kept.
     pub log_dir: String,
+    /// Where Feroxd keeps what it must remember.
+    pub state_dir: String,
+    /// The automatic updates.
+    pub updates: UpdatesConfig,
     /// Journal files older than this are deleted (0 = by size only).
     pub log_retention_days: u32,
     /// Size limit of the journal in megabytes (0 = by age only).
@@ -293,6 +342,8 @@ impl Config {
             password: self.password_state(),
             session_hours: self.session_hours,
             log_dir: self.log_dir.display().to_string(),
+            state_dir: self.state_dir.display().to_string(),
+            updates: self.updates.clone(),
             log_retention_days: self.log_retention_days,
             log_max_megabytes: self.log_max_megabytes,
             cert: self.cert.as_ref().map(|p| p.display().to_string()),
@@ -324,6 +375,16 @@ password = \"{password}\"
 
 # A login stays valid this many hours.
 # session_hours = 12
+
+# Automatic updates of the packages (apt), about once a week, never the kernel. It only runs if this machine can.
+# [updates]
+# enabled = true
+# interval_days = 7
+# hour = 3                       # UTC
+# command = [\"/usr/local/bin/my-update\"]   # replaces apt: the program, then its arguments
+
+# Where Feroxd remembers when the last update ran.
+# state_dir = \"/var/lib/feroxd\"
 
 # The journal: where it is kept, and for how long.
 # log_dir = \"/var/log/feroxd\"

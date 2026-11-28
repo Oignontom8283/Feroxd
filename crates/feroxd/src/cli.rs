@@ -76,6 +76,11 @@ pub enum Command {
     },
     /// List what a user of the interface may be allowed to do
     Permissions,
+    /// The automatic updates of the packages
+    Update {
+        #[command(subcommand)]
+        action: UpdateAction,
+    },
     /// The users who can use the shares
     User {
         #[command(subcommand)]
@@ -201,6 +206,15 @@ pub enum GroupAction {
         #[arg(long)]
         confirm: bool,
     },
+}
+
+/// What to do with the automatic updates.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum UpdateAction {
+    /// Show whether updates are on, whether this machine can do them, and the last one
+    Status,
+    /// Update the packages now (apt, never the kernel, or the command set in the configuration)
+    Run,
 }
 
 /// What to do with Samba itself.
@@ -410,6 +424,10 @@ pub fn main() -> ExitCode {
             ShareAction::Remove { name, confirm } => share_remove(&cli, name, *confirm),
         },
         Command::Permissions => permissions_list(&cli),
+        Command::Update { action } => match action {
+            UpdateAction::Status => update_status(&cli),
+            UpdateAction::Run => update_run(&cli),
+        },
         Command::User { action } => match action {
             UserAction::List { all } => user_list(&cli, *all),
             UserAction::Grant { name, confirm } => user_grant(&cli, name, *confirm),
@@ -1062,6 +1080,92 @@ fn user_add(cli: &Cli, name: &str, groups: &[String], confirm: bool) -> ExitCode
     })
 }
 
+fn update_status(cli: &Cli) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let runner = RealRunner::new();
+    let status = crate::updates::Updater::new(&runner, &config.state_dir).status(&config.updates);
+    if cli.json {
+        print_json(&status);
+        return ExitCode::SUCCESS;
+    }
+    println!("Updates:  {}", if status.enabled { "on" } else { "off" });
+    println!(
+        "Method:   {}{}",
+        status.method,
+        if status.command.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", status.command.join(" "))
+        }
+    );
+    println!("Capable:  {}", status.problem.as_deref().unwrap_or("yes"));
+    println!(
+        "Every:    {} days, at {:02}:00 UTC",
+        status.interval_days, status.hour
+    );
+    match &status.last {
+        Some(last) => println!(
+            "Last:     {} - {}",
+            if last.ok { "ok" } else { "FAILED" },
+            last.summary
+        ),
+        None => println!("Last:     never"),
+    }
+    ExitCode::SUCCESS
+}
+
+fn update_run(cli: &Cli) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let runner = RealRunner::new();
+    let updater = crate::updates::Updater::new(&runner, &config.state_dir);
+    let status = updater.status(&config.updates);
+    if !status.capable {
+        return report_error(
+            cli,
+            status
+                .problem
+                .as_deref()
+                .unwrap_or("this machine cannot update"),
+        );
+    }
+    let journal = serve::open_journal(&config);
+    let registry = feroxd_core::tasks::TaskRegistry::new(journal);
+    let task = registry.start("Package update");
+    let run = match updater.run(&config.updates, task, crate::updates::now()) {
+        Ok(run) => run,
+        Err(message) => return report_error(cli, &message),
+    };
+    if cli.json {
+        print_json(&run);
+    } else {
+        for task in registry.list() {
+            for line in &task.lines {
+                println!("  {line}");
+            }
+        }
+        println!(
+            "{}: {}",
+            if run.ok {
+                "update done"
+            } else {
+                "update FAILED"
+            },
+            run.summary
+        );
+    }
+    if run.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn permissions_list(cli: &Cli) -> ExitCode {
     if cli.json {
         print_json(&permissions::CATALOG);
@@ -1239,6 +1343,13 @@ fn config_show(cli: &Cli) -> ExitCode {
             "log_dir": config.log_dir.display().to_string(),
             "log_retention_days": config.log_retention_days,
             "log_max_megabytes": config.log_max_megabytes,
+            "state_dir": config.state_dir.display().to_string(),
+            "updates": {
+                "enabled": config.updates.enabled,
+                "interval_days": config.updates.interval_days,
+                "hour": config.updates.hour,
+                "command": config.updates.command,
+            },
         }));
     } else {
         println!(
@@ -1260,6 +1371,17 @@ fn config_show(cli: &Cli) -> ExitCode {
         println!("log_dir = {}", config.log_dir.display());
         println!("log_retention_days = {}", config.log_retention_days);
         println!("log_max_megabytes = {}", config.log_max_megabytes);
+        println!("state_dir = {}", config.state_dir.display());
+        println!(
+            "
+[updates]"
+        );
+        println!("enabled = {}", config.updates.enabled);
+        println!("interval_days = {}", config.updates.interval_days);
+        println!("hour = {}", config.updates.hour);
+        if !config.updates.command.is_empty() {
+            println!("command = {:?}", config.updates.command);
+        }
     }
     ExitCode::SUCCESS
 }
@@ -1556,6 +1678,19 @@ mod tests {
             parse(&["permissions"]).unwrap().command,
             Command::Permissions
         );
+        assert_eq!(
+            parse(&["update", "run"]).unwrap().command,
+            Command::Update {
+                action: UpdateAction::Run
+            }
+        );
+        assert_eq!(
+            parse(&["update", "status"]).unwrap().command,
+            Command::Update {
+                action: UpdateAction::Status
+            }
+        );
+        assert!(parse(&["update"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--user", "anna", "--everyone"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--nobody", "--everyone"]).is_err());
         assert!(parse(&["share", "set", "Photos", "--nobody"]).is_ok());

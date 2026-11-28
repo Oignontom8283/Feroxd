@@ -14,6 +14,7 @@ mod prompt;
 mod samba;
 mod serve;
 mod ui;
+mod updates;
 mod webusers;
 
 use std::process::ExitCode;

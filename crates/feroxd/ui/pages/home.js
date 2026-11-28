@@ -1,73 +1,94 @@
-// Home page: the NAS at a glance, and above all how full its storage is.
+// Home page: the NAS at a glance, made of the widgets each person chose (and put in the order they like).
 
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
-import * as fmt from "../format.js";
-import { panel, properties, progress, notice, grid, pageBar } from "../components.js";
+import { api } from "../api.js";
+import { can } from "../perm.js";
+import { notice, pageBar, button, checkbox, openDialog, toast } from "../components.js";
+import * as w from "../widgets.js";
 
-function volumeRow(v) {
-  const room = v.used_bytes + v.available_bytes;
-  return h(
-    "div",
-    { class: "volume" },
-    h("div", { class: "volume-head" }, h("strong", {}, v.mount_point), h("span", { class: "muted" }, `${v.source} · ${v.fs_type}`)),
-    progress(room ? v.used_bytes / room : 0, t("dash.used_of", { used: fmt.size(v.used_bytes), total: fmt.size(v.total_bytes) })),
-    h("div", { class: "muted small" }, t("home.free", { n: fmt.size(v.available_bytes) })),
-  );
+export async function load() {
+  const [summary, metrics, home, updates] = await Promise.all([
+    api.summary(),
+    api.metrics().catch(() => ({ interval_seconds: 5, cpu: [], memory: [], temperatures: [], fans: [], last_alert: null })),
+    api.home(),
+    can("updates.view") ? api.updates().catch(() => null) : Promise.resolve(null),
+  ]);
+  return { summary, metrics, home, updates };
 }
 
-export function render(summary) {
-  const root = h("div", { class: "page" }, pageBar(t("nav.home")));
-  if (summary.warnings.length) {
-    root.append(notice("warn", t("dash.warnings"), h("ul", {}, summary.warnings.map((w) => h("li", {}, w)))));
+/** What each widget needs and how it is drawn. */
+const WIDGETS = {
+  uptime: (d) => w.uptimeWidget(d.summary),
+  load: (d) => w.loadWidget(d.summary),
+  cpu_graph: (d) => w.cpuGraphWidget(d.metrics),
+  memory_graph: (d) => w.memoryGraphWidget(d.metrics),
+  cpu_bar: (d) => w.cpuBarWidget(d.metrics),
+  memory_bar: (d) => w.memoryBarWidget(d.summary),
+  storage_bars: (d) => w.storageWidget(d.summary),
+  raid: (d) => w.raidWidget(d.summary),
+  disks: (d) => w.disksWidget(d.summary),
+  temperatures: (d) => w.temperaturesWidget(d.metrics),
+  fans: (d) => w.fansWidget(d.metrics),
+  last_alert: (d) => w.lastAlertWidget(d.metrics),
+  last_update: (d) => w.lastUpdateWidget(d.updates),
+};
+
+function customizeDialog(home, reload) {
+  // the order starts with what is shown, then comes everything else
+  let order = [...home.widgets, ...home.catalog.filter((c) => !home.widgets.includes(c))];
+  const shown = new Set(home.widgets);
+  const list = h("div", { class: "widget-list" });
+
+  function draw() {
+    list.replaceChildren(
+      ...order.map((id, i) => {
+        const box = checkbox(`w-${id}`, t(`w.${id}`), shown.has(id));
+        box.input.addEventListener("change", () => (box.input.checked ? shown.add(id) : shown.delete(id)));
+        const up = button("", { iconName: "up", onClick: () => move(i, -1), disabled: i === 0 });
+        const down = button("", { iconName: "down", onClick: () => move(i, 1), disabled: i === order.length - 1 });
+        up.setAttribute("aria-label", t("home.up"));
+        down.setAttribute("aria-label", t("home.down"));
+        return h("div", { class: "widget-row" }, box.input, h("label", { for: `w-${id}` }, t(`w.${id}`)), h("span", { class: "spacer" }), up, down);
+      }),
+    );
   }
-
-  const unknown = t("app.unknown");
-  const memory = summary.memory;
-  const nas = panel(
-    t("home.nas"),
-    properties([
-      [t("dash.host"), summary.hostname || unknown],
-      [t("dash.uptime"), summary.uptime_seconds == null ? unknown : fmt.duration(summary.uptime_seconds)],
-      [t("dash.load"), summary.load ? summary.load.map((v) => fmt.number(v)).join("   ") : unknown],
-      [t("dash.version"), summary.version],
-      [
-        t("dash.ram"),
-        memory ? progress(memory.used_kib / memory.total_kib, t("dash.used_of", { used: fmt.kib(memory.used_kib), total: fmt.kib(memory.total_kib) })) : unknown,
-      ],
-      [
-        t("dash.swap"),
-        memory && memory.swap_total_kib > 0
-          ? progress(memory.swap_used_kib / memory.swap_total_kib, t("dash.used_of", { used: fmt.kib(memory.swap_used_kib), total: fmt.kib(memory.swap_total_kib) }))
-          : t("dash.noswap"),
-      ],
-    ]),
-  );
-
-  const storage = panel(
-    t("dash.storage"),
-    summary.volumes.length ? h("div", { class: "volumes" }, summary.volumes.map(volumeRow)) : h("p", { class: "muted" }, t("home.no_volumes")),
-  );
-
-  const disks = panel(
-    t("nav.disks"),
-    grid(
-      [
-        { title: t("disks.col.device"), cell: (d) => h("a", { href: "#/disks" }, d.name) },
-        { title: t("disks.col.size"), cell: (d) => fmt.size(d.size_bytes), class: "num" },
-        {
-          title: t("disks.col.state"),
-          cell: (d) =>
-            d.protected
-              ? h("span", { class: "state protected" }, icon("lock"), t("disks.protected"))
-              : h("span", { class: "state free" }, icon("check"), t("disks.free")),
+  function move(i, by) {
+    const j = i + by;
+    if (j < 0 || j >= order.length) return;
+    [order[i], order[j]] = [order[j], order[i]];
+    draw();
+  }
+  draw();
+  openDialog({
+    title: t("home.customize_title"),
+    body: h("div", {}, h("p", { class: "help" }, t("home.customize_help")), list),
+    actions: [
+      {
+        label: t("users.save"),
+        kind: "primary",
+        run: async () => {
+          await api.setHome(order.filter((id) => shown.has(id)));
+          toast(t("home.saved"));
+          reload();
         },
-      ],
-      summary.disks,
-      { empty: t("disks.none") },
-    ),
-  );
+      },
+    ],
+  });
+}
 
-  root.append(h("div", { class: "cols" }, h("div", { class: "col" }, nas, disks), h("div", { class: "col" }, storage)));
+export function render(data, { reload }) {
+  const root = h("div", { class: "page" }, pageBar(t("nav.home"), button(t("home.customize"), { iconName: "gear", onClick: () => customizeDialog(data.home, reload) })));
+  if (data.summary.warnings.length) {
+    root.append(notice("warn", t("dash.warnings"), h("ul", {}, data.summary.warnings.map((x) => h("li", {}, x)))));
+  }
+  const shown = data.home.widgets.filter((id) => WIDGETS[id]);
+  if (!shown.length) {
+    root.append(h("p", { class: "muted pad" }, t("home.empty")));
+    return root;
+  }
+  root.append(h("div", { class: "widgets" }, shown.map((id) => h("div", { class: "widget", dataset: { widget: id } }, WIDGETS[id](data)))));
   return root;
 }
+
+export { icon };

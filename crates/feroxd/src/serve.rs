@@ -99,8 +99,35 @@ pub fn run(config_path: &Path) -> ExitCode {
         Duration::from_secs(u64::from(config.session_hours) * 3600),
         anchors_for(&config, config_path),
     );
+    let mut state = state;
+    if let Some(inner) = Arc::get_mut(&mut state) {
+        inner.updates = config.updates.clone();
+        inner.state_dir = config.state_dir.clone();
+    }
     let sampled = state.clone();
+    let updating = state.clone();
     let result = runtime.block_on(async {
+        // every ten minutes: is an update due? It runs apart, in a thread, so the interface never waits for it
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                let due = {
+                    let u =
+                        crate::updates::Updater::new(updating.runner.as_ref(), &updating.state_dir);
+                    u.due(&updating.updates, crate::updates::now())
+                };
+                if due {
+                    let shared = updating.clone();
+                    std::thread::spawn(move || {
+                        let task = shared.tasks.start("Package update");
+                        shared.journal.info("updates", "the weekly update starts");
+                        let u =
+                            crate::updates::Updater::new(shared.runner.as_ref(), &shared.state_dir);
+                        let _ = u.run(&shared.updates, task, crate::updates::now());
+                    });
+                }
+            }
+        });
         // a point of the history every few seconds, for as long as the service runs
         tokio::spawn(async move {
             loop {

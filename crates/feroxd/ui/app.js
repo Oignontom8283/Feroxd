@@ -22,8 +22,8 @@ const root = document.getElementById("app");
  * person needs to see it (any one of the permissions; none listed = everybody).
  */
 const ROUTES = {
-  "/": { label: "nav.home", icon: "home", need: ["home.view"], load: api.summary, render: home.render, refresh: 10000 },
-  "/disks": { label: "nav.disks", icon: "disk", need: ["disks.view"], load: api.summary, render: disks.render, refresh: 0 },
+  "/": { label: "nav.home", icon: "home", need: ["home.view"], load: home.load, render: home.render, refresh: 5000 },
+  "/disks": { label: "nav.disks", icon: "disk", need: ["disks.view"], load: api.summary, render: disks.render, refresh: 5000 },
   "/shares": { label: "nav.shares", icon: "folder", need: ["shares.view"], load: shares.load, render: shares.render, refresh: 0 },
   "/users": { label: "nav.users", icon: "users", need: ["users.view"], load: users.load, render: users.render, refresh: 0 },
   "/journal": { label: "nav.journal", icon: "list", need: ["logs.view"], load: journal.load, render: journal.render, refresh: 0 },

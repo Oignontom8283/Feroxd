@@ -6,6 +6,7 @@ import { h, icon, clear } from "../dom.js";
 import { t } from "../i18n.js";
 import * as fmt from "../format.js";
 import { notice, panel, properties, button, grid, pageBar, progress } from "../components.js";
+import { raidCard } from "../widgets.js";
 
 const SECTOR = 512;
 let selectedKey = null;
@@ -125,6 +126,7 @@ export function render(summary, { reload }) {
     return root;
   }
   root.append(notice("info", "", t("disks.read_only_note")));
+  if (summary.raids.length) root.append(h("div", { class: "widget-stack" }, summary.raids.map(raidCard)));
 
   const rows = rowsOf(summary);
   const volumeOf = (r) => summary.volumes.find((v) => v.source === `/dev/${r.item.name}`);

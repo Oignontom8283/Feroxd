@@ -53,6 +53,9 @@ pub struct AppState {
     pub webusers: WebUsers,
     /// The history of the processor and the memory.
     pub metrics: crate::metrics::Metrics,
+    /// The automatic updates: what the configuration says, and where the record is kept.
+    pub updates: crate::config::UpdatesConfig,
+    pub state_dir: PathBuf,
     /// Where machine state is read from.
     pub source: Arc<dyn Source + Send + Sync>,
     /// Runs the programs of the system (Samba...).
@@ -117,6 +120,8 @@ impl AppState {
             settings,
             webusers: WebUsers::new(WebUsers::beside(&config_path)),
             metrics: crate::metrics::Metrics::new(),
+            updates: crate::config::UpdatesConfig::default(),
+            state_dir: PathBuf::from("/var/lib/feroxd"),
             config_path,
             source,
             runner,
@@ -147,9 +152,17 @@ pub fn router(state: Shared) -> Router {
             post(change_own_password).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/permissions", get(permission_catalog))
+        .route(
+            "/api/me/home",
+            get(home_get)
+                .put(home_put)
+                .layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
         .route("/api/metrics", get(metrics))
+        .route("/api/updates", get(updates_status))
+        .route("/api/updates/run", post(updates_run))
         .route("/api/tasks", get(tasks))
         .route("/api/settings", get(settings))
         .route("/api/samba", get(samba_overview))
@@ -466,6 +479,56 @@ async fn me(State(state): State<Shared>, who: Authed) -> Json<Me> {
     })
 }
 
+#[derive(Serialize)]
+struct HomeView {
+    /// What this person sees, in order.
+    widgets: Vec<String>,
+    /// Did they choose, or is it the default?
+    chosen: bool,
+    /// Everything the home page can show.
+    catalog: Vec<&'static str>,
+}
+
+/// The widgets of the home page of the person logged in.
+async fn home_get(State(state): State<Shared>, who: Authed) -> Result<Json<HomeView>, ApiError> {
+    let chosen = state
+        .webusers
+        .home_widgets(&who.user)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(HomeView {
+        chosen: chosen.is_some(),
+        widgets: chosen.unwrap_or_else(|| {
+            crate::webusers::DEFAULT_HOME
+                .iter()
+                .map(|w| (*w).to_owned())
+                .collect()
+        }),
+        catalog: crate::webusers::HOME_WIDGETS.to_vec(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HomeBody {
+    widgets: Vec<String>,
+}
+
+/// Chooses what the home page shows. Everybody may choose for themselves, whatever their permissions.
+async fn home_put(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<HomeBody>,
+) -> Result<Json<Changed>, ApiError> {
+    state
+        .webusers
+        .set_home_widgets(&who.user, &body.widgets)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(Changed {
+        ok: true,
+        warning: None,
+    }))
+}
+
 async fn permission_catalog(_who: Authed) -> Json<&'static [permissions::Permission]> {
     Json(permissions::CATALOG)
 }
@@ -524,6 +587,57 @@ async fn metrics(State(state): State<Shared>, who: Authed) -> Result<Json<Metric
         fans: sensors.fans,
         last_alert,
     }))
+}
+
+async fn updates_status(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<crate::updates::Status>, ApiError> {
+    who.require(&state, "updates.view")?;
+    blocking(move || {
+        Ok(Json(
+            crate::updates::Updater::new(state.runner.as_ref(), &state.state_dir)
+                .status(&state.updates),
+        ))
+    })
+    .await
+}
+
+/// Starts an update now. It runs in the background: the task shows how it goes.
+async fn updates_run(State(state): State<Shared>, who: Authed) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "updates.manage")?;
+    blocking(move || {
+        let updater = crate::updates::Updater::new(state.runner.as_ref(), &state.state_dir);
+        let status = updater.status(&state.updates);
+        if !status.capable {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                status
+                    .problem
+                    .unwrap_or_else(|| "this machine cannot update".to_owned()),
+            ));
+        }
+        if status.running {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "an update is already running",
+            ));
+        }
+        state
+            .journal
+            .info("updates", &format!("update started by {}", who.user));
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            let task = shared.tasks.start("Package update");
+            let updater = crate::updates::Updater::new(shared.runner.as_ref(), &shared.state_dir);
+            let _ = updater.run(&shared.updates, task, crate::updates::now());
+        });
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]

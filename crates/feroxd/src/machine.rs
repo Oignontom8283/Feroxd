@@ -351,6 +351,10 @@ pub fn anchors_for(config: &Config, config_path: &Path) -> Vec<Anchor> {
         "the journal of Feroxd",
     ));
     anchors.push(Anchor::new(
+        resolve(&config.state_dir),
+        "the state of Feroxd",
+    ));
+    anchors.push(Anchor::new(
         resolve(config_path),
         "the configuration of Feroxd",
     ));

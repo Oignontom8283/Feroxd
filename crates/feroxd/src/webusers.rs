@@ -31,11 +31,81 @@ pub struct Record {
     pub permissions: Vec<String>,
 }
 
+/// What a person chose to see, kept apart from their permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Prefs {
+    /// The widgets of the home page, in order. Empty means the person never chose: the default set is shown.
+    pub home: Vec<String>,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct FileContent {
     #[serde(default)]
     users: BTreeMap<String, Record>,
+    #[serde(default)]
+    prefs: BTreeMap<String, Prefs>,
+}
+
+/// The widgets the home page can show, in the order of the default layout.
+pub const HOME_WIDGETS: [&str; 13] = [
+    "uptime",
+    "load",
+    "cpu_graph",
+    "memory_graph",
+    "cpu_bar",
+    "memory_bar",
+    "storage_bars",
+    "raid",
+    "disks",
+    "temperatures",
+    "fans",
+    "last_alert",
+    "last_update",
+];
+
+/// The widgets shown to somebody who never chose.
+pub const DEFAULT_HOME: [&str; 8] = [
+    "uptime",
+    "cpu_graph",
+    "memory_graph",
+    "storage_bars",
+    "raid",
+    "temperatures",
+    "fans",
+    "last_alert",
+];
+
+/// Checks a list of widgets somebody wants to see.
+///
+/// # Errors
+/// If a word is not a widget, or one is given twice.
+pub fn validate_widgets(list: &[String]) -> Result<(), String> {
+    for (i, w) in list.iter().enumerate() {
+        if !HOME_WIDGETS.contains(&w.as_str()) {
+            return Err(format!("{w:?} is not something the home page can show"));
+        }
+        if list[..i].contains(w) {
+            return Err(format!("{w:?} is given twice"));
+        }
+    }
+    Ok(())
+}
+
+/// A top-level table of the document, created if it is not there, and written without its own header.
+fn implicit_table<'d>(doc: &'d mut DocumentMut, name: &str) -> Result<&'d mut Table, String> {
+    let table = doc
+        .entry(name)
+        .or_insert_with(|| {
+            let mut t = Table::new();
+            t.set_implicit(true);
+            Item::Table(t)
+        })
+        .as_table_mut()
+        .ok_or_else(|| format!("the file has a {name:?} that is not a table"))?;
+    table.set_implicit(true);
+    Ok(table)
 }
 
 type Cache = Option<(SystemTime, u64, BTreeMap<String, Record>)>;
@@ -106,7 +176,10 @@ impl WebUsers {
     }
 
     /// Changes the file: reads it, lets `change` edit the document, writes it back whole.
-    fn edit(&self, change: impl FnOnce(&mut Table) -> Result<(), String>) -> Result<(), String> {
+    fn edit_doc(
+        &self,
+        change: impl FnOnce(&mut DocumentMut) -> Result<(), String>,
+    ) -> Result<(), String> {
         let _w = self
             .write
             .lock()
@@ -122,22 +195,9 @@ impl WebUsers {
         let mut doc: DocumentMut = text
             .parse()
             .map_err(|e: toml_edit::TomlError| e.to_string())?;
-        let users = doc
-            .entry("users")
-            .or_insert_with(|| {
-                let mut t = Table::new();
-                t.set_implicit(true);
-                Item::Table(t)
-            })
-            .as_table_mut()
-            .ok_or("the file has a \"users\" that is not a table")?;
-        users.set_implicit(true);
-        change(users)?;
+        change(&mut doc)?;
         let out = if created {
-            format!(
-                "{HEADER}
-{doc}"
-            )
+            format!("{HEADER}\n{doc}")
         } else {
             doc.to_string()
         };
@@ -148,6 +208,11 @@ impl WebUsers {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
+    }
+
+    /// Changes the `[users]` table.
+    fn edit(&self, change: impl FnOnce(&mut Table) -> Result<(), String>) -> Result<(), String> {
+        self.edit_doc(|doc| change(implicit_table(doc, "users")?))
     }
 
     /// Gives a user a password for the interface (creating the user without permissions if it is new).
@@ -196,8 +261,48 @@ impl WebUsers {
     /// # Errors
     /// If the file cannot be read or written.
     pub fn remove(&self, name: &str) -> Result<(), String> {
-        self.edit(|users| {
-            users.remove(name);
+        self.edit_doc(|doc| {
+            implicit_table(doc, "users")?.remove(name);
+            if let Some(prefs) = doc.get_mut("prefs").and_then(Item::as_table_mut) {
+                prefs.remove(name);
+            }
+            Ok(())
+        })
+    }
+
+    /// What a person chose to see on the home page, if they chose.
+    ///
+    /// # Errors
+    /// If the file exists and cannot be read.
+    pub fn home_widgets(&self, name: &str) -> Result<Option<Vec<String>>, String> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read {}: {e}", self.path.display())),
+        };
+        let file: FileContent = toml::from_str(&text)
+            .map_err(|e| format!("{} cannot be read: {e}", self.path.display()))?;
+        Ok(file.prefs.get(name).map(|p| p.home.clone()))
+    }
+
+    /// Sets what a person sees on the home page (an empty list means nothing at all).
+    ///
+    /// # Errors
+    /// If a word is not a widget, or the file cannot be read or written.
+    pub fn set_home_widgets(&self, name: &str, list: &[String]) -> Result<(), String> {
+        validate_widgets(list)?;
+        self.edit_doc(|doc| {
+            let prefs = implicit_table(doc, "prefs")?;
+            let person = prefs
+                .entry(name)
+                .or_insert_with(|| Item::Table(Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| format!("prefs.{name} is not a table in the file"))?;
+            let mut array = Array::new();
+            for w in list {
+                array.push(w.as_str());
+            }
+            person["home"] = value(array);
             Ok(())
         })
     }
@@ -332,6 +437,53 @@ mod tests {
         )
         .unwrap();
         assert!(s.all().is_err(), "an unknown key is refused, not ignored");
+    }
+
+    #[test]
+    fn what_a_person_chose_for_the_home_page_is_kept_apart_from_their_permissions() {
+        let (_d, s) = store();
+        assert_eq!(s.home_widgets("anna").unwrap(), None, "never chose");
+        s.set_password_hash("anna", "h").unwrap();
+        s.set_permissions("anna", &["home.view".to_owned()])
+            .unwrap();
+        s.set_home_widgets("anna", &["memory_bar".to_owned(), "uptime".to_owned()])
+            .unwrap();
+        assert_eq!(
+            s.home_widgets("anna").unwrap(),
+            Some(vec!["memory_bar".to_owned(), "uptime".to_owned()])
+        );
+        assert_eq!(
+            s.get("anna").unwrap().unwrap().permissions,
+            vec!["home.view"]
+        );
+        // the administrator is not in [users] but can choose too
+        s.set_home_widgets("admin", &[]).unwrap();
+        assert_eq!(
+            s.home_widgets("admin").unwrap(),
+            Some(vec![]),
+            "an empty choice is a choice"
+        );
+        assert!(s.get("admin").unwrap().is_none());
+        // unknown or repeated widgets are refused and nothing changes
+        assert!(
+            s.set_home_widgets("anna", &["nonsense".to_owned()])
+                .is_err()
+        );
+        assert!(
+            s.set_home_widgets("anna", &["uptime".to_owned(), "uptime".to_owned()])
+                .is_err()
+        );
+        assert_eq!(s.home_widgets("anna").unwrap().unwrap().len(), 2);
+        // removing the user forgets what they chose
+        s.remove("anna").unwrap();
+        assert_eq!(s.home_widgets("anna").unwrap(), None);
+        assert_eq!(s.home_widgets("admin").unwrap(), Some(vec![]));
+    }
+
+    #[test]
+    fn every_default_widget_exists() {
+        assert!(validate_widgets(&DEFAULT_HOME.map(String::from)).is_ok());
+        assert!(validate_widgets(&HOME_WIDGETS.map(String::from)).is_ok());
     }
 
     #[test]

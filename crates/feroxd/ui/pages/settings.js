@@ -4,11 +4,12 @@
 import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { panel, properties, notice, pageBar } from "../components.js";
+import { panel, properties, notice, pageBar, button, toast } from "../components.js";
+import { can } from "../perm.js";
 
 export async function load() {
-  const [settings, samba] = await Promise.all([api.settings(), api.samba()]);
-  return { settings, samba };
+  const [settings, samba, updates] = await Promise.all([api.settings(), api.samba(), can("updates.view") ? api.updates().catch(() => null) : Promise.resolve(null)]);
+  return { settings, samba, updates };
 }
 
 function configPanel(info, version) {
@@ -45,7 +46,36 @@ function sambaPanel(samba) {
   );
 }
 
-export function render(data) {
+function updatesPanel(updates, reload) {
+  if (!updates) return null;
+  const last = updates.last;
+  const run = button(t("updates.run"), { iconName: "refresh", disabled: !(can("updates.manage") && updates.capable) || updates.running });
+  run.addEventListener("click", async () => {
+    run.disabled = true;
+    try {
+      await api.runUpdate();
+      toast(t("updates.started"));
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    setTimeout(reload, 1500);
+  });
+  return panel(
+    t("updates.title"),
+    properties([
+      [t("updates.enabled"), updates.enabled ? t("updates.on") : t("updates.off")],
+      [t("updates.method"), updates.command.length ? `${t("updates.method.command")}: ${updates.command.join(" ")}` : t("updates.method.apt")],
+      [t("updates.capable"), updates.capable ? t("updates.can") : updates.problem],
+      [t("updates.every"), t("updates.every_value", { n: updates.interval_days, hour: String(updates.hour).padStart(2, "0") })],
+      [t("updates.last"), last ? `${new Date(last.time * 1000).toLocaleString()} – ${last.ok ? t("updates.ok") : t("updates.failed")}: ${last.summary}` : t("updates.never")],
+    ]),
+    updates.running ? h("p", { class: "muted" }, t("updates.running")) : null,
+    h("p", {}, run),
+    h("p", { class: "muted small" }, t("updates.hint")),
+  );
+}
+
+export function render(data, { reload }) {
   const root = h("div", { class: "page" }, pageBar(t("settings.title")));
   if (data.samba.status.support === "refused" || data.samba.status.support === "unknown") {
     root.append(notice("warn", "", data.samba.status.explanation));
@@ -55,7 +85,7 @@ export function render(data) {
       "div",
       { class: "cols" },
       h("div", { class: "col" }, configPanel(data.settings, data.settings.version)),
-      h("div", { class: "col" }, sambaPanel(data.samba)),
+      h("div", { class: "col" }, sambaPanel(data.samba), updatesPanel(data.updates, reload)),
     ),
   );
   return root;
