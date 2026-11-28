@@ -129,3 +129,13 @@ test("a partition that is only mounted is not the system: it is in use, and can 
   assert.equal(actionsFor(m, ["p:vde1"]).find((a) => a.id === "format").enabled, false);
   assert.equal(diskRows(m)[0].blocks[0].state, "system", "the array that carries the system");
 });
+
+test("an array whose level is not known does not break the page", () => {
+  const m = machine();
+  m.raids[0].level = null;
+  assert.equal(volumeRows(m)[0].layout, "raid");
+  m.raids[0].state = null;
+  m.raids[0].members = [];
+  assert.doesNotThrow(() => diskRows(m));
+  assert.doesNotThrow(() => volumeRows(m));
+});

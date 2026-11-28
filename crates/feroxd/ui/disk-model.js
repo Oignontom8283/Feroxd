@@ -164,11 +164,17 @@ export function volumeRows(summary, volumes = []) {
   return out;
 }
 
+/** `raid1` for an array of level raid1; plain `raid` when the kernel does not say (an inactive array, for example). */
+export function layoutOfArray(array) {
+  const level = array && typeof array.level === "string" ? array.level.replace("raid", "") : "";
+  return `raid${level}`;
+}
+
 function volumeOf(block, summary, row) {
   const item = block.item;
   const array = block.array || null;
   let layoutName = "simple";
-  if (array) layoutName = `raid${(array.level || "").replace("raid", "")}`;
+  if (array) layoutName = layoutOfArray(array);
   let status = "healthy";
   if (block.state === "system") status = "system";
   else if (block.state === "mounted") status = "mounted";

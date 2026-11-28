@@ -9,7 +9,7 @@ import * as fmt from "../format.js";
 import { button } from "../components.js";
 import { api } from "../api.js";
 import { can } from "../perm.js";
-import { diskRows, volumeRows, findBlock, actionsFor, SECTOR } from "../disk-model.js";
+import { diskRows, volumeRows, findBlock, actionsFor, layoutOfArray, SECTOR } from "../disk-model.js";
 import { openMenu } from "../contextmenu.js";
 import { splitter } from "../splitter.js";
 import { runAction, ACTION_ICON } from "./storage-wizards.js";
@@ -31,7 +31,7 @@ function reasonText(reason) {
 
 function layoutName(layout) {
   if (layout === "simple") return t("disks.layout.simple");
-  return layout.replace("raid", "RAID ");
+  return layout.replace("raid", "RAID ").trim();
 }
 
 function statusText(status) {
@@ -54,7 +54,7 @@ function blockLines(block) {
   if (block.type === "array") {
     const a = block.array;
     status = a && a.activity ? statusText(`activity:${a.activity.action}:${Math.round(a.activity.percent ?? 0)}`) : a && a.degraded ? t("disks.st.degraded") : block.state === "system" ? t("disks.st.system") : t("disks.st.healthy");
-    return [head, `${size}${fs}`, `${layoutName(a ? `raid${(a.level || "").replace("raid", "")}` : "simple")} – ${status}`];
+    return [head, `${size}${fs}`, `${layoutName(a ? layoutOfArray(a) : "simple")} – ${status}`];
   }
   if (block.state === "member") status = t("disks.st.member", { array: (block.holders || []).join(", ") });
   else if (block.state === "system") status = t("disks.st.system");
@@ -202,7 +202,7 @@ export function render(data, { reload }) {
   function drawDisks() {
     const lines = rows.map((row) => {
       const selected = selection.includes(row.id);
-      const kind = row.kind === "array" ? layoutName(`raid${(row.array ? row.array.level : "").replace("raid", "")}`) : t("disks.basic");
+      const kind = row.kind === "array" ? layoutName(layoutOfArray(row.array)) : t("disks.basic");
       const state = row.kind === "array" ? (row.array && row.array.degraded ? t("disks.st.degraded") : t("disks.online")) : t("disks.online");
       const label = h(
         "div",
