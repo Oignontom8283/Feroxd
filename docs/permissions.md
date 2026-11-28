@@ -20,11 +20,16 @@ A new user has **no permission at all**. The administrator gives what each perso
 | `home.view` | See the home page. |
 | `logs.view` | See the logs and the tasks. |
 | `disks.view` | See the disks. |
+| `disks.manage` | Partition and format disks. Includes `disks.view`. |
+| `raid.manage` | Create, extend and stop RAID arrays. Includes `disks.view`. |
+| `volumes.manage` | Create and remove volumes. Includes `disks.view`. |
 | `shares.view` | See the shares. |
 | `shares.manage` | Create, change and remove shares. Includes `shares.view`. |
 | `users.view` | See the users, the groups and their permissions. |
 | `users.manage` | Create and remove users and groups, give permissions. Includes `users.view`. |
 | `settings.view` | See the settings. |
+| `updates.view` | See the state of the automatic updates. |
+| `updates.manage` | Run an update now. Includes `updates.view`. |
 
 `shares.*` stands for every permission of a group, and `*` for all of them.
 

@@ -39,6 +39,10 @@ feroxd [--config FILE] [--json] COMMAND
 | `user perms`, `permissions` | What a user may do in the interface, and the list of permissions: see [permissions.md](permissions.md). |
 | `user grant`, `user revoke` | Let an account that already exists on the machine open shares, or take that back. |
 | `group list`, `group add`, `group remove`, `group join`, `group leave` | The groups of users. |
+| `disk partition`, `disk format` | Wipe a disk and give it a new partition table, or make a file system: see [storage.md](storage.md). |
+| `raid create`, `raid add`, `raid stop` | Build, extend and stop RAID arrays: see [storage.md](storage.md). |
+| `volume list`, `volume create`, `volume remove` | The volumes mounted in `/srv/volumes`: see [storage.md](storage.md). |
+| `update status`, `update run` | The automatic updates: see [updates.md](updates.md). |
 
 The shares are described in [shares.md](shares.md).
 
