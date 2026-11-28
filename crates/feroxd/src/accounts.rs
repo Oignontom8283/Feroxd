@@ -441,7 +441,18 @@ impl<'a> Accounts<'a> {
             .run(
                 "useradd",
                 &[
-                    "-u", &number, "-g", &number, "-M", "-s", shell, "-c", "Feroxd", name,
+                    "-u",
+                    &number,
+                    "-g",
+                    &number,
+                    "-M",
+                    "-d",
+                    "/nonexistent",
+                    "-s",
+                    shell,
+                    "-c",
+                    "Feroxd",
+                    name,
                 ],
                 None,
             )

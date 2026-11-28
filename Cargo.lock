@@ -220,6 +220,7 @@ dependencies = [
  "feroxd-sys",
  "getrandom 0.3.4",
  "http-body-util",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
