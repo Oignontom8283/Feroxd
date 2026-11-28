@@ -21,12 +21,16 @@ With `auth = "none"` there is no login screen. Only do that on a machine that no
 A header bar with the name of the NAS, a language button and the administrator menu; a navigation column at the left;
 the page; and a panel of tasks and logs at the bottom (the arrow at its right hides it).
 
+The navigation column, the panel of tasks and logs, and (on the Disks page) the table of volumes are resized by dragging the
+thin handle on their edge with the mouse or a finger, or with the arrow keys when the handle has the focus; a double
+click (or the Home key) gives back the usual size. The sizes are remembered by the browser.
+
 ## Pages
 
 | Page | What it shows and does |
 |---|---|
 | Home | The NAS at a glance, made of the widgets you choose with **Customize**, in the order you like (each person has their own): uptime, load, graphs and bars of the processor and the memory, how full each volume is, RAID arrays, disks, temperatures, fan speeds, the last warning or error and the last update. Refreshes by itself. |
-| Disks | A grid of the disks and their partitions with their usage, and for the selected one its layout as a bar of partitions (free space between them included) and its details. When it is protected, it says why (the system lives on it, something is mounted from it, a RAID array uses it...). The buttons above the grid partition, format, create RAID arrays, add a disk to one, stop one and create volumes ([storage.md](storage.md)). Arrays show all their properties, and a check or a rebuild live. Below, the volumes of Feroxd. |
+| Disks | Laid out like the disk manager of Windows: the table of **volumes** on top (volume, device, layout, file system, status, capacity, free space), and under it one line per disk or RAID array: its label at the left, then its partitions side by side as wide as they are big, and the unallocated room in black. A RAID array is one line of its own; the partitions that belong to it are shown as members on their disks, so that the room next to them stays visible. **Right click** on anything (or the Menu key) opens what can be done to it; what cannot be done stays in the menu, greyed, with the reason (the system, for example). The same actions are in the bar above. See [storage.md](storage.md). |
 | Shares | The shares Samba serves. **Add** creates one on an existing folder, **Edit** changes who can use it, **Remove** stops sharing one that Feroxd created; the ones written in `smb.conf` are shown but not changed. When Samba has not been prepared yet, a button does it. See [shares.md](shares.md). |
 | Users | The users and groups that can be given access to shares: create them, change a password, put users in groups. See [users.md](users.md). |
 | Logs | What Feroxd recorded since it started, with a filter by level and by text. |

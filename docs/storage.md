@@ -74,6 +74,20 @@ feroxd volume remove data
 `volume remove` unmounts it and deletes that line only: the data stays on the disk. A volume that is in use cannot be
 removed, and an array that holds a volume cannot be stopped.
 
+## From the web interface
+
+On the Disks page, a right click on unallocated room offers **New Feroxd volume** (a partition in that room, ext4, mounted
+in `/srv/volumes/NAME`), **New simple volume** (a partition and ext4, not mounted) and **Create a RAID**. The RAID
+assistant can make a partition of the same size in the room left on several disks (the system disks included), join them
+in an array and put a volume on it, one step after the other, each step a task. Nothing that exists is touched. A
+partition, a volume or an array that is in use shows why it cannot be changed.
+
+## What it uses
+
+`mdadm` for the RAID arrays, `sfdisk` for the partition tables (GPT or MBR), `partx` to tell the kernel about one
+partition, and `mkfs.ext4` and `blkid` for the file systems. There is no LVM: everything can be read back in `/proc` and
+`/sys`.
+
 ## Permissions
 
 `disks.manage` (partition and format), `raid.manage` and `volumes.manage`. Each one includes seeing the disks.
