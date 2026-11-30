@@ -18,8 +18,12 @@ With `auth = "none"` there is no login screen. Only do that on a machine that no
 
 ## Layout
 
-A header bar with the name of the NAS, a language button and the administrator menu; a navigation column at the left;
-the page; and a panel of tasks and logs at the bottom (the arrow at its right hides it).
+A header bar with a language menu, the menu of the account (My account, log out) and, for who holds `system.power`, a
+power menu (turn off, restart, and sleep when the machine can; each asks to confirm); a navigation column at the left;
+the page; and a panel of tasks and logs at the bottom. The panel folds away when its top edge is dragged to the bottom of
+the window (or with the arrow at its right), and comes back when it is dragged up again.
+
+Every window (confirmations, assistants, properties, the login window) can be moved by dragging its title bar.
 
 The navigation column, the panel of tasks and logs, and (on the Disks page) the table of volumes are resized by dragging the
 thin handle on their edge with the mouse or a finger, or with the arrow keys when the handle has the focus; a double

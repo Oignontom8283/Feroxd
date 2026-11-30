@@ -84,6 +84,11 @@ pub const CATALOG: &[Permission] = &[
         group: "updates",
         includes: &["updates.view"],
     },
+    Permission {
+        id: "system.power",
+        group: "system",
+        includes: &[],
+    },
 ];
 
 /// Every permission.

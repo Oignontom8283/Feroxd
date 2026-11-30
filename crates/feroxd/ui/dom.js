@@ -61,10 +61,47 @@ const ICONS = {
   home: "M12 3 2 12h3v8h5v-6h4v6h5v-8h3L12 3z",
   gear: "M19.4 13a7.5 7.5 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.6 7.6 0 0 0-1.7-1L15 3.3h-4l-.4 2.6a7.6 7.6 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.5 7.5 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1c.5.4 1.1.7 1.7 1l.4 2.6h4l.4-2.6c.6-.3 1.2-.6 1.7-1l2.5 1 2-3.5L19.4 13zM12 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z",
   users: "M16 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM8 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0 2c-2.3 0-7 1.2-7 3.5V19h14v-2.5C15 14.2 10.3 13 8 13zm8 0c-.3 0-.6 0-1 .1 1.2.8 2 1.9 2 3.4V19h6v-2.5c0-2.3-4.7-3.5-7-3.5z",
+  power: "M13 3h-2v10h2V3zm4.83 2.17-1.42 1.42A6.92 6.92 0 0 1 19 12a7 7 0 1 1-11.42-5.42L6.17 5.17A8.93 8.93 0 0 0 3 12a9 9 0 0 0 18 0c0-2.74-1.23-5.18-3.17-6.83z",
+  moon: "M12.3 22A10 10 0 0 1 9.4 2.4a1 1 0 0 1 1.2 1.3A8 8 0 0 0 20.3 13.4a1 1 0 0 1 1.3 1.2A10 10 0 0 1 12.3 22z",
   up: "M7 14l5-5 5 5z",
   down: "M7 10l5 5 5-5z",
   chevron: "M7 10l5 5 5-5z",
 };
+
+/**
+ * Lets a window be moved by dragging its title bar (`handle`), with the mouse or a finger. The window keeps inside the
+ * page. Buttons in the bar keep working.
+ */
+export function movable(win, handle) {
+  handle.classList.add("drag-handle");
+  let start = null;
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || event.target.closest("button, a, input, select")) return;
+    const box = win.getBoundingClientRect();
+    // from here on the window is placed by its own coordinates, not centred by the browser
+    win.style.margin = "0";
+    win.style.position = "fixed";
+    win.style.left = `${box.left}px`;
+    win.style.top = `${box.top}px`;
+    start = { x: event.clientX - box.left, y: event.clientY - box.top };
+    handle.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  handle.addEventListener("pointermove", (event) => {
+    if (!start || !handle.hasPointerCapture(event.pointerId)) return;
+    const box = win.getBoundingClientRect();
+    const x = Math.min(Math.max(event.clientX - start.x, 0), window.innerWidth - Math.min(box.width, window.innerWidth));
+    const y = Math.min(Math.max(event.clientY - start.y, 0), window.innerHeight - 30);
+    win.style.left = `${x}px`;
+    win.style.top = `${y}px`;
+  });
+  const done = (event) => {
+    if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+    start = null;
+  };
+  handle.addEventListener("pointerup", done);
+  handle.addEventListener("pointercancel", done);
+}
 
 /** An inline icon. Decorative unless a label is given. */
 export function icon(name, label) {
