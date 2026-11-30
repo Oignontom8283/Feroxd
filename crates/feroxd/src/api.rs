@@ -2575,7 +2575,7 @@ async fn member_remove(
     .await
 }
 
-mod files;
+pub(crate) mod files;
 
 #[cfg(test)]
 mod tests;

@@ -247,8 +247,31 @@ impl Share {
             BENEATH,
         )
         .map_err(|e| from_errno(path, e))?;
-        give(&fd, owner);
+        give(&fd, &dir, owner);
         Ok(File::from(fd))
+    }
+
+    /// Opens a file that is there to write into it, without emptying it (an upload goes on where it stopped).
+    ///
+    /// # Errors
+    /// If it is not a file, or cannot be opened.
+    pub fn open_write(&self, path: &str) -> Result<File, FileError> {
+        let names = split(path)?;
+        let fd = rustix::fs::openat2(
+            self.root.as_fd(),
+            names.join("/").as_str(),
+            OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            BENEATH,
+        )
+        .map_err(|e| from_errno(path, e))?;
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|e| from_io(path, &e))?;
+        if meta.is_file() {
+            Ok(file)
+        } else {
+            Err(FileError::Invalid(format!("{path} is not a file")))
+        }
     }
 
     /// Makes a folder.
@@ -266,7 +289,7 @@ impl Share {
             Mode::empty(),
             BENEATH,
         ) {
-            give(&made, owner);
+            give(&made, &dir, owner);
         }
         Ok(())
     }
@@ -474,6 +497,12 @@ impl Share {
         }
     }
 
+    /// Is something at this path (a link counts, and is not followed)? A path that is not acceptable is nothing.
+    #[must_use]
+    pub fn exists_at(&self, path: &str) -> bool {
+        matches!(self.kind_at(path), Ok(Some(_)))
+    }
+
     /// Is something at this path (a link counts, and is not followed)?
     #[cfg(test)]
     #[must_use]
@@ -499,10 +528,14 @@ fn modified_at(dir: &OwnedFd, name: &std::ffi::OsStr) -> i64 {
     rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_or(0, |s| s.st_mtime)
 }
 
-/// Gives what was made to the account of the person (the group is the one of its folder).
-fn give(fd: &OwnedFd, owner: Owner) {
+/// Gives what was made to the account of the person, in the group of the folder it was made in (as the shares
+/// prepared by Feroxd do with their setgid folders, and as Samba does with `force group`).
+fn give(fd: &OwnedFd, parent: &OwnedFd, owner: Owner) {
     if let Some(uid) = owner.uid {
-        let _ = rustix::fs::fchown(fd, Some(rustix::fs::Uid::from_raw(uid)), None);
+        let gid = rustix::fs::fstat(parent)
+            .ok()
+            .map(|st| rustix::fs::Gid::from_raw(st.st_gid));
+        let _ = rustix::fs::fchown(fd, Some(rustix::fs::Uid::from_raw(uid)), gid);
     }
 }
 
@@ -550,3 +583,22 @@ pub fn uid_of(passwd: &str, user: &str) -> Option<u32> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
+
+/// Gives a file the date it was last changed (seconds since 1970; rustix, right after 2038 on 32-bit too).
+///
+/// # Errors
+/// If the date cannot be set.
+pub fn set_modified(file: &File, seconds: i64) -> io::Result<()> {
+    let when = rustix::fs::Timespec {
+        tv_sec: seconds,
+        tv_nsec: 0,
+    };
+    rustix::fs::futimens(
+        file,
+        &rustix::fs::Timestamps {
+            last_access: when,
+            last_modification: when,
+        },
+    )
+    .map_err(io::Error::from)
+}

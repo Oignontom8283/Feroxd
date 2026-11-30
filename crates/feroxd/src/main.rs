@@ -24,6 +24,7 @@ mod storage;
 mod tar;
 mod ui;
 mod updates;
+mod uploads;
 mod webusers;
 
 use std::process::ExitCode;

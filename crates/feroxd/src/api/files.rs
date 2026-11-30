@@ -26,6 +26,20 @@ pub fn routes() -> Router<Shared> {
             "/api/files/{share}/upload",
             put(upload).layer(DefaultBodyLimit::disable()),
         )
+        .route("/api/files/{share}/uploads", post(upload_start))
+        .route(
+            "/api/files/{share}/uploads/{id}",
+            get(upload_status)
+                .put(upload_part)
+                .delete(upload_cancel)
+                .layer(DefaultBodyLimit::max(
+                    usize::try_from(2 * crate::uploads::PART).unwrap_or(usize::MAX),
+                )),
+        )
+        .route(
+            "/api/files/{share}/uploads/{id}/finish",
+            post(upload_finish),
+        )
         .route("/api/files/{share}/mkdir", post(mkdir))
         .route("/api/files/{share}/rename", post(rename))
         .route("/api/files/{share}/delete", post(delete))
@@ -596,6 +610,296 @@ async fn upload(
         ok: true,
         warning: None,
     }))
+}
+
+// ------------------------------------------------------------------------------------------ uploads in parts
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartBody {
+    path: String,
+    size: u64,
+    #[serde(default)]
+    modified: Option<i64>,
+    #[serde(default)]
+    replace: bool,
+}
+
+#[derive(Serialize)]
+struct Started {
+    id: String,
+    /// How big each part should be.
+    part: u64,
+}
+
+#[derive(Serialize)]
+struct Received {
+    received: u64,
+}
+
+/// The room left where a share lives, if it can be told.
+fn room_of(state: &Shared, user: &str, name: &str) -> Option<u64> {
+    let (def, _) = shares_of_user(state, user)
+        .into_iter()
+        .find(|(s, _)| s.name.eq_ignore_ascii_case(name))?;
+    state
+        .source
+        .usage(&def.path)
+        .ok()
+        .map(|u| u.available_bytes)
+}
+
+fn now() -> i64 {
+    feroxd_core::time::now()
+}
+
+/// Begins an upload in parts: checks the right, the name, that nothing is in the way (unless it is to be replaced)
+/// and that the file fits, then makes the hidden file it is written into.
+async fn upload_start(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(b): Json<StartBody>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (share, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
+        let leaf = b.path.trim_matches('/').rsplit('/').next().unwrap_or("");
+        crate::files::check_name(leaf).map_err(file_error)?;
+        if !b.replace && share.exists_at(&b.path) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("{}: something with this name is already there", b.path),
+            ));
+        }
+        if let Some(room) = room_of(&state, &who.user, &name)
+            && b.size > room
+        {
+            return Err(ApiError::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                format!(
+                    "{} needs {} bytes, the disk has {room} left",
+                    b.path, b.size
+                ),
+            ));
+        }
+        let id = crate::uploads::Uploads::new_id()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let temp = crate::uploads::temp_path(&b.path, &id);
+        share.create_file(&temp, false, owner).map_err(file_error)?;
+        let session = crate::uploads::Session {
+            id: id.clone(),
+            user: who.user.clone(),
+            share: name,
+            path: b.path.trim_matches('/').to_owned(),
+            temp,
+            size: b.size,
+            modified: b.modified,
+            replace: b.replace,
+            touched: now(),
+        };
+        crate::uploads::Uploads::new(&state.state_dir)
+            .save(&session)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(Json(Started {
+            id,
+            part: crate::uploads::PART,
+        }))
+    })
+    .await
+}
+
+fn session_of(
+    state: &Shared,
+    user: &str,
+    name: &str,
+    id: &str,
+) -> Result<(crate::uploads::Session, Share), ApiError> {
+    let s = crate::uploads::Uploads::new(&state.state_dir)
+        .get(id, user)
+        .filter(|s| s.share.eq_ignore_ascii_case(name))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "no such upload (it may have been given up)",
+            )
+        })?;
+    let (share, _, _) = open_share(state, user, name, Right::Write)?;
+    Ok((s, share))
+}
+
+/// How much of an upload arrived (to go on after a cut).
+async fn upload_status(
+    State(state): State<Shared>,
+    who: Authed,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<Json<Received>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (s, share) = session_of(&state, &who.user, &name, &id)?;
+        let file = share.open_write(&s.temp).map_err(file_error)?;
+        Ok(Json(Received {
+            received: file.metadata().map_or(0, |m| m.len()),
+        }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct OffsetQuery {
+    offset: u64,
+}
+
+/// A part of an upload, written at `offset` (a part sent again after a cut replaces what had arrived of it).
+async fn upload_part(
+    State(state): State<Shared>,
+    who: Authed,
+    Path((name, id)): Path<(String, String)>,
+    Query(q): Query<OffsetQuery>,
+    body: Body,
+) -> Result<Json<Received>, ApiError> {
+    use http_body_util::BodyExt;
+    use std::io::{Seek, SeekFrom};
+    who.require(&state, "files.browse")?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let st = state.clone();
+    let user = who.user.clone();
+    let writer = tokio::task::spawn_blocking(move || -> Result<u64, ApiError> {
+        let (mut s, share) = session_of(&st, &user, &name, &id)?;
+        let mut file = share.open_write(&s.temp).map_err(file_error)?;
+        let have = file.metadata().map_or(0, |m| m.len());
+        if q.offset > have {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("only {have} bytes arrived: send from there"),
+            ));
+        }
+        let fail =
+            |e: std::io::Error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        file.set_len(q.offset).map_err(fail)?;
+        file.seek(SeekFrom::Start(q.offset)).map_err(fail)?;
+        let mut at = q.offset;
+        while let Some(chunk) = rx.blocking_recv() {
+            at += chunk.len() as u64;
+            if at > s.size {
+                let _ = file.set_len(q.offset);
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "more bytes than the size announced",
+                ));
+            }
+            file.write_all(&chunk).map_err(fail)?;
+        }
+        file.sync_data().map_err(fail)?;
+        s.touched = now();
+        let _ = crate::uploads::Uploads::new(&st.state_dir).save(&s);
+        Ok(at)
+    });
+    let mut body = body;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Ok(data) = frame.into_data()
+                    && tx.send(data).await.is_err()
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    drop(tx);
+    let received = writer.await.map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the part was interrupted",
+        )
+    })??;
+    Ok(Json(Received { received }))
+}
+
+/// The whole file arrived: it takes its date and its name.
+async fn upload_finish(
+    State(state): State<Shared>,
+    who: Authed,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (s, share) = session_of(&state, &who.user, &name, &id)?;
+        let file = share.open_write(&s.temp).map_err(file_error)?;
+        let have = file.metadata().map_or(0, |m| m.len());
+        if have != s.size {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("{have} of {} bytes arrived", s.size),
+            ));
+        }
+        if let Some(when) = s.modified {
+            let _ = crate::files::set_modified(&file, when);
+        }
+        drop(file);
+        share
+            .move_to(&s.temp, &s.path, s.replace)
+            .map_err(file_error)?;
+        crate::uploads::Uploads::new(&state.state_dir).forget(&id);
+        state.journal.info(
+            "files",
+            &format!(
+                "{} sent {}/{} ({} bytes)",
+                who.user, s.share, s.path, s.size
+            ),
+        );
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
+    })
+    .await
+}
+
+/// Gives up an upload: the hidden file is deleted.
+async fn upload_cancel(
+    State(state): State<Shared>,
+    who: Authed,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (s, share) = session_of(&state, &who.user, &name, &id)?;
+        let _ = share.delete(&s.temp);
+        crate::uploads::Uploads::new(&state.state_dir).forget(&id);
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
+    })
+    .await
+}
+
+/// Gives up the uploads nobody touched for a day (their hidden files are deleted). Run now and then by the service.
+pub fn sweep_uploads(state: &super::AppState) {
+    let uploads = crate::uploads::Uploads::new(&state.state_dir);
+    for s in uploads.abandoned(now()) {
+        if let Some(def) = state
+            .shares
+            .all()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|d| d.name.eq_ignore_ascii_case(&s.share))
+            && let Ok(share) = Share::open(&def.path)
+        {
+            let _ = share.delete(&s.temp);
+        }
+        uploads.forget(&s.id);
+        state.journal.info(
+            "files",
+            &format!(
+                "the upload of {}/{} by {} was given up after a day",
+                s.share, s.path, s.user
+            ),
+        );
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ the changes

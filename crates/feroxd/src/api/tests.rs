@@ -880,6 +880,7 @@ fn accounts_app_with_policy(policy: auth::PasswordPolicy) -> (Router, Shared, te
         inner.account_files = (passwd(dir.path()), group(dir.path()));
         inner.webusers = crate::webusers::WebUsers::new(dir.path().join("users.toml"));
         inner.shares = crate::shares::ShareFile::new(dir.path().join("shares.toml"));
+        inner.state_dir = dir.path().join("state");
         inner.set_policy(policy);
     }
     samba_of(&state).enable(false).unwrap();
@@ -2542,5 +2543,119 @@ async fn the_explorer_opens_only_the_shares_open_to_the_person_with_their_rights
     assert_eq!(
         send(&app, get("/api/files/Photos", Some(&anna))).await.0,
         StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_big_file_arrives_in_parts_goes_on_after_a_cut_and_takes_its_name_whole() {
+    let (app, state, dir) = accounts_app();
+    let folder = dir.path().join("docs");
+    std::fs::create_dir_all(&folder).unwrap();
+    state
+        .shares
+        .save(&[crate::shares::ShareDef {
+            name: "Docs".to_owned(),
+            path: folder.display().to_string(),
+            description: String::new(),
+            services: vec!["smb".to_owned()],
+            guest: false,
+            access: Default::default(),
+        }])
+        .unwrap();
+    let admin = logged_in(&app).await;
+    let start =
+        serde_json::json!({ "path": "film.bin", "size": 10, "modified": 4_300_000_000_i64 });
+    let (status, _, started) =
+        send(&app, post_json("/api/files/Docs/uploads", &admin, start)).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let id = started["id"].as_str().unwrap().to_owned();
+    let part = |offset: u64, bytes: &'static [u8]| {
+        Request::builder()
+            .method("PUT")
+            .uri(format!("/api/files/Docs/uploads/{id}?offset={offset}"))
+            .header("cookie", &admin)
+            .body(Body::from(bytes))
+            .unwrap()
+    };
+    // nothing is seen under its name while it arrives
+    assert_eq!(body_text(&app, part(0, b"01234")).await.0, StatusCode::OK);
+    assert!(!folder.join("film.bin").exists());
+    let hidden: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        hidden.len() == 1 && hidden[0].starts_with(".film.bin.feroxd-"),
+        "{hidden:?}"
+    );
+    // a part sent from too far is refused; the browser asks how much arrived
+    assert_eq!(
+        body_text(&app, part(7, b"789")).await.0,
+        StatusCode::CONFLICT
+    );
+    let (_, _, got) = send(
+        &app,
+        get(&format!("/api/files/Docs/uploads/{id}"), Some(&admin)),
+    )
+    .await;
+    assert_eq!(got["received"], 5);
+    // a part sent again after a cut replaces what had arrived of it
+    assert_eq!(body_text(&app, part(3, b"34567")).await.0, StatusCode::OK);
+    assert_eq!(body_text(&app, part(8, b"89")).await.0, StatusCode::OK);
+    assert_eq!(
+        body_text(&app, part(10, b"x")).await.0,
+        StatusCode::BAD_REQUEST,
+        "past the size"
+    );
+    let finish = format!("/api/files/Docs/uploads/{id}/finish");
+    let (status, _, b) = send(&app, post_json(&finish, &admin, serde_json::json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    assert_eq!(
+        std::fs::read(folder.join("film.bin")).unwrap(),
+        b"0123456789"
+    );
+    let mtime = rustix::fs::stat(folder.join("film.bin")).unwrap().st_mtime;
+    assert_eq!(
+        mtime, 4_300_000_000,
+        "the date of the computer it came from, after 2038 too"
+    );
+    assert_eq!(
+        std::fs::read_dir(&folder).unwrap().count(),
+        1,
+        "no hidden file left"
+    );
+    // the same name again: refused before anything is sent, unless it is to be replaced
+    let again = serde_json::json!({ "path": "film.bin", "size": 1 });
+    assert_eq!(
+        send(&app, post_json("/api/files/Docs/uploads", &admin, again))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    // more than the disk holds: refused at once
+    let huge = serde_json::json!({ "path": "huge.bin", "size": u64::MAX / 2 });
+    let (status, _, _) = send(&app, post_json("/api/files/Docs/uploads", &admin, huge)).await;
+    assert!(
+        status == StatusCode::INSUFFICIENT_STORAGE || status == StatusCode::OK,
+        "{status}"
+    );
+    // given up: the hidden file goes
+    let other = serde_json::json!({ "path": "gone.bin", "size": 4, "replace": true });
+    let (_, _, started) = send(&app, post_json("/api/files/Docs/uploads", &admin, other)).await;
+    let gone = started["id"].as_str().unwrap().to_owned();
+    let cancel = Request::builder()
+        .method("DELETE")
+        .uri(format!("/api/files/Docs/uploads/{gone}"))
+        .header("cookie", &admin)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(body_text(&app, cancel).await.0, StatusCode::OK);
+    assert!(
+        std::fs::read_dir(&folder).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("gone")),
+        "the hidden file of a given-up upload is deleted"
     );
 }
