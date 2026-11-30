@@ -1239,6 +1239,9 @@ struct ExtractBody {
     path: String,
     /// The folder it is opened into (made if missing).
     to: String,
+    /// The share of that folder, when it is not the one of the archive.
+    #[serde(default)]
+    to_share: Option<String>,
     /// Replace the files already there (else they are kept, and the archive's are skipped).
     #[serde(default)]
     replace: bool,
@@ -1253,8 +1256,18 @@ async fn extract(
 ) -> Result<Json<Started2>, ApiError> {
     who.require(&state, "files.browse")?;
     blocking(move || {
-        let (share, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
+        let to_name = b.to_share.clone().unwrap_or_else(|| name.clone());
+        // the archive is only read; the folder it is opened into must be writable
+        let right = if to_name == name {
+            Right::Write
+        } else {
+            Right::Read
+        };
+        let (share, _, _) = open_share(&state, &who.user, &name, right)?;
+        let (dest, _, owner) = open_share(&state, &who.user, &to_name, Right::Write)?;
         let def = def_of(&state, &who.user, &name)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such share"))?;
+        let dest_def = def_of(&state, &who.user, &to_name)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such share"))?;
         let leaf = b.path.trim_matches('/').rsplit('/').next().unwrap_or("");
         if crate::archives::stem_of(leaf).is_none() {
@@ -1269,13 +1282,15 @@ async fn extract(
             .metadata()
             .map_or(0, |m| m.len());
         let to = b.to.trim_matches('/').to_owned();
-        if to.is_empty() {
+        if to.is_empty() && b.to_share.is_none() {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "choose a folder to open the archive into",
             ));
         }
-        share.make_dirs(&to, owner).map_err(file_error)?;
+        if !to.is_empty() {
+            dest.make_dirs(&to, owner).map_err(file_error)?;
+        }
         let ident = identity_of(&state, &who.user);
         let task = state
             .tasks
@@ -1290,7 +1305,7 @@ async fn extract(
             let canonical = std::fs::canonicalize(&archive).unwrap_or(archive.clone());
             let args = crate::archives::extract_args(
                 &archive,
-                &crate::archives::real(&def.path, &to2),
+                &crate::archives::real(&dest_def.path, &to2),
                 b.replace,
             );
             match crate::archives::run(
@@ -1298,14 +1313,14 @@ async fn extract(
                 &args,
                 Some((&canonical, size)),
                 0,
-                std::path::Path::new(&def.path),
+                std::path::Path::new(&dest_def.path),
                 &report,
             ) {
                 Ok(()) => {
-                    share.open_to_group(&to2);
+                    dest.open_to_group(&to2);
                     st.journal.info(
                         "files",
-                        &format!("{user} opened {name}/{} into {to2}", b.path),
+                        &format!("{user} opened {name}/{} into {to_name}/{to2}", b.path),
                     );
                     report.0.succeed();
                 }
