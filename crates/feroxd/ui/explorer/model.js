@@ -23,8 +23,16 @@ export const BIN_COLUMNS = [
   { id: "deleted", width: 150 },
   { id: "size", width: 90 },
 ];
+/** The columns of "This NAS", the list of the shares (as the drives of "This PC" in Windows). */
+export const DRIVE_COLUMNS = [
+  { id: "name", width: 220 },
+  { id: "type", width: 170 },
+  { id: "total", width: 110 },
+  { id: "free", width: 110 },
+  { id: "description", width: 260 },
+];
 export const DEFAULT_COLUMNS = ["name", "modified", "type", "size"];
-export const VIEWS = ["details", "list", "icons-small", "icons-medium", "icons-large"];
+export const VIEWS = ["details", "tiles", "list", "icons-small", "icons-medium", "icons-large"];
 
 /** The settings of the explorer as the person left them, made safe whatever was stored. */
 export function normalizePrefs(raw) {
@@ -48,6 +56,7 @@ export function normalizePrefs(raw) {
     extensions: p.extensions !== false,
     compact: p.compact === true,
     preview: p.preview === true,
+    drives_view: VIEWS.includes(p.drives_view) ? p.drives_view : "tiles",
   };
 }
 
@@ -80,6 +89,31 @@ export function routeOf(share, path = "") {
   if (!share) return "#/files";
   const parts = [share, ...(path ? path.split("/") : [])];
   return `#/files/${parts.map((p) => encodeURIComponent(p)).join("/")}`;
+}
+
+/**
+ * Where a typed address leads: `/Docs/Factures/2025`, `Docs/Factures`, `\\NAS\Docs\Factures`, `smb://NAS/Docs/…`, or
+ * an address of the page (`…#/files/Docs/…`). `/` alone is "This NAS". Returns {share, path} (share null: This NAS),
+ * or null when it cannot lead anywhere (".." or "." in it).
+ */
+export function parseTypedPath(text) {
+  let raw = String(text || "").trim();
+  const hash = raw.indexOf("#/files");
+  if (hash >= 0) return parseRoute(raw.slice(hash));
+  raw = raw.replace(/\\/g, "/");
+  // a network path names the server first: it is this NAS, whatever its name
+  const network = /^(?:smb:\/\/|\/\/)[^/]*(.*)$/i.exec(raw);
+  if (network) raw = network[1];
+  const parts = raw.split("/").filter(Boolean);
+  if (parts.some((p) => p === "." || p === "..")) return null;
+  if (!parts.length) return { share: null, path: "" };
+  return { share: parts[0], path: parts.slice(1).join("/") };
+}
+
+/** The address of a folder as it is typed and shown when the address bar is edited: `/`, `/Docs/Factures/2025`. */
+export function displayPath(share, path = "") {
+  if (!share) return "/";
+  return `/${share}${path ? `/${path}` : ""}`;
 }
 
 export function joinPath(dir, name) {
@@ -197,6 +231,18 @@ export function typeAhead(names, typed, from) {
     if (names[i].toLowerCase().startsWith(t)) return i;
   }
   return -1;
+}
+
+/** The name of an archive without its end, or "" when it is not one that can be opened. */
+export function archiveStem(name) {
+  const m = /^(.+?)\.(tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tgz|tbz2|txz|tzst|zip|7z|rar|tar)$/i.exec(name);
+  return m ? m[1] : "";
+}
+
+/** The name an archive of an item takes, without its end: a folder's name, a file's name without its extension. */
+export function archiveBase(entry) {
+  if (entry.kind === "dir") return entry.name;
+  return archiveStem(entry.name) || (entry.name.lastIndexOf(".") > 0 ? entry.name.slice(0, entry.name.lastIndexOf(".")) : entry.name);
 }
 
 /** A name not used yet in a folder: "Nouveau dossier", then "Nouveau dossier (2)"… (the extension stays at the end). */

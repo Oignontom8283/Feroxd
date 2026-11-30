@@ -1,7 +1,7 @@
 // The explorer: addresses, order, selection, columns.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRoute, routeOf, sortEntries, rowsBetween, rowsInRect, tilesInRect, selectionOf, clickSelection, typeAhead, freeName, normalizePrefs } from "../../crates/feroxd/ui/explorer/model.js";
+import { parseTypedPath, displayPath, archiveStem, archiveBase, parseRoute, routeOf, sortEntries, rowsBetween, rowsInRect, tilesInRect, selectionOf, clickSelection, typeAhead, freeName, normalizePrefs } from "../../crates/feroxd/ui/explorer/model.js";
 import { iconName } from "../../crates/feroxd/ui/icons.js";
 
 test("an address leads to a share and a folder, and back", () => {
@@ -83,4 +83,28 @@ test("icons by name, by the longest extension, folders by name", () => {
   assert.equal(iconName(table, ".bashrc", "file"), "file", "a dot at the start is not an extension");
   assert.equal(iconName(table, "Photos", "dir"), "folder-images");
   assert.equal(iconName(table, "Autre", "dir", true), "folder-open");
+});
+
+test("a typed address leads to a share and a folder, in every usual form", () => {
+  const at = (share, path) => ({ share, path });
+  assert.deepEqual(parseTypedPath("/Docs/Factures/2025"), at("Docs", "Factures/2025"));
+  assert.deepEqual(parseTypedPath("Docs/Factures/"), at("Docs", "Factures"));
+  assert.deepEqual(parseTypedPath("\\\\nas\\Docs\\Factures"), at("Docs", "Factures"));
+  assert.deepEqual(parseTypedPath("smb://nas.local/Docs/a b"), at("Docs", "a b"));
+  assert.deepEqual(parseTypedPath("https://code-8090.example/#/files/Docs/x%20y"), at("Docs", "x y"));
+  assert.deepEqual(parseTypedPath("/"), at(null, ""));
+  assert.deepEqual(parseTypedPath(""), at(null, ""));
+  assert.equal(parseTypedPath("/Docs/../etc"), null);
+  assert.equal(displayPath(null), "/");
+  assert.equal(displayPath("Docs", "a/b"), "/Docs/a/b");
+  assert.equal(displayPath("Docs"), "/Docs");
+});
+
+test("archives are named as Windows names them", () => {
+  assert.equal(archiveStem("photos.tar.gz"), "photos");
+  assert.equal(archiveStem("notes.txt"), "");
+  assert.equal(archiveBase({ name: "Vacances 2025", kind: "dir" }), "Vacances 2025");
+  assert.equal(archiveBase({ name: "rapport.pdf", kind: "file" }), "rapport");
+  assert.equal(archiveBase({ name: "README", kind: "file" }), "README");
+  assert.equal(archiveBase({ name: "old.tar.gz", kind: "file" }), "old");
 });

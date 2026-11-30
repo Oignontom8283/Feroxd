@@ -510,16 +510,7 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .fx-content, .fx-folder { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .fx-status { display: flex; gap: 16px; padding: 3px 10px; border-top: 1px solid var(--line-soft); color: var(--ink-soft); font-size: 12px; min-height: 22px; }
 .fx-progress { margin-left: auto; color: var(--ink); }
-.fx-group { padding: 8px 12px; }
-.fx-group > summary { padding: 4px 0; font-weight: 600; cursor: default; border-bottom: 1px solid var(--line-soft); margin-bottom: 8px; }
-.drives { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 4px; }
-.drive { display: flex; align-items: center; gap: 10px; padding: 6px 8px; background: transparent; border: 1px solid transparent; color: var(--ink); font: inherit; text-align: left; cursor: default; }
-.drive:hover { background: var(--hover); border-color: var(--line-soft); }
-.drive:focus { background: var(--select); border-color: var(--accent); outline: 0; }
-.drive-icon .icon { width: 40px; height: 40px; color: var(--ink-soft); }
-.drive-text { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
-.drive-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.drive-bar { display: block; height: 14px; background: var(--line-soft); border: 1px solid var(--line); }
+.drive-bar { display: block; height: 12px; min-width: 120px; background: var(--line-soft); border: 1px solid var(--line); }
 .drive-bar i { display: block; height: 100%; background: #26a0da; }
 .drive-bar i.full { background: #da2626; }
 .editor { width: 100%; height: 100%; display: block; border: 0; resize: none; padding: 8px; font: 13px/1.45 "DejaVu Sans Mono", Consolas, monospace; background: var(--panel); color: var(--ink); white-space: pre-wrap; outline: 0; }
@@ -564,7 +555,6 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .fx-path-input { flex: 1; height: 28px; padding: 0 8px; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--accent); outline: 0; min-width: 0; }
 .crumb-sep { background: none; border: 0; padding: 2px 3px; color: var(--ink-soft); font: inherit; cursor: pointer; }
 .crumb-sep:hover { background: var(--hover); color: var(--ink); }
-.drive-svg { display: block; }
 .viewer { overflow: auto; }
 .viewer > .viewer-frame { margin: 0; flex: 1; }
 .viewer-img.fit { max-width: 100%; max-height: 100%; object-fit: contain; }
@@ -591,13 +581,16 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .tr-bar i.done { background: var(--ok); }
 .tr-bar i.failed, .tr-bar i.cancelled { background: var(--bad); }
 .tr-line.bad { color: var(--bad); }
-.fx-fmts { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
-.fx-fmt { display: grid; grid-template-columns: auto 70px 1fr; align-items: center; gap: 8px; }
 /* the grid views of the explorer: tiles of one size */
 .fxd.grid .fxd-body { width: 100%; }
 .fxd-tile { position: absolute; top: 0; left: 0; display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 6px 4px 4px; width: var(--tile-w); height: var(--tile-h); color: var(--ink); border: 1px solid transparent; will-change: transform; }
 .fxd.list .fxd-tile, .fxd.icons-small .fxd-tile { flex-direction: row; gap: 8px; padding: 0 8px; --tile-w: 240px; --tile-h: 28px; }
 .fxd.icons-medium .fxd-tile { --tile-w: 108px; --tile-h: 100px; }
+.fxd.tiles .fxd-tile { --tile-w: 280px; --tile-h: 66px; flex-direction: row; gap: 10px; padding: 4px 8px; }
+.fxd.tiles .ficon { width: 48px; height: 48px; }
+.fxd-lines { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.fxd.tiles .fxd-tile .fxd-name { text-align: left; white-space: nowrap; display: block; }
+.fxd-line { color: var(--ink-soft); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fxd.icons-large .fxd-tile { --tile-w: 150px; --tile-h: 150px; }
 .fxd-tile:hover { background: var(--hover); }
 .fxd-tile.sel, .fxd-tile.sel:hover { background: var(--select); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
@@ -627,3 +620,24 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .fx-preview-big .ficon { width: 96px; height: 96px; }
 .center-text { text-align: center; }
 .fx-searchnote { color: var(--ink); }
+/* "This NAS" in the list: the bar of a drive in the tiles and in the column "type" */
+.fxd-tile .drive-bar { width: 100%; }
+.fxd-drivecell { display: flex; align-items: center; gap: 8px; }
+.fxd-drivecell .drive-bar { flex: 1; min-width: 40px; height: 10px; }
+.crumb-icon { display: flex; align-items: center; padding: 0 4px 0 2px; }
+.crumb-icon .icon { width: 16px; height: 16px; color: var(--ink-soft); }
+/* the folder picker: the explorer in a window, a folder chosen at the bottom */
+.fx-picker { display: flex; flex-direction: column; height: 100%; }
+.fx-picker > .page.explorer { flex: 1; min-height: 0; border: 0; }
+.fx-pick { display: flex; align-items: center; gap: 6px; padding: 8px 10px; background: var(--bar); border-top: 1px solid var(--line); }
+.fx-pick-label { white-space: nowrap; }
+.fx-pick-path { flex: 1; min-width: 0; height: 26px; padding: 0 6px; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--field-line); }
+/* the extraction window */
+.fx-extract { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; }
+.fx-dest-row { display: flex; gap: 6px; }
+.fx-dest { flex: 1; min-width: 0; height: 26px; padding: 0 6px; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--field-line); }
+.float-actions { display: flex; justify-content: flex-end; gap: 6px; width: 100%; }
+/* a row asked for from elsewhere (the explorer's "Edit the share") lights up for a moment */
+.grid tbody tr.flash { animation: flash 1.6s ease-out; }
+@keyframes flash { 0%, 30% { background: color-mix(in srgb, var(--accent) 35%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .grid tbody tr.flash { animation: none; } }
