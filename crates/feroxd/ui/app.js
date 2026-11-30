@@ -15,6 +15,7 @@ import * as users from "./pages/users.js";
 import * as journal from "./pages/journal.js";
 import * as settings from "./pages/settings.js";
 import * as account from "./pages/account.js";
+import * as files from "./pages/files.js";
 
 const root = document.getElementById("app");
 
@@ -24,6 +25,7 @@ const root = document.getElementById("app");
  */
 const ROUTES = {
   "/": { label: "nav.home", icon: "home", need: ["home.view", "shares.stats"], load: home.load, render: home.render, refresh: 5000 },
+  "/files": { label: "nav.files", icon: "pc", need: ["files.browse"], load: files.load, render: files.render, refresh: 0 },
   "/disks": { label: "nav.disks", icon: "disk", need: ["disks.view"], load: disks.load, render: disks.render, refresh: 5000 },
   "/shares": { label: "nav.shares", icon: "folder", need: ["shares.view"], load: shares.load, render: shares.render, refresh: 0 },
   "/users": { label: "nav.users", icon: "users", need: ["users.view"], load: users.load, render: users.render, refresh: 0 },
