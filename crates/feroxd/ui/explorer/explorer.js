@@ -424,7 +424,7 @@ export function explorerView(data, ctx) {
       else if (kind === "pdf") openPdf({ share, path: p });
       else if (kind === "audio" || kind === "video") openMedia({ share, path: p, video: kind === "video" });
       else if (archiveStem(e.name)) actions.extract(e);
-      else download(rawUrl(share, p), e.name);
+      else openEditor({ share, path: p, entry: e, canWrite, onSaved: () => refresh([e.name]) });
     },
     edit: (e) => openEditor({ share, path: pathOf(e), entry: e, canWrite, onSaved: () => refresh([e.name]) }),
     browser: (e) => openInBrowser(share, pathOf(e)),
@@ -737,7 +737,7 @@ export function explorerView(data, ctx) {
     }
     if (n === 1) {
       items.push({ label: t("files.open"), iconName: e.kind === "dir" ? "folder" : "file", onClick: () => actions.open(e) });
-      if (!pick && e.kind === "file" && kindOf(e) !== "text") items.push({ label: t("files.edit_text"), iconName: "filetext", onClick: () => actions.edit(e) });
+      if (!pick && e.kind === "file" && (!["text", "file"].includes(kindOf(e)) || archiveStem(e.name))) items.push({ label: t("files.edit_text"), iconName: "filetext", onClick: () => actions.edit(e) });
       if (!pick && showable(e)) items.push({ label: t("files.open_browser"), iconName: "external", onClick: () => actions.browser(e) });
     }
     if (!pick) items.push({ label: t("files.download"), iconName: "download", onClick: actions.download });
