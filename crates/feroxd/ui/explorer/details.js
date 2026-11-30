@@ -53,7 +53,7 @@ export function detailsView(options) {
     return total;
   }
   let totalWidth = layoutColumns();
-  const alignOf = (id) => (COLUMNS.find((c) => c.id === id) || {}).align || "left";
+  const alignOf = (id) => (COLUMNS.find((c) => c.id === id) || {}).align || (id === "size" ? "right" : "left");
 
   function drawHead() {
     head.replaceChildren(

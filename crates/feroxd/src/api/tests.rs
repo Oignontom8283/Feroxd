@@ -2387,6 +2387,7 @@ async fn the_explorer_opens_only_the_shares_open_to_the_person_with_their_rights
         access: [("anna".to_owned(), crate::shares::Right::Read)]
             .into_iter()
             .collect(),
+        recycle: true,
     };
     let secret = crate::shares::ShareDef {
         name: "Secret".to_owned(),
@@ -2560,6 +2561,7 @@ async fn a_big_file_arrives_in_parts_goes_on_after_a_cut_and_takes_its_name_whol
             services: vec!["smb".to_owned()],
             guest: false,
             access: Default::default(),
+            recycle: true,
         }])
         .unwrap();
     let admin = logged_in(&app).await;

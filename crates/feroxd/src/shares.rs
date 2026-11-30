@@ -87,11 +87,21 @@ pub struct ShareDef {
     /// Who may do what: user names, `@group`, or `*` for everybody.
     #[serde(default)]
     pub access: BTreeMap<String, Right>,
+    /// What is deleted goes to a recycle bin (Samba's, which the explorer uses too) rather than away at once.
+    #[serde(default = "yes")]
+    pub recycle: bool,
 }
 
 fn default_services() -> Vec<String> {
     vec!["smb".to_owned()]
 }
+
+const fn yes() -> bool {
+    true
+}
+
+/// The folder of the recycle bins at the root of a share; each account has its own inside (`.recycle/NAME`).
+pub const RECYCLE_DIR: &str = ".recycle";
 
 impl ShareDef {
     /// Is it served by this service?
@@ -325,12 +335,13 @@ pub fn prepare_folder(
 #[must_use]
 #[cfg(test)]
 pub fn samba_section(share: &ShareDef) -> Section {
-    samba_section_in(share, false)
+    samba_section_in(share, false, false)
 }
 
-/// The Samba section of a share, for a folder that is prepared (`prepared`) or not.
+/// The Samba section of a share, for a folder that is prepared (`prepared`) or not, with the recycle bin when the
+/// share wants one and Samba has the module for it (`recycle`).
 #[must_use]
-pub fn samba_section_in(share: &ShareDef, prepared: bool) -> Section {
+pub fn samba_section_in(share: &ShareDef, prepared: bool, recycle: bool) -> Section {
     let mut params = vec![("path".to_owned(), share.path.clone())];
     if !share.description.is_empty() {
         params.push(("comment".to_owned(), share.description.clone()));
@@ -389,6 +400,17 @@ pub fn samba_section_in(share: &ShareDef, prepared: bool) -> Section {
         add("create mask", "0664".to_owned());
         add("directory mask", "2775".to_owned());
     }
+    if share.recycle && recycle {
+        // each account its bin, the folders kept as they were (to put things back), a second deletion of the same
+        // name kept as "Copy #1 of …"; the files Office and LibreOffice leave while working are not kept
+        add("vfs objects", "recycle".to_owned());
+        add("recycle:repository", format!("{RECYCLE_DIR}/%U"));
+        add("recycle:keeptree", "yes".to_owned());
+        add("recycle:versions", "yes".to_owned());
+        add("recycle:directory_mode", "0770".to_owned());
+        add("recycle:exclude", "~$*,*.tmp,.~lock.*#".to_owned());
+        add("hide files", format!("/{RECYCLE_DIR}/"));
+    }
     Section {
         name: share.name.clone(),
         params,
@@ -430,6 +452,7 @@ pub fn import_from_samba(sections: &[Section]) -> Vec<ShareDef> {
                 services: default_services(),
                 guest: s.get("guest ok").is_some_and(|v| truth(v, false)),
                 access,
+                recycle: true,
             })
         })
         .collect()
@@ -569,6 +592,11 @@ impl ShareFile {
                 services.push(s.as_str());
             }
             set_kept(entry, "services", services.into());
+            if share.recycle {
+                entry.remove("recycle");
+            } else {
+                set_kept(entry, "recycle", false.into());
+            }
             if share.guest {
                 set_kept(entry, "guest", true.into());
             } else {
@@ -673,13 +701,20 @@ impl<'a> Manager<'a> {
     ) -> Result<Outcome, crate::samba::SambaError> {
         let mut outcome = Outcome::default();
         let mut sections = Vec::new();
+        let wants_bin = shares.iter().any(|s| s.served_by("smb") && s.recycle);
+        let recycle = wants_bin && self.samba.has_recycle_module();
+        if wants_bin && !recycle && self.samba.status().installed {
+            outcome.warnings.push(
+                "the recycle bin needs the Samba module vfs_recycle (package samba-vfs-modules): until it is installed, what is deleted through Samba goes away at once".to_owned(),
+            );
+        }
         for share in shares.iter().filter(|s| s.served_by("smb")) {
             match (self.check_folder)(&share.path) {
                 Ok(path) => {
                     let mut kept = share.clone();
                     let prepared = folder_prepared(&path);
                     kept.path = path;
-                    sections.push(samba_section_in(&kept, prepared));
+                    sections.push(samba_section_in(&kept, prepared, recycle));
                 }
                 Err(why) => outcome
                     .warnings

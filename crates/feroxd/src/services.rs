@@ -28,7 +28,8 @@ pub const SERVICES: &[Service] = &[Service {
     id: "smb",
     label: "SMB (Samba)",
     program: "smbd",
-    packages: &["samba"],
+    // with its modules: the recycle bin of the shares is one
+    packages: &["samba", "samba-vfs-modules"],
     units: &["smbd"],
 }];
 
@@ -201,7 +202,9 @@ mod tests {
         act(&runner, find("smb").unwrap(), Action::Install, &|_| {}).unwrap();
         let calls = runner.calls();
         assert!(
-            calls.contains(&"apt-get install -y --no-install-recommends samba".to_owned()),
+            calls.contains(
+                &"apt-get install -y --no-install-recommends samba samba-vfs-modules".to_owned()
+            ),
             "{calls:?}"
         );
         assert!(calls.contains(&"systemctl enable --now smbd".to_owned()));
@@ -215,7 +218,7 @@ mod tests {
         assert!(
             runner
                 .calls()
-                .contains(&"apt-get remove -y samba".to_owned()),
+                .contains(&"apt-get remove -y samba samba-vfs-modules".to_owned()),
             "not purge: the configuration stays"
         );
     }

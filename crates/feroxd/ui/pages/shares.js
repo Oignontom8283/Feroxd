@@ -92,6 +92,7 @@ function shareDialog(data, share, reload) {
     return { ...s, box };
   });
   const guest = checkbox("f-guest", t("shares.f.guest"), share ? share.guest : false);
+  const recycle = checkbox("f-recycle", t("shares.f.recycle"), share ? share.recycle !== false : true);
   const prepare = isNew ? checkbox("f-prepare", t("shares.f.prepare"), true) : null;
   if (prepare) prepare.row.querySelector(".fcontrol").append(h("p", { class: "help" }, t("shares.f.prepare_help")));
   const confirm = cautious ? checkbox("f-confirm", t("shares.f.confirm"), false) : null;
@@ -109,6 +110,7 @@ function shareDialog(data, share, reload) {
     ...services.map((s) => s.box.row),
     h("h4", { class: "form-h" }, "SMB"),
     guest.row,
+    recycle.row,
     confirm ? confirm.row : null,
   );
 
@@ -126,6 +128,7 @@ function shareDialog(data, share, reload) {
             description: description.value.trim(),
             services: services.filter((s) => s.box.input.checked).map((s) => s.id),
             guest: guest.input.checked,
+            recycle: recycle.input.checked,
             access: access.value(),
             confirm: confirm ? confirm.input.checked : false,
           };

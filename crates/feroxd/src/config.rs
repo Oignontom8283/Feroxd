@@ -124,6 +124,8 @@ pub struct Config {
     pub log_retention_days: u32,
     /// The journal is trimmed to this many megabytes (0 = keep by age only).
     pub log_max_megabytes: u64,
+    /// What is in the recycle bins of the shares for longer than this many days is deleted (0 = never).
+    pub recycle_days: u32,
 }
 
 impl Default for Config {
@@ -147,6 +149,7 @@ impl Default for Config {
             updates: UpdatesConfig::default(),
             log_retention_days: 7,
             log_max_megabytes: 20,
+            recycle_days: 7,
         }
     }
 }
@@ -265,6 +268,9 @@ impl Config {
         if self.log_retention_days > 3650 {
             return Err(invalid("log_retention_days is above ten years"));
         }
+        if self.recycle_days > 3650 {
+            return Err(invalid("recycle_days is above ten years"));
+        }
         if !is_absolute(&self.log_dir) || !is_absolute(&self.state_dir) {
             return Err(invalid("log_dir and state_dir must be absolute paths"));
         }
@@ -372,6 +378,8 @@ pub struct Settings {
     pub log_retention_days: u32,
     /// Size limit of the journal in megabytes (0 = by age only).
     pub log_max_megabytes: u64,
+    /// Days things stay in the recycle bins of the shares (0 = until emptied by hand).
+    pub recycle_days: u32,
     /// Certificate for HTTPS, if one is set.
     pub cert: Option<String>,
     /// Key of the certificate.
@@ -398,6 +406,7 @@ impl Config {
             updates: self.updates.clone(),
             log_retention_days: self.log_retention_days,
             log_max_megabytes: self.log_max_megabytes,
+            recycle_days: self.recycle_days,
             cert: self.cert.as_ref().map(|p| p.display().to_string()),
             cert_key: self.cert_key.as_ref().map(|p| p.display().to_string()),
         }
@@ -454,6 +463,10 @@ password = \"{password}\"
 # log_dir = \"/var/log/feroxd\"
 # log_retention_days = 7
 # log_max_megabytes = 20
+
+# What is deleted from a share goes to its recycle bin (through Samba and the interface alike) and stays there this
+# many days (0 = until it is emptied by hand). A share without a bin: recycle = false in shares.toml.
+# recycle_days = 7
 "
     )
 }
@@ -506,6 +519,7 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("log_dir", false),
     ("log_retention_days", false),
     ("log_max_megabytes", false),
+    ("recycle_days", false),
     ("state_dir", false),
     ("updates.enabled", false),
     ("updates.interval_days", false),

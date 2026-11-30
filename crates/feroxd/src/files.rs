@@ -116,10 +116,14 @@ pub struct Entry {
     pub size: u64,
     /// When it was last changed, in seconds since 1970.
     pub modified: i64,
+    /// When its entry last changed (renamed, moved: in a recycle bin, when it was deleted), in seconds since 1970.
+    pub changed: i64,
 }
 
 /// The folder of a share, opened once; every path is taken from it.
 pub struct Share {
+    /// Opened for one account: of the recycle bins (`.recycle/NAME`), only its own may be reached.
+    bin_of: Option<String>,
     root: OwnedFd,
 }
 
@@ -135,7 +139,31 @@ impl Share {
             Mode::empty(),
         )
         .map_err(|e| from_errno(folder, e))?;
-        Ok(Self { root })
+        Ok(Self { root, bin_of: None })
+    }
+
+    /// The share for one account: the recycle bins of the others cannot be reached through it.
+    ///
+    /// # Errors
+    /// As [`Share::open`].
+    pub fn open_as(folder: &str, account: &str) -> Result<Self, FileError> {
+        let mut share = Self::open(folder)?;
+        share.bin_of = Some(account.to_owned());
+        Ok(share)
+    }
+
+    /// The names of a path, checked; a path into the recycle bin of another account is refused.
+    fn names<'p>(&self, path: &'p str) -> Result<Vec<&'p str>, FileError> {
+        let names = split(path)?;
+        if let (Some(me), Some(first)) = (&self.bin_of, names.first())
+            && *first == crate::shares::RECYCLE_DIR
+            && names.get(1) != Some(&me.as_str())
+        {
+            return Err(FileError::NotFound(format!(
+                "{path}: only your own recycle bin can be opened"
+            )));
+        }
+        Ok(names)
     }
 
     /// Opens a folder inside the share (`[]` is the share itself).
@@ -157,7 +185,7 @@ impl Share {
 
     /// The folder that holds the last name of `path`, and that name.
     fn parent<'p>(&self, path: &'p str) -> Result<(OwnedFd, &'p str), FileError> {
-        let names = split(path)?;
+        let names = self.names(path)?;
         let Some((last, parents)) = names.split_last() else {
             return Err(FileError::Invalid(
                 "the folder of the share itself cannot be changed".to_owned(),
@@ -171,13 +199,14 @@ impl Share {
     /// # Errors
     /// If the folder cannot be opened or read.
     pub fn list(&self, path: &str) -> Result<Vec<Entry>, FileError> {
-        let dir = self.dir(&split(path)?)?;
+        let dir = self.dir(&self.names(path)?)?;
         // reading through the descriptor keeps the folder that was opened, wherever its path leads now
         let read = std::fs::read_dir(format!("/proc/self/fd/{}", rustix_fd_number(&dir)))
             .map_err(|e| from_io(path, &e))?;
         let mut out = Vec::new();
         for entry in read.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
+            let times = times_at(&dir, &entry.file_name());
             let ft = meta.file_type();
             let kind = if ft.is_dir() {
                 "dir"
@@ -192,7 +221,8 @@ impl Share {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 kind,
                 size: if ft.is_file() { meta.len() } else { 0 },
-                modified: modified_at(&dir, &entry.file_name()),
+                modified: times.0,
+                changed: times.1,
             });
         }
         out.sort_by(|a, b| {
@@ -208,7 +238,7 @@ impl Share {
     /// # Errors
     /// If it is not a file, or cannot be opened.
     pub fn open_file(&self, path: &str) -> Result<File, FileError> {
-        let names = split(path)?;
+        let names = self.names(path)?;
         if names.is_empty() {
             return Err(FileError::Invalid(
                 "the share itself is a folder".to_owned(),
@@ -256,7 +286,7 @@ impl Share {
     /// # Errors
     /// If it is not a file, or cannot be opened.
     pub fn open_write(&self, path: &str) -> Result<File, FileError> {
-        let names = split(path)?;
+        let names = self.names(path)?;
         let fd = rustix::fs::openat2(
             self.root.as_fd(),
             names.join("/").as_str(),
@@ -321,7 +351,7 @@ impl Share {
 
     /// What kind of thing is at a path (a link is not followed), or None when nothing is there.
     fn kind_at(&self, path: &str) -> Result<Option<rustix::fs::FileType>, FileError> {
-        let names = split(path)?;
+        let names = self.names(path)?;
         let joined = names.join("/");
         match rustix::fs::statat(
             self.root.as_fd(),
@@ -408,7 +438,7 @@ impl Share {
         owner: Owner,
         replace: bool,
     ) -> Result<(), FileError> {
-        let names = split(from)?;
+        let names = self.names(from)?;
         let joined = names.join("/");
         let meta = rustix::fs::statat(
             self.root.as_fd(),
@@ -422,7 +452,7 @@ impl Share {
         .map_err(|e| from_errno(from, e))?;
         let kind = rustix::fs::FileType::from_raw_mode(meta.st_mode);
         if kind == rustix::fs::FileType::Directory {
-            if !split(to)?.is_empty()
+            if !self.names(to)?.is_empty()
                 && to
                     .trim_matches('/')
                     .starts_with(&format!("{}/", from.trim_matches('/')))
@@ -497,6 +527,133 @@ impl Share {
         }
     }
 
+    /// Makes the folders of `path` that are missing (each given to `owner`).
+    fn make_dirs(&self, path: &str, owner: Owner) -> Result<(), FileError> {
+        let names = self.names(path)?;
+        // the path as a whole was checked; its first steps (`.recycle` alone) are made without the check
+        let open = Self {
+            root: self.root.try_clone().map_err(|e| from_io(path, &e))?,
+            bin_of: None,
+        };
+        for i in 1..=names.len() {
+            let part = names[..i].join("/");
+            match open.kind_at(&part)? {
+                None => open.make_dir(&part, owner)?,
+                Some(rustix::fs::FileType::Directory) => {}
+                Some(_) => return Err(FileError::Exists(format!("{part} is not a folder"))),
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts something in the recycle bin of `account`, where it was in the share (`.recycle/NAME/its/path`), as
+    /// Samba's `vfs_recycle` does with `keeptree`: a second thing of the same name becomes "Copy #1 of …". Returns
+    /// where it went.
+    ///
+    /// # Errors
+    /// If the path is not acceptable, nothing is there, or it cannot be moved (another file system: nothing moves).
+    pub fn to_bin(&self, path: &str, account: &str, owner: Owner) -> Result<String, FileError> {
+        let rel = self.names(path)?.join("/");
+        let bin = format!("{}/{account}", crate::shares::RECYCLE_DIR);
+        let (dir, leaf) = match rel.rsplit_once('/') {
+            Some((d, l)) => (format!("{bin}/{d}"), l.to_owned()),
+            None => (bin, rel.clone()),
+        };
+        self.make_dirs(&dir, owner)?;
+        let mut target = format!("{dir}/{leaf}");
+        let mut n = 1;
+        while self.exists_at(&target) {
+            target = format!("{dir}/Copy #{n} of {leaf}");
+            n += 1;
+        }
+        self.rename(&rel, &target)?;
+        Ok(target)
+    }
+
+    /// Puts back something of the recycle bin of `account` where it was; if something is there now, under a free
+    /// name ("name (2)"). Returns where it went.
+    ///
+    /// # Errors
+    /// If the path is not in that bin, or it cannot be moved.
+    pub fn restore(&self, path: &str, account: &str, owner: Owner) -> Result<String, FileError> {
+        let names = self.names(path)?;
+        if names.len() < 3 || names[0] != crate::shares::RECYCLE_DIR || names[1] != account {
+            return Err(FileError::Invalid(format!(
+                "{path} is not in your recycle bin"
+            )));
+        }
+        let original = names[2..].join("/");
+        let (dir, leaf) = match original.rsplit_once('/') {
+            Some((d, l)) => (d.to_owned(), l.to_owned()),
+            None => (String::new(), original.clone()),
+        };
+        if !dir.is_empty() {
+            self.make_dirs(&dir, owner)?;
+        }
+        let at = |name: &str| {
+            if dir.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{dir}/{name}")
+            }
+        };
+        let mut target = at(&leaf);
+        let (stem, ext) = match leaf.rfind('.') {
+            Some(i) if i > 0 => (&leaf[..i], &leaf[i..]),
+            _ => (leaf.as_str(), ""),
+        };
+        let mut n = 2;
+        while self.exists_at(&target) {
+            target = at(&format!("{stem} ({n}){ext}"));
+            n += 1;
+        }
+        self.rename(&names.join("/"), &target)?;
+        Ok(target)
+    }
+
+    /// Deletes what has been in the recycle bins (all accounts) since before `before` (seconds since 1970: the moment
+    /// a thing went to the bin is when its entry last changed), then the folders left empty. Returns how many files
+    /// went and how many bytes.
+    ///
+    /// # Errors
+    /// If the bins cannot be read.
+    pub fn purge_bins(&self, before: i64) -> Result<(u64, u64), FileError> {
+        if self.kind_at(crate::shares::RECYCLE_DIR)? != Some(rustix::fs::FileType::Directory) {
+            return Ok((0, 0));
+        }
+        let mut done = (0, 0);
+        self.purge_in(crate::shares::RECYCLE_DIR, before, &mut done)?;
+        Ok(done)
+    }
+
+    fn purge_in(
+        &self,
+        folder: &str,
+        before: i64,
+        done: &mut (u64, u64),
+    ) -> Result<bool, FileError> {
+        let mut left = false;
+        for e in self.list(folder)? {
+            let path = format!("{folder}/{}", e.name);
+            if e.kind == "dir" {
+                if self.purge_in(&path, before, done)? {
+                    left = true;
+                } else if e.changed < before || folder != crate::shares::RECYCLE_DIR {
+                    // an empty folder goes (the bin of an account too: Samba makes it again)
+                    let (d, n) = self.parent(&path)?;
+                    let _ = rustix::fs::unlinkat(d.as_fd(), n, AtFlags::REMOVEDIR);
+                }
+            } else if e.changed < before {
+                self.delete(&path)?;
+                done.0 += 1;
+                done.1 += e.size;
+            } else {
+                left = true;
+            }
+        }
+        Ok(left)
+    }
+
     /// Is something at this path (a link counts, and is not followed)? A path that is not acceptable is nothing.
     #[must_use]
     pub fn exists_at(&self, path: &str) -> bool {
@@ -522,10 +679,12 @@ fn rustix_fd_number(fd: &OwnedFd) -> i32 {
     fd.as_raw_fd()
 }
 
-/// When a thing of a folder was last changed, in seconds since 1970. Read with rustix (`statx`), because the standard
-/// library of Rust reads it as a 32-bit `time_t` on 32-bit musl targets, wrong after January 2038.
-fn modified_at(dir: &OwnedFd, name: &std::ffi::OsStr) -> i64 {
-    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_or(0, |s| s.st_mtime)
+/// When a thing of a folder was last changed, and when its entry was, in seconds since 1970. Read with rustix
+/// (`statx`), because the standard library of Rust reads them as a 32-bit `time_t` on 32-bit musl targets, wrong after
+/// January 2038.
+fn times_at(dir: &OwnedFd, name: &std::ffi::OsStr) -> (i64, i64) {
+    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_or((0, 0), |s| (s.st_mtime, s.st_ctime))
 }
 
 /// Gives what was made to the account of the person, in the group of the folder it was made in (as the shares

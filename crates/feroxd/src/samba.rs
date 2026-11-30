@@ -352,6 +352,27 @@ impl<'a> Samba<'a> {
         }
     }
 
+    /// Is the module of the recycle bin (`vfs_recycle`, in the package `samba-vfs-modules` on Debian) there? Read
+    /// from where `smbd -b` says its modules are; anything unexpected means no.
+    #[must_use]
+    pub fn has_recycle_module(&self) -> bool {
+        let Ok(out) = self.run("smbd", &["-b"]) else {
+            return false;
+        };
+        if !out.success() {
+            return false;
+        }
+        out.stdout
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("MODULESDIR:"))
+            .map(|dir| {
+                std::path::Path::new(dir.trim())
+                    .join("vfs")
+                    .join("recycle.so")
+            })
+            .is_some_and(|p| p.is_file())
+    }
+
     /// What is installed and what Feroxd allows with it.
     #[must_use]
     pub fn status(&self) -> SambaStatus {

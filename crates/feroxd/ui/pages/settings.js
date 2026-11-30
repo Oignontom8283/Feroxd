@@ -29,6 +29,7 @@ const FIELDS = [
   ["log_dir", "text", "settings.log_dir", ""],
   ["log_retention_days", "number", "settings.log_days", "settings.h.zero"],
   ["log_max_megabytes", "number", "settings.log_mb", "settings.h.zero"],
+  ["recycle_days", "number", "settings.recycle_days", "settings.h.recycle"],
   ["state_dir", "text", "settings.state_dir", ""],
   ["updates.enabled", "bool", "updates.enabled", ""],
   ["updates.interval_days", "number", "settings.upd_days", ""],

@@ -8,6 +8,8 @@ fn share(name: &str, access: &[(&str, Right)]) -> ShareDef {
         services: vec!["smb".to_owned()],
         guest: false,
         access: access.iter().map(|(w, r)| ((*w).to_owned(), *r)).collect(),
+        // the recycle bin has its own test
+        recycle: false,
     }
 }
 
@@ -340,7 +342,7 @@ fn the_shares_made_before_are_imported_once() {
 
 #[test]
 fn in_a_prepared_folder_samba_works_as_the_group_of_the_shares() {
-    let s = samba_section_in(&share("A", &[("anna", Right::Write)]), true);
+    let s = samba_section_in(&share("A", &[("anna", Right::Write)]), true, false);
     for (k, v) in [
         ("force group", "feroxd"),
         ("create mask", "0664"),
@@ -379,4 +381,61 @@ fn preparing_a_folder_makes_the_group_then_gives_it_the_folder() {
         .on("groupadd", 0, "", "")
         .on("chgrp", 1, "", "no\n");
     assert!(prepare_folder(&failing, "/srv/photos", &|_| {}).is_err());
+}
+
+#[test]
+fn the_recycle_bin_is_samba_s_own_and_needs_its_module() {
+    let with_bin = ShareDef {
+        recycle: true,
+        ..share("Docs", &[("anna", Right::Write)])
+    };
+    // without the module: served, without a bin, and said
+    let bench = Bench::new(true);
+    let (file, samba) = (bench.file(), bench.samba());
+    let outcome = Manager::new(&file, &samba, &allow_all)
+        .change(false, |list| {
+            list.push(with_bin.clone());
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        outcome
+            .warnings
+            .iter()
+            .any(|w| w.contains("samba-vfs-modules")),
+        "{outcome:?}"
+    );
+    assert!(
+        bench.include().contains("[Docs]") && !bench.include().contains("recycle"),
+        "{}",
+        bench.include()
+    );
+    // with it: each account its bin, kept as the folders were, hidden
+    let s = samba_section_in(&with_bin, true, true);
+    let p = params(&s);
+    let get = |k: &str| p.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+    assert_eq!(get("vfs objects").as_deref(), Some("recycle"));
+    assert_eq!(get("recycle:repository").as_deref(), Some(".recycle/%U"));
+    assert_eq!(get("recycle:keeptree").as_deref(), Some("yes"));
+    assert_eq!(get("hide files").as_deref(), Some("/.recycle/"));
+    // a share without a bin keeps none, module or not
+    assert!(
+        params(&samba_section_in(
+            &share("Tmp", &[("anna", Right::Write)]),
+            true,
+            true
+        ))
+        .iter()
+        .all(|(k, _)| !k.starts_with("recycle"))
+    );
+    // the file says `recycle = false` only when it is off
+    let bench = Bench::new(true);
+    let file = bench.file();
+    file.save(&[with_bin.clone(), share("Tmp", &[("anna", Right::Read)])])
+        .unwrap();
+    let text = std::fs::read_to_string(bench.dir.path().join("shares.toml")).unwrap();
+    assert_eq!(text.matches("recycle = false").count(), 1, "{text}");
+    let back = file.reload().unwrap();
+    assert!(back.iter().find(|s| s.name == "Docs").unwrap().recycle);
+    assert!(!back.iter().find(|s| s.name == "Tmp").unwrap().recycle);
 }

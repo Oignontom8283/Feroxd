@@ -12,9 +12,10 @@ import { api } from "../api.js";
 import * as fmt from "../format.js";
 import { dropdown, openDialog, toast } from "../components.js";
 import { openMenu } from "../contextmenu.js";
+import { whoAmI } from "../perm.js";
 import { loadIcons } from "../icons.js";
 import { detailsView } from "../explorer/details.js";
-import { COLUMNS, normalizePrefs, parseRoute, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName } from "../explorer/model.js";
+import { COLUMNS, BIN_COLUMNS, normalizePrefs, parseRoute, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName } from "../explorer/model.js";
 import { upload, onFinished } from "../explorer/transfers.js";
 import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, IMAGE } from "../explorer/viewers.js";
 
@@ -226,6 +227,13 @@ function folderView(data, reload) {
   const { share, path } = data.where;
   const listing = data.listing;
   const canWrite = listing.right === "rw";
+  const binRoot = `.recycle/${whoAmI().user}`;
+  /** In the recycle bin of the person: things are put back or deleted for good, nothing else. */
+  const inBin = path === binRoot || path.startsWith(`${binRoot}/`);
+  const originOf = (e) => {
+    const rest = joinPath(path, e.name).slice(binRoot.length + 1);
+    return `${share}/${parentOf(rest)}`.replace(/\/$/, "");
+  };
   const key = routeOf(share, path);
   const remembered = memory.get(key) || {};
   const dates = dateFormat();
@@ -251,6 +259,10 @@ function folderView(data, reload) {
         return e.kind === "file" ? fmt.size(e.size) : "";
       case "extension":
         return e.kind === "file" ? extensionOf(e.name) : "";
+      case "origin":
+        return originOf(e);
+      case "deleted":
+        return e.changed ? dates.format(new Date(e.changed * 1000)) : "";
       default:
         return "";
     }
@@ -396,19 +408,53 @@ function folderView(data, reload) {
       const text = (list.length ? list.map((e) => networkPath(pathOf(e))) : [networkPath(path)]).join("\n");
       if (text && (await copyText(text))) toast(t("files.path_copied"));
     },
-    remove() {
+    /** To the recycle bin when the share has one (asked first only when it goes for good: Shift+Delete, no bin, or
+     * from the bin itself). */
+    async remove(forever = false) {
       const list = selected();
       if (!list.length) return;
+      const final = forever || inBin || !shareInfo.recycle;
+      const go = async () => {
+        await api.deleteFiles(share, list.map(pathOf), final);
+        await refresh();
+      };
+      if (!final) {
+        try {
+          await go();
+          toast(t("files.to_bin", { n: list.length }));
+        } catch (err) {
+          toast(err.message, "error");
+        }
+        return;
+      }
       openDialog({
         title: list.length === 1 ? t("files.delete_one", { name: list[0].name }) : t("files.delete_many", { n: list.length }),
         body: h("p", {}, t("files.delete_text")),
+        actions: [{ label: t("files.delete_forever"), kind: "danger", run: go }],
+      });
+    },
+    async restore() {
+      const list = selected();
+      if (!list.length) return;
+      try {
+        const answer = await api.restoreFiles(share, list.map(pathOf));
+        toast(t("files.restored", { n: answer.places.length }));
+        await refresh();
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    },
+    emptyBin() {
+      openDialog({
+        title: t("files.empty_bin_title"),
+        body: h("p", {}, t("files.empty_bin_text", { share })),
         actions: [
           {
-            label: t("files.delete"),
+            label: t("files.empty_bin"),
             kind: "danger",
             run: async () => {
-              await api.deleteFiles(share, list.map(pathOf));
-              await refresh();
+              await api.emptyBin(share);
+              go(share);
             },
           },
         ],
@@ -519,6 +565,13 @@ function folderView(data, reload) {
     const e = view.entries[index];
     const n = view.selection.size;
     const items = [];
+    if (inBin) {
+      if (n === 1 && e.kind === "dir") items.push({ label: t("files.open"), iconName: "folder", onClick: () => actions.open(e) });
+      items.push({ label: t("files.restore"), iconName: "back", disabled: !canWrite, reason: readOnly, onClick: actions.restore });
+      items.push({ label: t("files.delete_forever"), iconName: "trash", danger: true, disabled: !canWrite, reason: readOnly, onClick: () => actions.remove(true) });
+      items.push({ separator: true }, { label: t("act.properties"), iconName: "info", onClick: actions.properties });
+      return items;
+    }
     if (n === 1) {
       items.push({ label: t("files.open"), iconName: e.kind === "dir" ? "folder" : "file", onClick: () => actions.open(e) });
       if (e.kind === "file" && kindOf(e) !== "text") items.push({ label: t("files.edit_text"), iconName: "filetext", onClick: () => actions.edit(e) });
@@ -536,6 +589,12 @@ function folderView(data, reload) {
     return items;
   }
   function backgroundMenu() {
+    if (inBin) {
+      return [
+        { label: t("app.reload"), iconName: "refresh", onClick: () => refresh() },
+        { label: t("files.empty_bin"), iconName: "trash", danger: true, disabled: !canWrite, reason: readOnly, onClick: actions.emptyBin },
+      ];
+    }
     return [
       { label: t("app.reload"), iconName: "refresh", onClick: () => refresh() },
       { label: prefs.hidden ? t("files.hide_hidden") : t("files.show_hidden"), iconName: "list", onClick: () => setPref({ hidden: !prefs.hidden }) },
@@ -584,7 +643,7 @@ function folderView(data, reload) {
   // ----- the list
   const view = detailsView({
     entries: visible(),
-    columns: prefs.columns,
+    columns: inBin ? BIN_COLUMNS : prefs.columns,
     sort: prefs.sort,
     desc: prefs.desc,
     compact: prefs.compact,
@@ -600,8 +659,8 @@ function folderView(data, reload) {
       setPref(prefs.sort === id ? { desc: !prefs.desc } : { sort: id, desc: false });
       reload();
     },
-    onColumns: (columns) => setPref({ columns }),
-    onColumnMenu: columnMenu,
+    onColumns: (columns) => (inBin ? null : setPref({ columns })),
+    onColumnMenu: (ev) => (inBin ? null : columnMenu(ev)),
     onDragItems: (ev, names) => dragItems(ev, names),
     onKey: (e) => {
       const ctrl = e.ctrlKey || e.metaKey;
@@ -609,7 +668,7 @@ function folderView(data, reload) {
       if (ctrl && k === "c" && view.selection.size) actions.copy();
       else if (ctrl && k === "x" && view.selection.size && canWrite) actions.cut();
       else if (ctrl && k === "v" && clip && canWrite) actions.paste();
-      else if (e.key === "Delete" && view.selection.size && canWrite) actions.remove();
+      else if (e.key === "Delete" && view.selection.size && canWrite) actions.remove(e.shiftKey);
       else if (e.key === "F2" && view.selection.size === 1 && canWrite) actions.rename();
       else if (e.key === "Backspace" || (e.altKey && e.key === "ArrowUp")) goUp();
       else if (e.key === "F5") refresh();
@@ -691,7 +750,8 @@ function folderView(data, reload) {
     let acc = "";
     for (const part of path ? path.split("/") : []) {
       acc = joinPath(acc, part);
-      parts.push({ label: part, path: acc });
+      if (acc === ".recycle") continue;
+      parts.push({ label: acc === binRoot ? t("files.bin") : part, path: acc });
     }
     box.append(h("button", { type: "button", class: "crumb", onclick: () => go(null) }, icon("pc")), chevron(null));
     parts.forEach((p, i) => {
@@ -758,8 +818,30 @@ function folderView(data, reload) {
 
   // ----- the command bar
   const cmdbar = h("div", { class: "fx-commands" });
+  const binNote = h("span", { class: "muted small" });
+  if (inBin) {
+    api
+      .binInfo(share)
+      .then((b) => {
+        binNote.textContent = `${t("files.bin_holds", { n: b.files, size: fmt.size(b.bytes) })} · ${b.days ? t("files.bin_days", { n: b.days }) : t("files.bin_forever")}`;
+      })
+      .catch(() => {});
+  }
   function drawCommands() {
     const n = view ? view.selection.size : 0;
+    if (inBin) {
+      cmdbar.replaceChildren(
+        textButton("back", share, false, () => go(share)),
+        sep(),
+        textButton("back", t("files.restore"), !(n && canWrite), actions.restore),
+        textButton("trash", t("files.delete_forever"), !(n && canWrite), () => actions.remove(true)),
+        sep(),
+        textButton("trash", t("files.empty_bin"), !canWrite, actions.emptyBin),
+        h("span", { class: "spacer" }),
+        binNote,
+      );
+      return;
+    }
     const newMenu = dropdown([icon("plus"), t("files.new")], [
       { label: t("files.new_folder"), iconName: "newfolder", onClick: () => canWrite && actions.newFolder() },
       { label: t("files.new_text"), iconName: "filetext", onClick: () => canWrite && actions.newText() },
@@ -804,6 +886,7 @@ function folderView(data, reload) {
       more,
       h("span", { class: "spacer" }),
       ...(canWrite ? [] : [h("span", { class: "muted small" }, readOnly)]),
+      ...(shareInfo.recycle ? [textButton("bin", t("files.bin"), false, () => go(share, binRoot))] : []),
     );
   }
 

@@ -88,6 +88,7 @@ const ICONS = {
   rotate: "M12 4V1L8 5l4 4V6a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8z",
   network: "M4 3h16v8H4V3zm2 2v4h12V5H6zm5 8h2v3h6v2h-6v3h-2v-3H5v-2h6v-3z",
   selectall: "M3 3h4v2H5v2H3V3zm6 0h6v2H9V3zm8 0h4v4h-2V5h-2V3zM3 9h2v6H3V9zm16 0h2v6h-2V9zM3 17h2v2h2v2H3v-4zm16 0h2v4h-4v-2h2v-2zM9 19h6v2H9v-2zM8 8h8v8H8V8z",
+  bin: "M9 3h6l1 2h4v2H4V5h4l1-2zM5 8h14l-1 13H6L5 8zm4 3v7h2v-7H9zm4 0v7h2v-7h-2z",
   maximize: "M4 4h16v16H4V4zm2 4v10h12V8H6z",
   moon: "M12.3 22A10 10 0 0 1 9.4 2.4a1 1 0 0 1 1.2 1.3A8 8 0 0 0 20.3 13.4a1 1 0 0 1 1.3 1.2A10 10 0 0 1 12.3 22z",
   up: "M7 14l5-5 5 5z",

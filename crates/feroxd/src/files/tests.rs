@@ -209,3 +209,70 @@ fn a_conflict_replaces_a_file_merges_a_folder_and_never_mixes_them() {
     share.move_to("f", "d/g", false).unwrap();
     assert_eq!(std::fs::read_to_string(root.join("d/g")).unwrap(), "file");
 }
+
+#[test]
+fn the_recycle_bin_keeps_the_tree_gives_back_and_keeps_its_owner_out_of_the_others() {
+    let (dir, _) = share();
+    let root = dir.path();
+    let anna = Share::open_as(root.to_str().unwrap(), "anna").unwrap();
+    // put in the bin where it was, a second one of the same name kept apart
+    let went = anna.to_bin("photos/a.txt", "anna", NOBODY).unwrap();
+    assert_eq!(went, ".recycle/anna/photos/a.txt");
+    std::fs::write(root.join("photos/a.txt"), "again").unwrap();
+    assert_eq!(
+        anna.to_bin("photos/a.txt", "anna", NOBODY).unwrap(),
+        ".recycle/anna/photos/Copy #1 of a.txt"
+    );
+    assert!(!root.join("photos/a.txt").exists());
+    // a folder goes whole
+    assert_eq!(
+        anna.to_bin("photos/2024", "anna", NOBODY).unwrap(),
+        ".recycle/anna/photos/2024"
+    );
+    // put back where it was; its place taken: under a free name
+    std::fs::write(root.join("photos/a.txt"), "new").unwrap();
+    assert_eq!(
+        anna.restore(".recycle/anna/photos/a.txt", "anna", NOBODY)
+            .unwrap(),
+        "photos/a (2).txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("photos/a (2).txt")).unwrap(),
+        "hello"
+    );
+    // its folder gone meanwhile: made again
+    std::fs::remove_dir_all(root.join("photos")).unwrap();
+    assert_eq!(
+        anna.restore(".recycle/anna/photos/2024", "anna", NOBODY)
+            .unwrap(),
+        "photos/2024"
+    );
+    assert!(root.join("photos/2024").is_dir());
+    // the bin of another account cannot be reached, by any way
+    std::fs::create_dir_all(root.join(".recycle/bob")).unwrap();
+    std::fs::write(root.join(".recycle/bob/secret.txt"), "bob's").unwrap();
+    assert!(anna.list(".recycle/bob").is_err());
+    assert!(anna.list(".recycle").is_err());
+    assert!(anna.open_file(".recycle/bob/secret.txt").is_err());
+    assert!(anna.delete(".recycle/bob/secret.txt").is_err());
+    assert!(anna.rename(".recycle/bob/secret.txt", "mine.txt").is_err());
+    assert!(
+        anna.restore(".recycle/bob/secret.txt", "anna", NOBODY)
+            .is_err()
+    );
+    assert!(anna.list(".recycle/anna").is_ok());
+    // the purge: nothing is old enough, then everything is (the moment of deletion is when the entry changed)
+    let all = Share::open(root.to_str().unwrap()).unwrap();
+    assert_eq!(all.purge_bins(0).unwrap().0, 0);
+    let (files, _) = all.purge_bins(i64::MAX).unwrap();
+    assert_eq!(files, 2, "anna's copy and bob's file");
+    assert!(
+        root.join(".recycle").is_dir()
+            && std::fs::read_dir(root.join(".recycle")).unwrap().count() == 0,
+        "empty folders go"
+    );
+    assert!(
+        root.join("photos/2024").is_dir() && root.join("readme.md").exists(),
+        "nothing outside the bins is touched"
+    );
+}

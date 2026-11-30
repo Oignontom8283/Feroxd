@@ -43,6 +43,8 @@ pub fn routes() -> Router<Shared> {
         .route("/api/files/{share}/mkdir", post(mkdir))
         .route("/api/files/{share}/rename", post(rename))
         .route("/api/files/{share}/delete", post(delete))
+        .route("/api/files/{share}/restore", post(restore))
+        .route("/api/files/{share}/bin", get(bin_info).delete(empty_bin))
         .route("/api/files/{share}/paste", post(paste))
 }
 
@@ -78,7 +80,14 @@ fn open_share(
             format!("you may only read the share {}", def.name),
         ));
     }
-    let share = Share::open(&def.path).map_err(file_error)?;
+    // whoever holds every permission may reach every recycle bin; anybody else only their own
+    let share = if super::permissions::allows(&state.permissions_of(user), super::permissions::ALL)
+    {
+        Share::open(&def.path)
+    } else {
+        Share::open_as(&def.path, user)
+    }
+    .map_err(file_error)?;
     let uid = std::fs::read_to_string(&state.account_files.0)
         .ok()
         .and_then(|t| crate::files::uid_of(&t, user));
@@ -115,7 +124,11 @@ async fn list(
     who.require(&state, "files.browse")?;
     blocking(move || {
         let (share, right, _) = open_share(&state, &who.user, &name, Right::Read)?;
-        let entries = share.list(&q.path).map_err(file_error)?;
+        let mut entries = share.list(&q.path).map_err(file_error)?;
+        if q.path.trim_matches('/').is_empty() {
+            // the recycle bins are reached through the button of the explorer, not as a folder
+            entries.retain(|e| e.name != crate::shares::RECYCLE_DIR);
+        }
         Ok(Json(Listing {
             share: name,
             path: q.path.trim_matches('/').to_owned(),
@@ -957,6 +970,9 @@ async fn rename(
 #[serde(deny_unknown_fields)]
 struct DeleteBody {
     paths: Vec<String>,
+    /// Delete for good, without the recycle bin (Shift+Delete).
+    #[serde(default)]
+    forever: bool,
 }
 
 async fn delete(
@@ -967,13 +983,31 @@ async fn delete(
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "files.browse")?;
     blocking(move || {
-        let (share, _, _) = open_share(&state, &who.user, &name, Right::Write)?;
+        let (share, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
+        let bin = def_of(&state, &who.user, &name).is_some_and(|d| d.recycle) && !b.forever;
+        let in_bin = |p: &str| {
+            p.trim_matches('/')
+                .starts_with(&format!("{}/", crate::shares::RECYCLE_DIR))
+        };
         for p in &b.paths {
-            share.delete(p).map_err(file_error)?;
+            if bin && !in_bin(p) {
+                share.to_bin(p, &who.user, owner).map_err(file_error)?;
+            } else {
+                share.delete(p).map_err(file_error)?;
+            }
         }
         state.journal.info(
             "files",
-            &format!("{} deleted {} item(s) in {name}", who.user, b.paths.len()),
+            &format!(
+                "{} {} {} item(s) in {name}",
+                who.user,
+                if bin {
+                    "put in the recycle bin"
+                } else {
+                    "deleted"
+                },
+                b.paths.len()
+            ),
         );
         Ok(Json(Changed {
             ok: true,
@@ -981,6 +1015,157 @@ async fn delete(
         }))
     })
     .await
+}
+
+fn def_of(state: &Shared, user: &str, name: &str) -> Option<crate::shares::ShareDef> {
+    shares_of_user(state, user)
+        .into_iter()
+        .find(|(s, _)| s.name.eq_ignore_ascii_case(name))
+        .map(|(s, _)| s)
+}
+
+#[derive(Serialize)]
+struct BinInfo {
+    /// The share puts what is deleted in a recycle bin.
+    enabled: bool,
+    /// Where the bin of the person is in the share (to open it in the explorer).
+    path: String,
+    /// What is in it.
+    files: u64,
+    bytes: u64,
+    /// Days things stay in it (0: until emptied).
+    days: u32,
+}
+
+fn count_in(share: &Share, path: &str, out: &mut (u64, u64)) {
+    for e in share.list(path).unwrap_or_default() {
+        if e.kind == "dir" {
+            count_in(share, &format!("{path}/{}", e.name), out);
+        } else {
+            out.0 += 1;
+            out.1 += e.size;
+        }
+    }
+}
+
+/// The recycle bin of the person in a share: whether there is one, where, and what it holds.
+async fn bin_info(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<BinInfo>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
+        let enabled = def_of(&state, &who.user, &name).is_some_and(|d| d.recycle);
+        let path = format!("{}/{}", crate::shares::RECYCLE_DIR, who.user);
+        let mut counted = (0, 0);
+        if share.exists_at(&path) {
+            count_in(&share, &path, &mut counted);
+        }
+        let days = crate::config::Config::load(&state.config_path).map_or(7, |c| c.recycle_days);
+        Ok(Json(BinInfo {
+            enabled,
+            path,
+            files: counted.0,
+            bytes: counted.1,
+            days,
+        }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreBody {
+    paths: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Restored {
+    /// Where each thing went back (a free name when its place was taken).
+    places: Vec<String>,
+}
+
+/// Puts things of the recycle bin of the person back where they were.
+async fn restore(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(b): Json<RestoreBody>,
+) -> Result<Json<Restored>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (share, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
+        let mut places = Vec::new();
+        for p in &b.paths {
+            places.push(share.restore(p, &who.user, owner).map_err(file_error)?);
+        }
+        state.journal.info(
+            "files",
+            &format!(
+                "{} put back {} item(s) of the recycle bin in {name}",
+                who.user,
+                places.len()
+            ),
+        );
+        Ok(Json(Restored { places }))
+    })
+    .await
+}
+
+/// Empties the recycle bin of the person in a share.
+async fn empty_bin(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (share, _, _) = open_share(&state, &who.user, &name, Right::Write)?;
+        let path = format!("{}/{}", crate::shares::RECYCLE_DIR, who.user);
+        if share.exists_at(&path) {
+            share.delete(&path).map_err(file_error)?;
+        }
+        state.journal.info(
+            "files",
+            &format!("{} emptied the recycle bin of {name}", who.user),
+        );
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
+    })
+    .await
+}
+
+/// Deletes what has been in the recycle bins of the shares for longer than `recycle_days`. Run now and then by the
+/// service.
+pub fn purge_bins(state: &super::AppState) {
+    let days = crate::config::Config::load(&state.config_path).map_or(7, |c| c.recycle_days);
+    if days == 0 {
+        return;
+    }
+    let before = now() - i64::from(days) * 86_400;
+    for def in state
+        .shares
+        .all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| d.recycle)
+    {
+        let Ok(share) = Share::open(&def.path) else {
+            continue;
+        };
+        match share.purge_bins(before) {
+            Ok((0, _)) => {}
+            Ok((files, bytes)) => state.journal.info(
+                "files",
+                &format!("recycle bin of {}: {files} file(s) older than {days} day(s) deleted ({bytes} bytes)", def.name),
+            ),
+            Err(e) => state.journal.warn("files", &format!("recycle bin of {}: {e}", def.name)),
+        }
+    }
 }
 
 #[derive(Deserialize)]

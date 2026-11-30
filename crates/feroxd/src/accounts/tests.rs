@@ -594,5 +594,6 @@ fn photos_for(names: &[&str]) -> crate::shares::ShareDef {
             .iter()
             .map(|n| ((*n).to_owned(), crate::shares::Right::Write))
             .collect(),
+        recycle: true,
     }
 }

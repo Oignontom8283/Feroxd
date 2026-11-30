@@ -9,6 +9,13 @@ export const COLUMNS = [
   { id: "size", align: "right", width: 90, min: 50 },
   { id: "extension", align: "left", width: 80, min: 50 },
 ];
+/** The columns of the recycle bin (not among the ones a person chooses). */
+export const BIN_COLUMNS = [
+  { id: "name", width: 280 },
+  { id: "origin", width: 240 },
+  { id: "deleted", width: 150 },
+  { id: "size", width: 90 },
+];
 export const DEFAULT_COLUMNS = ["name", "modified", "type", "size"];
 export const VIEWS = ["details", "list", "icons-small", "icons-medium", "icons-large"];
 

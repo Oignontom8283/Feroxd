@@ -893,6 +893,8 @@ struct MyShare {
     /// The name of the machine on the network, to write the path of the share for Windows (`\\NAS\Share`) or
     /// macOS and Linux (`smb://NAS/Share`) when Samba serves it.
     host: Option<String>,
+    /// What is deleted goes to a recycle bin (`.recycle/NAME` in the share, NAME the account).
+    recycle: bool,
 }
 
 /// The shares the person logged in may open, with what they may do there, as `shares.toml` says. Whoever holds every
@@ -939,6 +941,7 @@ async fn my_shares(
                         } else {
                             None
                         },
+                        recycle: s.recycle,
                         total_bytes: usage.as_ref().map(|u| u.total_bytes),
                         used_bytes: usage.as_ref().map(|u| u.used_bytes),
                         available_bytes: usage.as_ref().map(|u| u.available_bytes),
@@ -2031,6 +2034,9 @@ struct ShareBody {
     guest: bool,
     #[serde(default)]
     access: std::collections::BTreeMap<String, crate::shares::Right>,
+    /// What is deleted goes to the recycle bin.
+    #[serde(default = "yes")]
+    recycle: bool,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
@@ -2038,6 +2044,10 @@ struct ShareBody {
 
 fn smb_only() -> Vec<String> {
     vec!["smb".to_owned()]
+}
+
+const fn yes() -> bool {
+    true
 }
 
 impl ShareBody {
@@ -2050,6 +2060,7 @@ impl ShareBody {
                 services: self.services,
                 guest: self.guest,
                 access: self.access,
+                recycle: self.recycle,
             },
             self.confirm,
         )

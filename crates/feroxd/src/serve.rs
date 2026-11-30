@@ -191,13 +191,14 @@ pub fn run(config_path: &Path) -> ExitCode {
                 }
             }
         });
-        // every hour: the uploads nobody went on with for a day are given up
+        // every hour: the uploads nobody went on with for a day are given up, the recycle bins are emptied of what is old
         let sweeping = state.clone();
         tokio::spawn(async move {
             loop {
                 let shared = sweeping.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     crate::api::files::sweep_uploads(&shared);
+                    crate::api::files::purge_bins(&shared);
                 })
                 .await;
                 tokio::time::sleep(Duration::from_secs(3600)).await;
