@@ -15,6 +15,7 @@ import { openMenu } from "../contextmenu.js";
 import { loadIcons } from "../icons.js";
 import { detailsView } from "../explorer/details.js";
 import { COLUMNS, normalizePrefs, parseRoute, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName } from "../explorer/model.js";
+import { upload, onFinished } from "../explorer/transfers.js";
 import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, IMAGE } from "../explorer/viewers.js";
 
 /** What was cut or copied: {share, paths, cut}. Kept while the person moves. */
@@ -258,8 +259,7 @@ function folderView(data, reload) {
   // ----- the status bar
   const countEl = h("span", {});
   const selEl = h("span", {});
-  const progressEl = h("span", { class: "fx-progress" });
-  const status = h("div", { class: "fx-status" }, countEl, selEl, progressEl);
+  const status = h("div", { class: "fx-status" }, countEl, selEl);
   const updateStatus = () => {
     const entries = view.entries;
     countEl.textContent = t("files.n_items", { n: entries.length });
@@ -492,25 +492,26 @@ function folderView(data, reload) {
         const name = rename.get(top) || top;
         return { ...i, rel: [name, ...rest].join("/"), replace: replace.has(top) };
       });
-    let done = 0;
-    for (const { file, rel, replace: overwrite } of items) {
-      const dirs = rel.split("/").slice(0, -1);
-      for (let i = 1; i <= dirs.length; i += 1) {
-        await api.makeDir(share, joinPath(path, dirs.slice(0, i).join("/"))).catch(() => {});
-      }
-      try {
-        await api.uploadFile(share, joinPath(path, rel), file, Boolean(overwrite), (p) => {
-          progressEl.textContent = t("files.sending", { name: rel, percent: Math.round(p * 100), n: done + 1, total: items.length });
-        });
-      } catch (e) {
-        toast(`${rel}: ${e.message}`, "error");
-      }
-      done += 1;
-    }
-    progressEl.textContent = "";
-    toast(t("files.sent", { n: done }));
-    await refresh(items.filter((i) => !i.rel.includes("/")).map((i) => i.rel));
+    // the folders first (one after the other, the shallow ones first), then the files go to the queue of uploads
+    const folders = [...new Set(items.flatMap((i) => i.rel.split("/").slice(0, -1).map((_, k, parts) => parts.slice(0, k + 1).join("/"))))];
+    folders.sort((x, y) => x.split("/").length - y.split("/").length);
+    for (const f of folders) await api.makeDir(share, joinPath(path, f)).catch(() => {});
+    upload(items.map((i) => ({ file: i.file, share, path: joinPath(path, i.rel), replace: Boolean(i.replace) })));
+    if (folders.length) await refresh();
   }
+
+  // a file that arrived in this folder shows at once (several arriving together: one reading of the folder)
+  let refreshTimer = 0;
+  const stopListening = onFinished((done) => {
+    if (!view.el.isConnected) {
+      stopListening();
+      return;
+    }
+    if (done.share === share && parentOf(done.path) === path) {
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => refresh(), 300);
+    }
+  });
 
   // ----- menus
   const readOnly = t("files.read_only");

@@ -576,3 +576,14 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .fx-dragbadge.no { color: var(--bad); }
 .crumb.drop { background: var(--select); box-shadow: inset 0 0 0 1px var(--accent); }
 .offscreen { position: fixed; left: -9999px; top: 0; }
+/* the window of uploads */
+.tr-list { display: flex; flex-direction: column; }
+.tr-item { display: flex; flex-direction: column; gap: 3px; padding: 6px 10px; border-bottom: 1px solid var(--line-soft); }
+.tr-head { display: flex; align-items: center; gap: 6px; min-height: 22px; }
+.tr-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tr-actions { display: flex; gap: 2px; }
+.tr-bar { display: block; height: 6px; background: var(--line-soft); }
+.tr-bar i { display: block; height: 100%; background: #26a0da; }
+.tr-bar i.done { background: var(--ok); }
+.tr-bar i.failed, .tr-bar i.cancelled { background: var(--bad); }
+.tr-line.bad { color: var(--bad); }
