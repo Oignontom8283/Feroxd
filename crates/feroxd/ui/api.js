@@ -96,6 +96,8 @@ export const api = {
   extract: (share, body) => request("POST", `/api/files/${encodeURIComponent(share)}/extract`, body),
   myTask: (id) => request("GET", `/api/me/tasks/${id}`),
   cancelMyTask: (id) => request("POST", `/api/me/tasks/${id}/cancel`),
+  search: (share, path, q) => request("GET", `/api/files/${encodeURIComponent(share)}/search?path=${encodeURIComponent(path)}&q=${encodeURIComponent(q)}`),
+  sizeOf: (share, path, names = null) => request("GET", `/api/files/${encodeURIComponent(share)}/size?path=${encodeURIComponent(path)}${names ? `&names=${encodeURIComponent(JSON.stringify(names))}` : ""}`),
   binInfo: (share) => request("GET", `/api/files/${encodeURIComponent(share)}/bin`),
   emptyBin: (share) => request("DELETE", `/api/files/${encodeURIComponent(share)}/bin`),
   pasteFiles: (share, body) => request("POST", `/api/files/${encodeURIComponent(share)}/paste`, body),

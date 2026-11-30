@@ -609,3 +609,17 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .fx-viewswitch .btn { height: 20px; }
 .fx-viewswitch .btn.on { background: var(--select); border-color: var(--line); }
 .fx-status { align-items: center; }
+/* the list and the preview pane side by side */
+.fx-main { flex: 1; min-height: 0; display: flex; }
+.fx-main > .fxd { flex: 1; min-width: 0; }
+.fx-preview { width: 320px; flex: none; border-left: 1px solid var(--line-soft); overflow: auto; background: var(--panel); }
+.fx-preview-body { display: flex; flex-direction: column; gap: 8px; padding: 12px; height: 100%; }
+.fx-preview-title { display: flex; align-items: center; gap: 8px; word-break: break-word; }
+.fx-preview-img { max-width: 100%; max-height: 50vh; object-fit: contain; align-self: center; background: var(--bar); }
+.fx-preview-frame { width: 100%; flex: 1; min-height: 300px; border: 1px solid var(--line-soft); }
+.fx-preview-media { width: 100%; }
+.fx-preview-text { flex: 1; margin: 0; padding: 8px; overflow: auto; font: 12px/1.4 "DejaVu Sans Mono", Consolas, monospace; background: var(--bar); border: 1px solid var(--line-soft); white-space: pre-wrap; word-break: break-word; }
+.fx-preview-big { align-self: center; padding: 16px; }
+.fx-preview-big .ficon { width: 96px; height: 96px; }
+.center-text { text-align: center; }
+.fx-searchnote { color: var(--ink); }

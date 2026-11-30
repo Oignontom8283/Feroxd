@@ -325,3 +325,54 @@ export function openMedia({ share, path, video }) {
   });
   void win;
 }
+
+/**
+ * The preview pane: what the one thing selected looks like (an image, the beginning of a text, a PDF, a player), or
+ * how many things are selected. `show(entry|null, count)` changes it; nothing is fetched until it is asked.
+ */
+export function previewPane({ share, pathOf, fileIconOf }) {
+  const body = h("div", { class: "fx-preview-body" });
+  const pane = h("aside", { class: "fx-preview", "aria-label": t("files.preview") }, body);
+  let token = 0;
+  let timer = 0;
+  const message = (text) => body.replaceChildren(h("p", { class: "muted pad center-text" }, text));
+  message(t("files.preview_none"));
+  function show(entry, count) {
+    clearTimeout(timer);
+    const mine = ++token;
+    timer = setTimeout(() => fill(entry, count, mine), 150);
+  }
+  async function fill(entry, count, mine) {
+    if (!entry) {
+      message(count > 1 ? t("files.n_selected", { n: count }) : t("files.preview_none"));
+      return;
+    }
+    const path = pathOf(entry);
+    const kind = kindOf(entry);
+    const title = h("div", { class: "fx-preview-title" }, fileIconOf(entry), h("strong", {}, entry.name));
+    const info = h("p", { class: "muted small" }, entry.kind === "file" ? fmt.size(entry.size) : "");
+    if (kind === "image") {
+      body.replaceChildren(h("img", { class: "fx-preview-img", src: rawUrl(share, path, true), alt: entry.name }), title, info);
+    } else if (kind === "pdf") {
+      body.replaceChildren(h("iframe", { class: "fx-preview-frame", src: rawUrl(share, path, true), title: entry.name }), title);
+    } else if (kind === "audio" || kind === "video") {
+      body.replaceChildren(h(kind, { class: "fx-preview-media", src: rawUrl(share, path, true), controls: true, preload: "metadata" }), title, info);
+    } else if (kind === "text") {
+      body.replaceChildren(title, info, h("p", { class: "muted small" }, t("files.loading")));
+      try {
+        // only the beginning: a part of the file is enough to see it
+        const r = await fetch(rawUrl(share, path), { credentials: "same-origin", headers: { Range: "bytes=0-65535" } });
+        const bytes = new Uint8Array(await r.arrayBuffer());
+        if (mine !== token) return;
+        const found = sniff(bytes);
+        const text = found.binary ? t("files.binary_title") : decode(bytes, found.encoding);
+        body.replaceChildren(title, info, h("pre", { class: "fx-preview-text" }, text));
+      } catch {
+        if (mine === token) message(t("err.generic"));
+      }
+    } else {
+      body.replaceChildren(h("div", { class: "fx-preview-big" }, fileIconOf(entry, 96)), title, info);
+    }
+  }
+  return { el: pane, show };
+}

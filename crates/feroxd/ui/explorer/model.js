@@ -9,6 +9,13 @@ export const COLUMNS = [
   { id: "size", align: "right", width: 90, min: 50 },
   { id: "extension", align: "left", width: 80, min: 50 },
 ];
+/** The columns of the results of a search. */
+export const SEARCH_COLUMNS = [
+  { id: "name", width: 260 },
+  { id: "location", width: 280 },
+  { id: "modified", width: 150 },
+  { id: "size", width: 90 },
+];
 /** The columns of the recycle bin (not among the ones a person chooses). */
 export const BIN_COLUMNS = [
   { id: "name", width: 280 },
@@ -40,6 +47,7 @@ export function normalizePrefs(raw) {
     hidden: p.hidden === true,
     extensions: p.extensions !== false,
     compact: p.compact === true,
+    preview: p.preview === true,
   };
 }
 

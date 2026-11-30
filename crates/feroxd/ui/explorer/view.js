@@ -39,7 +39,9 @@ export function fileView(options) {
   const grid = TILES[o.mode] || null;
   const rowHeight = grid ? grid.h : o.compact ? 24 : 30;
   let entries = o.entries;
-  let names = entries.map((e) => e.name);
+  // an item is known by its key: its name, or its path for the results of a search (two can have one name)
+  const keyOf = (e) => e.key ?? e.name;
+  let names = entries.map(keyOf);
   let columns = o.columns.map((c) => ({ ...c }));
   let selection = new Set();
   let anchor = null;
@@ -143,7 +145,7 @@ export function fileView(options) {
   function paintRow(row) {
     const i = row._index;
     const entry = entries[i];
-    const selected = selection.has(entry.name);
+    const selected = selection.has(keyOf(entry));
     row.classList.toggle("sel", selected);
     row.classList.toggle("focus", i === focus);
     row.classList.toggle("cut", Boolean(o.isCut && o.isCut(entry)));
@@ -578,7 +580,7 @@ export function fileView(options) {
     /** New entries (a reload): keeps the selection of what is still there. */
     setEntries(next) {
       entries = next;
-      names = entries.map((e) => e.name);
+      names = entries.map(keyOf);
       version += 1;
       selection = new Set([...selection].filter((n) => names.includes(n)));
       if (focus >= entries.length) focus = entries.length - 1;

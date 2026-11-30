@@ -13,11 +13,11 @@ import * as fmt from "../format.js";
 import { dropdown, openDialog, toast, field, checkbox } from "../components.js";
 import { openMenu } from "../contextmenu.js";
 import { whoAmI } from "../perm.js";
-import { loadIcons } from "../icons.js";
+import { loadIcons, fileIcon } from "../icons.js";
 import { fileView } from "../explorer/view.js";
-import { COLUMNS, BIN_COLUMNS, normalizePrefs, parseRoute, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName } from "../explorer/model.js";
+import { COLUMNS, BIN_COLUMNS, SEARCH_COLUMNS, normalizePrefs, parseRoute, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName } from "../explorer/model.js";
 import { upload, onFinished, track } from "../explorer/transfers.js";
-import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, IMAGE } from "../explorer/viewers.js";
+import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, previewPane, IMAGE } from "../explorer/viewers.js";
 
 /** What was cut or copied: {share, paths, cut}. Kept while the person moves. */
 let clip = null;
@@ -263,6 +263,8 @@ function folderView(data, reload) {
         return originOf(e);
       case "deleted":
         return e.changed ? dates.format(new Date(e.changed * 1000)) : "";
+      case "location":
+        return e.dir ? `${share}/${e.dir}` : share;
       default:
         return "";
     }
@@ -283,22 +285,33 @@ function folderView(data, reload) {
       return b;
     }),
   );
-  const status = h("div", { class: "fx-status" }, countEl, selEl, inBin ? null : viewSwitch);
+  const searchNote = h("span", { class: "fx-searchnote" });
+  const status = h("div", { class: "fx-status" }, countEl, selEl, searchNote, inBin ? null : viewSwitch);
   const updateStatus = () => {
     const entries = view.entries;
     countEl.textContent = t("files.n_items", { n: entries.length });
-    const chosen = entries.filter((e) => view.selection.has(e.name));
+    const chosen = entries.filter((e) => view.selection.has(keyOf(e)));
     const bytes = chosen.filter((e) => e.kind === "file").reduce((s, e) => s + e.size, 0);
     selEl.textContent = chosen.length ? `${t("files.n_selected", { n: chosen.length })}${bytes ? ` · ${fmt.size(bytes)}` : ""}` : "";
     drawCommands();
-    memory.set(key, { ...(memory.get(key) || {}), selection: [...view.selection] });
+    if (!results) memory.set(key, { ...(memory.get(key) || {}), selection: [...view.selection] });
+    if (preview) preview.show(chosen.length === 1 ? chosen[0] : null, chosen.length);
   };
 
-  const selected = () => view.entries.filter((e) => view.selection.has(e.name));
-  const pathOf = (e) => joinPath(path, e.name);
+  const keyOf = (e) => e.key ?? e.name;
+  const selected = () => view.entries.filter((e) => view.selection.has(keyOf(e)));
+  // a result of a search is in its own folder
+  const pathOf = (e) => (e.dir !== undefined ? joinPath(e.dir, e.name) : joinPath(path, e.name));
+  /** The results of a search shown instead of the folder: {query, entries, cut}, or null. */
+  let results = null;
+  const preview = !inBin && prefs.preview ? previewPane({ share, pathOf, fileIconOf: (e, size = 20) => fileIcon(e.name, e.kind, size) }) : null;
 
   /** Reads the folder again and keeps the selection (after a change made here). */
   async function refresh(select = null) {
+    if (results) {
+      await runSearch(results.query);
+      return;
+    }
     try {
       const fresh = await api.files(share, path);
       all = fresh.entries;
@@ -563,11 +576,27 @@ function folderView(data, reload) {
       input.click();
     },
     selectAll: () => view.selectNames(view.entries.map((e) => e.name)),
-    invert: () => view.selectNames(view.entries.filter((e) => !view.selection.has(e.name)).map((e) => e.name)),
+    invert: () => view.selectNames(view.entries.filter((e) => !view.selection.has(keyOf(e))).map(keyOf)),
     properties() {
       const list = selected();
       const target = list.length ? list : null;
       const total = (target || []).reduce((s, e) => s + (e.kind === "file" ? e.size : 0), 0);
+      // folders are counted by the server, with everything they hold
+      const sizeCell = h("dd", {}, target && !target.some((e) => e.kind === "dir") ? fmt.size(total) : t("files.counting"));
+      if (!target || target.some((e) => e.kind === "dir")) {
+        const groups = new Map();
+        for (const e of target || []) {
+          const dir = parentOf(pathOf(e));
+          groups.set(dir, [...(groups.get(dir) || []), e.name]);
+        }
+        const asks = target ? [...groups].map(([dir, names]) => api.sizeOf(share, dir, names)) : [api.sizeOf(share, path)];
+        Promise.all(asks)
+          .then((all) => {
+            const sum = all.reduce((a, b) => ({ files: a.files + b.files, folders: a.folders + b.folders, bytes: a.bytes + b.bytes, cut: a.cut || b.cut }), { files: 0, folders: 0, bytes: 0, cut: false });
+            sizeCell.textContent = `${fmt.size(sum.bytes)} · ${t("files.counted", { files: sum.files, folders: sum.folders })}${sum.cut ? ` ${t("files.counted_cut")}` : ""}`;
+          })
+          .catch((err) => (sizeCell.textContent = err.message));
+      }
       openDialog({
         title: target ? (target.length === 1 ? target[0].name : t("files.n_selected", { n: target.length })) : path.split("/").pop() || share,
         body: h(
@@ -578,7 +607,7 @@ function folderView(data, reload) {
           h("dt", {}, t("files.where")),
           h("dd", {}, h("code", {}, `${share}/${path}`)),
           h("dt", {}, t("files.col.size")),
-          h("dd", {}, target && !target.some((e) => e.kind === "dir") ? fmt.size(total) : t("files.size_folders")),
+          sizeCell,
           h("dt", {}, t("files.col.modified")),
           h("dd", {}, target && target.length === 1 && target[0].modified ? dates.format(new Date(target[0].modified * 1000)) : ""),
         ),
@@ -710,6 +739,11 @@ function folderView(data, reload) {
     });
   }
 
+  function togglePreview() {
+    setPref({ preview: !prefs.preview });
+    reload();
+  }
+
   function setView(id) {
     if (prefs.view === id) return;
     setPref({ view: id });
@@ -725,12 +759,13 @@ function folderView(data, reload) {
     }
   }
 
-  // ----- the list
-  const view = fileView({
-    mode: inBin ? "details" : prefs.view,
+  // ----- the list (made again for the results of a search, which have their own columns)
+  let view = null;
+  const makeView = (entries) => fileView({
+    mode: inBin || results ? "details" : prefs.view,
     thumb: (e) => (kindOf(e) === "image" ? rawUrl(share, pathOf(e), true) : null),
-    entries: visible(),
-    columns: inBin ? BIN_COLUMNS : prefs.columns,
+    entries,
+    columns: inBin ? BIN_COLUMNS : results ? SEARCH_COLUMNS : prefs.columns,
     sort: prefs.sort,
     desc: prefs.desc,
     compact: prefs.compact,
@@ -746,9 +781,9 @@ function folderView(data, reload) {
       setPref(prefs.sort === id ? { desc: !prefs.desc } : { sort: id, desc: false });
       reload();
     },
-    onColumns: (columns) => (inBin ? null : setPref({ columns })),
-    onColumnMenu: (ev) => (inBin ? null : columnMenu(ev)),
-    onDragItems: (ev, names) => dragItems(ev, names),
+    onColumns: (columns) => (inBin || results ? null : setPref({ columns })),
+    onColumnMenu: (ev) => (inBin || results ? null : columnMenu(ev)),
+    onDragItems: (ev, names) => (results ? null : dragItems(ev, names)),
     onKey: (e) => {
       const ctrl = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
@@ -759,11 +794,13 @@ function folderView(data, reload) {
       else if (e.key === "F2" && view.selection.size === 1 && canWrite) actions.rename();
       else if (e.key === "Backspace" || (e.altKey && e.key === "ArrowUp")) goUp();
       else if (e.key === "F5") refresh();
+      else if (e.altKey && e.key.toLowerCase() === "p" && !inBin) togglePreview();
       else return false;
       e.preventDefault();
       return true;
     },
   });
+  view = makeView(visible());
   const goUp = () => (path ? go(share, parentOf(path)) : go(null));
 
   /**
@@ -889,11 +926,59 @@ function folderView(data, reload) {
   }
 
   const search = h("input", { type: "search", class: "fx-search", placeholder: t("files.search", { name: path.split("/").pop() || share }) });
+  search.title = t("files.search_help");
   search.addEventListener("input", () => {
+    if (results) {
+      if (!search.value.trim()) leaveSearch();
+      return;
+    }
     filter = search.value;
     view.setEntries(visible());
     updateStatus();
   });
+  search.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && search.value.trim()) {
+      e.preventDefault();
+      runSearch(search.value.trim());
+    } else if (e.key === "Escape") {
+      search.value = "";
+      if (results) leaveSearch();
+      else {
+        filter = "";
+        view.setEntries(visible());
+        updateStatus();
+      }
+    }
+  });
+
+  /** Searches the folder and all the folders under it; the results take the place of the list. */
+  async function runSearch(query) {
+    searchNote.textContent = t("files.searching");
+    try {
+      const found = await api.search(share, path, query);
+      results = { query, cut: found.cut, entries: found.entries.map((f) => ({ ...f, key: joinPath(f.dir, f.name) })) };
+      remount(results.entries);
+      searchNote.textContent = t(found.cut ? "files.results_cut" : "files.results", { n: found.entries.length, query });
+    } catch (err) {
+      searchNote.textContent = "";
+      toast(err.message, "error");
+    }
+  }
+  function leaveSearch() {
+    results = null;
+    filter = "";
+    searchNote.textContent = "";
+    remount(visible());
+  }
+  function remount(entries) {
+    const old = view;
+    view = makeView(entries);
+    wire(view.el);
+    old.destroy();
+    old.el.replaceWith(view.el);
+    updateStatus();
+    view.el.focus({ preventScroll: true });
+  }
   const crumbBox = crumbs();
   const addressBar = h(
     "div",
@@ -946,6 +1031,7 @@ function folderView(data, reload) {
         ["list", "files.view_list"],
         ["details", "files.view_details"],
       ].map(([id, label]) => ({ label: t(label), checked: prefs.view === id, onClick: () => setView(id) })),
+      { label: t("files.preview_pane"), checked: prefs.preview, onClick: togglePreview },
       { label: t("files.show_hidden"), checked: prefs.hidden, onClick: () => setPref({ hidden: !prefs.hidden }) },
       { label: t("files.show_extensions"), checked: prefs.extensions, onClick: () => setPref({ extensions: !prefs.extensions }) },
       {
@@ -983,23 +1069,24 @@ function folderView(data, reload) {
     );
   }
 
-  // ----- files dropped from the computer are sent here
+  // ----- files dropped from the computer are sent here; where the list was left is remembered
+  function wire(listBox) {
+    listBox.addEventListener("dragover", (ev) => {
+      if (!canWrite || results || ![...ev.dataTransfer.types].includes("Files")) return;
+      ev.preventDefault();
+      listBox.classList.add("dropping");
+    });
+    listBox.addEventListener("dragleave", () => listBox.classList.remove("dropping"));
+    listBox.addEventListener("drop", async (ev) => {
+      if (!canWrite || results || !ev.dataTransfer.files.length) return;
+      ev.preventDefault();
+      listBox.classList.remove("dropping");
+      sendAll(await dropped(ev.dataTransfer));
+    });
+    listBox.addEventListener("scroll", () => !results && memory.set(key, { ...(memory.get(key) || {}), scrollTop: listBox.scrollTop }), { passive: true });
+  }
+  wire(view.el);
   const listBox = view.el;
-  listBox.addEventListener("dragover", (ev) => {
-    if (!canWrite || ![...ev.dataTransfer.types].includes("Files")) return;
-    ev.preventDefault();
-    listBox.classList.add("dropping");
-  });
-  listBox.addEventListener("dragleave", () => listBox.classList.remove("dropping"));
-  listBox.addEventListener("drop", async (ev) => {
-    if (!canWrite || !ev.dataTransfer.files.length) return;
-    ev.preventDefault();
-    listBox.classList.remove("dropping");
-    sendAll(await dropped(ev.dataTransfer));
-  });
-
-  // ----- back where it was left
-  listBox.addEventListener("scroll", () => memory.set(key, { ...(memory.get(key) || {}), scrollTop: listBox.scrollTop }), { passive: true });
   requestAnimationFrame(() => {
     if (remembered.scrollTop) view.scrollTop = remembered.scrollTop;
     if (remembered.selection) view.selectNames(remembered.selection, false);
@@ -1008,7 +1095,7 @@ function folderView(data, reload) {
   });
 
   drawCommands();
-  return h("div", { class: "page explorer" }, addressBar, cmdbar, listBox, status);
+  return h("div", { class: "page explorer" }, addressBar, cmdbar, h("div", { class: "fx-main" }, listBox, preview ? preview.el : null), status);
 }
 
 /** The name of an archive without its end, or "" when it is not one that can be opened. */
