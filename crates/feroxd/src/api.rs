@@ -232,6 +232,8 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
+        .route("/api/journal/info", get(journal_info))
+        .route("/api/journal/export", get(journal_export))
         .route("/api/metrics", get(metrics))
         .route(
             "/api/disks/{name}/partition",
@@ -851,6 +853,60 @@ async fn updates_run(State(state): State<Shared>, who: Authed) -> Result<Json<Ch
 #[derive(Deserialize)]
 struct JournalQuery {
     limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct JournalInfo {
+    /// Where the journal files are (`null`: the journal is kept in memory only).
+    dir: Option<String>,
+}
+
+async fn journal_info(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<JournalInfo>, ApiError> {
+    who.require(&state, "logs.view")?;
+    Ok(Json(JournalInfo {
+        dir: state.journal.dir().map(|d| d.display().to_string()),
+    }))
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    /// The last lines only; none means all of them.
+    lines: Option<u32>,
+}
+
+/// The journal files as one text file to save: every line, or the last ones.
+async fn journal_export(
+    State(state): State<Shared>,
+    who: Authed,
+    Query(q): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    who.require(&state, "logs.view")?;
+    let text = blocking(move || {
+        state.journal.export(q.lines).map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot read the journal files: {e}"),
+            )
+        })
+    })
+    .await?;
+    let name = match q.lines {
+        Some(n) => format!("feroxd-logs-last-{n}.txt"),
+        None => "feroxd-logs.txt".to_owned(),
+    };
+    let mut response = text.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok(response)
 }
 
 #[derive(Serialize)]

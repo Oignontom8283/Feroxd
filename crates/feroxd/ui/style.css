@@ -267,6 +267,13 @@ tr.lvl-warn td { background: var(--msg-warn-bg); }
 .sw.member { background: var(--dm-member); }
 .dm-info { flex: none; padding: 3px 8px; font-size: 12px; background: var(--bar); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+.log-select { outline: 0; }
+.log-select tbody tr { cursor: default; user-select: none; }
+.log-select tbody tr.picked td { background: var(--select) !important; }
+.log-select:focus-visible { outline: 1px dotted var(--ink); }
+.num-input { width: 90px; }
+a.btn { text-decoration: none; }
+
 /* ---- tags: who may use a share */
 .tag-box { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 28px; padding: 2px 4px; background: var(--panel); border: 1px solid var(--field-line); cursor: text; }
 .tag-box:focus-within { border-color: var(--accent); }

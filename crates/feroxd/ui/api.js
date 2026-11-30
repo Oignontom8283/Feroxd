@@ -49,6 +49,7 @@ export const api = {
   logout: () => request("POST", "/api/logout"),
   summary: () => request("GET", "/api/summary"),
   journal: (limit = 200) => request("GET", `/api/journal?limit=${limit}`),
+  journalInfo: () => request("GET", "/api/journal/info"),
   tasks: () => request("GET", "/api/tasks"),
   settings: () => request("GET", "/api/settings"),
   metrics: () => request("GET", "/api/metrics"),
