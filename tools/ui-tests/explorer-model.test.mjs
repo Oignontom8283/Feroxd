@@ -1,7 +1,7 @@
 // The explorer: addresses, order, selection, columns.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseRoute, routeOf, sortEntries, rowsBetween, marqueeSelection, clickSelection, typeAhead, freeName, normalizePrefs } from "../../crates/feroxd/ui/explorer/model.js";
+import { parseRoute, routeOf, sortEntries, rowsBetween, rowsInRect, tilesInRect, selectionOf, clickSelection, typeAhead, freeName, normalizePrefs } from "../../crates/feroxd/ui/explorer/model.js";
 import { iconName } from "../../crates/feroxd/ui/icons.js";
 
 test("an address leads to a share and a folder, and back", () => {
@@ -30,8 +30,19 @@ test("the rectangle covers the rows between two heights", () => {
   assert.equal(rowsBetween(200, 300, 30, 5), null, "below the rows");
   assert.deepEqual(rowsBetween(30, 60, 30, 10), [1, 1], "a border touched is not a row covered");
   const names = ["a", "b", "c", "d"];
-  assert.deepEqual([...marqueeSelection(new Set(["a"]), names, [1, 2], false)], ["b", "c"]);
-  assert.deepEqual([...marqueeSelection(new Set(["a", "b"]), names, [1, 2], true)].sort(), ["a", "c"], "Ctrl switches");
+  assert.deepEqual([...selectionOf(new Set(["a"]), names, [1, 2], false)], ["b", "c"]);
+  assert.deepEqual([...selectionOf(new Set(["a", "b"]), names, [1, 2], true)].sort(), ["a", "c"], "Ctrl switches");
+});
+
+test("the rectangle only takes what it touches", () => {
+  const rect = (left, top, right, bottom) => ({ left, top, right, bottom });
+  assert.deepEqual(rowsInRect(rect(400, 10, 500, 75), 30, 100, 390), [], "beside the columns: no row");
+  assert.deepEqual(rowsInRect(rect(380, 10, 500, 75), 30, 100, 390), [0, 1, 2], "reaching the columns");
+  // tiles of 100x100, 3 per row, a margin of 3 and 2
+  assert.deepEqual(tilesInRect(rect(10, 10, 50, 50), 100, 100, 3, 9, 3, 2), [0]);
+  assert.deepEqual(tilesInRect(rect(98, 10, 102, 50), 100, 100, 3, 9, 3, 2), [], "in the gap between two tiles");
+  assert.deepEqual(tilesInRect(rect(90, 90, 110, 110), 100, 100, 3, 9, 3, 2), [0, 1, 3, 4]);
+  assert.deepEqual(tilesInRect(rect(10, 250, 290, 299), 100, 100, 3, 7, 3, 2), [6], "past the last tile: nothing");
 });
 
 test("clicks select as in Windows", () => {

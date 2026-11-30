@@ -125,8 +125,23 @@ export function rowsBetween(y0, y1, rowHeight, count) {
   return first > last ? null : [first, last];
 }
 
-/** The tiles of a grid (`cols` per row, `w`×`h` each) a rectangle touches, in order. */
-export function tilesInRect(rect, w, h, cols, count) {
+/**
+ * The rows of the details view a rectangle touches: a row is as wide as its columns (`width`), so a rectangle drawn
+ * only in the empty part beside them touches none. In order; empty when none.
+ */
+export function rowsInRect(rect, rowHeight, count, width) {
+  if (rect.right <= 0 || rect.left >= width) return [];
+  const range = rowsBetween(rect.top, rect.bottom, rowHeight, count);
+  const out = [];
+  if (range) for (let i = range[0]; i <= range[1]; i += 1) out.push(i);
+  return out;
+}
+
+/**
+ * The tiles of a grid (`cols` per row, `w`×`h` each) a rectangle touches, in order. A tile is its cell less a margin
+ * (`inset` pixels left and right, `insetY` above and below): a rectangle in the gaps between tiles touches none.
+ */
+export function tilesInRect(rect, w, h, cols, count, inset = 0, insetY = 0) {
   const out = [];
   if (!count || rect.right <= 0 || rect.bottom <= 0) return out;
   const c0 = Math.max(0, Math.floor(rect.left / w));
@@ -134,7 +149,9 @@ export function tilesInRect(rect, w, h, cols, count) {
   const r0 = Math.max(0, Math.floor(rect.top / h));
   const r1 = Math.floor((rect.bottom - 0.001) / h);
   for (let r = r0; r <= r1; r += 1) {
+    if (rect.bottom <= r * h + insetY || rect.top >= (r + 1) * h - insetY) continue;
     for (let c = c0; c <= c1; c += 1) {
+      if (rect.right <= c * w + inset || rect.left >= (c + 1) * w - inset) continue;
       const i = r * cols + c;
       if (i < count) out.push(i);
     }
@@ -146,18 +163,6 @@ export function tilesInRect(rect, w, h, cols, count) {
 export function selectionOf(base, names, indices, toggle) {
   const out = new Set(toggle ? base : []);
   for (const i of indices) {
-    const n = names[i];
-    if (toggle && base.has(n)) out.delete(n);
-    else out.add(n);
-  }
-  return out;
-}
-
-/** The selection after a rectangle: the rows it covers, added to (or, with Ctrl, switched in) what was selected. */
-export function marqueeSelection(base, names, range, toggle) {
-  const out = new Set(toggle ? base : []);
-  if (!range) return out;
-  for (let i = range[0]; i <= range[1]; i += 1) {
     const n = names[i];
     if (toggle && base.has(n)) out.delete(n);
     else out.add(n);

@@ -9,11 +9,14 @@
 
 import { h } from "../dom.js";
 import { setFileIcon } from "../icons.js";
-import { rowsBetween, tilesInRect, selectionOf, clickSelection, typeAhead, COLUMNS } from "./model.js";
+import { rowsInRect, tilesInRect, selectionOf, clickSelection, typeAhead, COLUMNS } from "./model.js";
 
 const OVERSCAN = 8;
 const DRAG_START = 5; // pixels the mouse moves before a press becomes a drag
 const AUTOSCROLL_ZONE = 28;
+// the margin of a tile that is empty space: a press there starts the rectangle, the rectangle there touches nothing
+const TILE_GAP_X = 3;
+const TILE_GAP_Y = 2;
 // selectors kept in names (a call like closest("…") would be taken for a text to translate by the tests)
 const HEAD_CELL = ".fxd-hcell";
 const RESIZE = ".fxd-resize";
@@ -220,7 +223,7 @@ export function fileView(options) {
       // the margin around a tile is empty space (the rectangle starts there)
       const inX = x - c * grid.w;
       const inY = y - Math.floor(y / grid.h) * grid.h;
-      if (x < 0 || y < 0 || c >= cols || inX < 3 || inX > grid.w - 3 || inY < 2 || inY > grid.h - 2) return -1;
+      if (x < 0 || y < 0 || c >= cols || inX < TILE_GAP_X || inX > grid.w - TILE_GAP_X || inY < TILE_GAP_Y || inY > grid.h - TILE_GAP_Y) return -1;
       const i = Math.floor(y / grid.h) * cols + c;
       return i < entries.length ? i : -1;
     }
@@ -319,16 +322,9 @@ export function fileView(options) {
     band.style.transform = `translate(${left}px, ${top}px)`;
     band.style.width = `${Math.abs(x - m.x0)}px`;
     band.style.height = `${Math.abs(y - m.y0)}px`;
-    // details: every row the rectangle crosses, whether it starts on the columns or in the empty part beside them;
-    // grid: every tile it touches
-    let covered;
-    if (grid) {
-      covered = tilesInRect({ left, top, right: left + Math.abs(x - m.x0), bottom: top + Math.abs(y - m.y0) }, grid.w, grid.h, perRow(), entries.length);
-    } else {
-      const range = rowsBetween(m.y0, y, rowHeight, entries.length);
-      covered = [];
-      if (range) for (let i = range[0]; i <= range[1]; i += 1) covered.push(i);
-    }
+    // only what the rectangle really touches: the rows as wide as their columns, the tiles less their margin
+    const rect = { left, top, right: left + Math.abs(x - m.x0), bottom: top + Math.abs(y - m.y0) };
+    const covered = grid ? tilesInRect(rect, grid.w, grid.h, perRow(), entries.length, TILE_GAP_X, TILE_GAP_Y) : rowsInRect(rect, rowHeight, entries.length, totalWidth);
     const key = covered.length ? `${covered[0]}:${covered[covered.length - 1]}:${covered.length}` : "";
     if (key !== m.key) {
       m.key = key;
