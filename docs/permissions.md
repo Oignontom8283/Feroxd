@@ -30,6 +30,7 @@ A new user has **no permission at all**. The administrator gives what each perso
 | `settings.view` | See the settings. |
 | `updates.view` | See the state of the automatic updates. |
 | `updates.manage` | Run an update now. Includes `updates.view`. |
+| `system.power` | Turn the machine off, restart it, or put it to sleep (the power menu of the top bar). |
 
 `shares.*` stands for every permission of a group, and `*` for all of them.
 
