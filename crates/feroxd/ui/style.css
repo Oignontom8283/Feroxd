@@ -569,8 +569,15 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .viewer-zoom { min-width: 44px; text-align: center; }
 .fxd-row.drop { background: var(--select); box-shadow: inset 0 0 0 1px var(--accent); }
 .fxd-edit { position: absolute; top: 0; left: 0; z-index: 3; padding: 0 4px; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--accent); outline: 0; }
-.fx-dragbadge { position: fixed; z-index: 1000; pointer-events: none; padding: 3px 8px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); box-shadow: 0 2px 6px #0003; font-size: 12px; white-space: nowrap; }
-.fx-dragbadge.no { color: var(--bad); }
+.fx-drag { position: fixed; left: 0; top: 0; z-index: 1000; pointer-events: none; display: flex; flex-direction: column; align-items: flex-start; }
+.fx-drag-pics { position: relative; width: 80px; height: 80px; }
+.fx-drag-pics .ficon { position: absolute; left: calc(var(--i) * 6px); top: calc(var(--i) * 6px); width: 64px; height: 64px; opacity: 0.85; }
+.fx-drag-pics .ficon.thumb { object-fit: cover; border: 2px solid var(--panel); box-shadow: 0 1px 4px #0004; background: var(--bar); }
+.fx-drag-count { position: absolute; left: 58px; top: -6px; min-width: 22px; height: 22px; padding: 0 6px; border-radius: 11px; background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; line-height: 22px; text-align: center; box-shadow: 0 1px 3px #0005; }
+.fx-drag-tip { display: flex; align-items: center; gap: 4px; margin: 2px 0 0 28px; padding: 2px 7px; max-width: 320px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); box-shadow: 0 2px 6px #0003; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fx-drag-tip:empty { display: none; }
+.fx-drag-tip .icon { width: 14px; height: 14px; color: var(--accent); flex: none; }
+.fx-drag.no .fx-drag-tip, .fx-drag.no .fx-drag-tip .icon { color: var(--bad); }
 .crumb.drop { background: var(--select); box-shadow: inset 0 0 0 1px var(--accent); }
 .offscreen { position: fixed; left: -9999px; top: 0; }
 /* the window of uploads */

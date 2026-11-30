@@ -15,7 +15,7 @@ import * as fmt from "../format.js";
 import { dropdown, openDialog, openFloating, toast, checkbox } from "../components.js";
 import { openMenu } from "../contextmenu.js";
 import { whoAmI, can } from "../perm.js";
-import { loadIcons, fileIcon } from "../icons.js";
+import { loadIcons, fileIcon, setFileIcon } from "../icons.js";
 import { fileView } from "./view.js";
 import { COLUMNS, BIN_COLUMNS, SEARCH_COLUMNS, DRIVE_COLUMNS, normalizePrefs, placeOf, folderOwn, withFolder, mostlyPictures, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName, parseTypedPath, displayPath, archiveStem, archiveBase } from "./model.js";
 import { upload, onFinished, track } from "./transfers.js";
@@ -897,12 +897,14 @@ export function explorerView(data, ctx) {
     }
   }
 
+  const thumbOf = (e) => (thumbable(e) ? `/api/files/${encodeURIComponent(share)}/thumb?path=${encodeURIComponent(pathOf(e))}&v=${e.modified}-${e.size}` : null);
+
   // ----- the list (made again when the view changes, and for the results of a search, which have their own columns)
   let view = null;
   const makeView = (entries) =>
     fileView({
       mode: inBin || results ? "details" : currentView(),
-      thumb: (e) => (thumbable(e) ? `/api/files/${encodeURIComponent(share)}/thumb?path=${encodeURIComponent(pathOf(e))}&v=${e.modified}-${e.size}` : null),
+      thumb: thumbOf,
       tileLines,
       entries,
       columns: atRoot ? DRIVE_COLUMNS : inBin ? BIN_COLUMNS : results ? SEARCH_COLUMNS : prefs.columns,
@@ -955,14 +957,33 @@ export function explorerView(data, ctx) {
    */
   function dragItems(start, names) {
     const paths = names.map((n) => joinPath(path, n));
-    const badge = h("div", { class: "fx-dragbadge" });
+    // as in Windows: the pictures of the first items, stacked, the number of items, and what a drop would do
+    const dragged = names.map((n) => view.entries.find((e) => keyOf(e) === n)).filter(Boolean);
+    const pics = h(
+      "div",
+      { class: "fx-drag-pics" },
+      ...dragged.slice(0, 3).map((e, i) => {
+        const img = fileIcon(e.name, e.kind, 64);
+        const thumb = thumbOf(e);
+        if (thumb) {
+          img.classList.add("thumb");
+          img.addEventListener("error", () => (img.classList.remove("thumb"), setFileIcon(img, e.name, e.kind)), { once: true });
+          img.src = thumb;
+        }
+        img.style.setProperty("--i", String(i));
+        return img;
+      }).reverse(),
+    );
+    const count = names.length > 1 ? h("span", { class: "fx-drag-count" }, String(names.length)) : null;
+    const tip = h("div", { class: "fx-drag-tip" });
+    const badge = h("div", { class: "fx-drag", "aria-hidden": "true" }, pics, count, tip);
     document.body.append(badge);
     let target = null;
     let copy = false;
     let crumbEl = null;
     const where = (ev) => {
       copy = ev.ctrlKey || ev.metaKey;
-      badge.style.transform = `translate(${ev.clientX + 14}px, ${ev.clientY + 18}px)`;
+      badge.style.transform = `translate(${ev.clientX - 24}px, ${ev.clientY - 20}px)`;
       const el = document.elementFromPoint(ev.clientX, ev.clientY);
       const crumb = el && el.closest("[data-crumb]");
       if (crumbEl && crumbEl !== crumb) crumbEl.classList.remove("drop");
@@ -984,7 +1005,9 @@ export function explorerView(data, ctx) {
       if (crumbEl) crumbEl.classList.toggle("drop", ok);
       badge.classList.toggle("no", target !== null && !ok);
       const label = target === null ? "" : target.split("/").pop() || share;
-      badge.textContent = target === null ? t("files.drag_n", { n: names.length }) : !canWrite ? readOnly : ok ? t(copy ? "files.drag_copy" : "files.drag_move", { n: names.length, name: label }) : t("files.drag_no");
+      if (target === null) tip.replaceChildren(names.length === 1 ? dragged[0]?.name || names[0] : t("files.drag_n", { n: names.length }));
+      else if (!ok) tip.replaceChildren(icon("block"), !canWrite ? readOnly : t("files.drag_no"));
+      else tip.replaceChildren(icon(copy ? "plus" : "move"), t(copy ? "files.drag_copy_to" : "files.drag_move_to", { name: label }));
       return ok;
     };
     where(start);
