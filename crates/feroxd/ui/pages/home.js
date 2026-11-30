@@ -4,7 +4,7 @@ import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
 import { can } from "../perm.js";
-import { notice, pageBar, button, checkbox, openDialog, toast } from "../components.js";
+import { notice, pageBar, button, toast, dropdown } from "../components.js";
 import * as w from "../widgets.js";
 
 const NO_METRICS = { interval_seconds: 5, cpu: [], memory: [], temperatures: [], fans: [], last_alert: null };
@@ -44,60 +44,125 @@ const WIDGETS = {
   last_update: (d) => w.lastUpdateWidget(d.updates),
 };
 
-function customizeDialog(home, reload) {
-  // the order starts with what is shown, then comes everything else
-  let order = [...home.widgets, ...home.catalog.filter((c) => !home.widgets.includes(c))].filter(allowedWidget);
-  const shown = new Set(home.widgets);
-  const list = h("div", { class: "widget-list" });
-
-  function draw() {
-    list.replaceChildren(
-      ...order.map((id, i) => {
-        const box = checkbox(`w-${id}`, t(`w.${id}`), shown.has(id));
-        box.input.addEventListener("change", () => (box.input.checked ? shown.add(id) : shown.delete(id)));
-        const up = button("", { iconName: "up", onClick: () => move(i, -1), disabled: i === 0 });
-        const down = button("", { iconName: "down", onClick: () => move(i, 1), disabled: i === order.length - 1 });
-        up.setAttribute("aria-label", t("home.up"));
-        down.setAttribute("aria-label", t("home.down"));
-        return h("div", { class: "widget-row" }, box.input, h("label", { for: `w-${id}` }, t(`w.${id}`)), h("span", { class: "spacer" }), up, down);
-      }),
-    );
-  }
-  function move(i, by) {
-    const j = i + by;
-    if (j < 0 || j >= order.length) return;
-    [order[i], order[j]] = [order[j], order[i]];
-    draw();
-  }
-  draw();
-  openDialog({
-    title: t("home.customize_title"),
-    body: h("div", {}, h("p", { class: "help" }, t("home.customize_help")), list),
-    actions: [
-      {
-        label: t("users.save"),
-        kind: "primary",
-        run: async () => {
-          await api.setHome(order.filter((id) => shown.has(id)));
-          toast(t("home.saved"));
-          reload();
-        },
-      },
-    ],
-  });
+/** `cpu_graph:2` → {id: "cpu_graph", width: 2}. */
+function parse(entry) {
+  const [id, width] = entry.split(":");
+  return { id, width: Math.min(3, Math.max(1, Number(width) || 1)) };
 }
 
+function serialise(items) {
+  return items.map((x) => (x.width > 1 ? `${x.id}:${x.width}` : x.id));
+}
+
+let editing = false;
+
+/**
+ * The home page. In editing mode each widget has a bar: drag it by that bar to move it, choose its width (1, 2 or 3
+ * columns), or take it away; "Add" lists what is not shown. Every change is saved at once, for this person only.
+ */
 export function render(data, { reload }) {
-  const root = h("div", { class: "page" }, pageBar(t("nav.home"), button(t("home.customize"), { iconName: "gear", onClick: () => customizeDialog(data.home, reload) })));
+  const items = data.home.widgets.map(parse).filter((x) => WIDGETS[x.id] && allowedWidget(x.id));
+  const save = async () => {
+    try {
+      await api.setHome(serialise(items));
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  const toggle = button(editing ? t("home.done") : t("home.customize"), {
+    iconName: editing ? "check" : "gear",
+    kind: editing ? "primary" : "",
+    onClick: () => {
+      editing = !editing;
+      reload();
+    },
+  });
+
+  function addMenu() {
+    const shownIds = items.map((x) => x.id);
+    const missing = data.home.catalog.filter((id) => WIDGETS[id] && allowedWidget(id) && !shownIds.includes(id));
+    return dropdown(
+      [icon("plus"), t("home.add")],
+      missing.length
+        ? missing.map((id) => ({
+            label: t(`w.${id}`),
+            onClick: async () => {
+              items.push({ id, width: 1 });
+              await save();
+              reload();
+            },
+          }))
+        : [{ label: t("home.all_shown") }],
+    );
+  }
+
+  const root = h("div", { class: `page${editing ? " home-editing" : ""}` }, pageBar(t("nav.home"), toggle, editing ? addMenu() : null));
   if (data.summary && data.summary.warnings.length) {
     root.append(notice("warn", t("dash.warnings"), h("ul", {}, data.summary.warnings.map((x) => h("li", {}, x)))));
   }
-  const shown = data.home.widgets.filter((id) => WIDGETS[id] && allowedWidget(id));
-  if (!shown.length) {
-    root.append(h("p", { class: "muted pad" }, t("home.empty")));
-    return root;
+  if (editing) root.append(h("p", { class: "muted small" }, t("home.editing_help")));
+  const box = h("div", { class: "widgets" });
+  root.append(box);
+
+  let dragged = null;
+  function draw() {
+    if (!items.length) {
+      box.replaceChildren(h("p", { class: "muted pad" }, t("home.empty")));
+      return;
+    }
+    box.replaceChildren(
+      ...items.map((item, i) => {
+        const el = h("div", { class: "widget", dataset: { widget: item.id } }, WIDGETS[item.id](data));
+        el.style.gridColumn = `span ${item.width}`;
+        if (!editing) return el;
+        const widths = [1, 2, 3].map((n) => {
+          const b = h("button", { type: "button", class: `wbtn${item.width === n ? " on" : ""}`, title: t("home.width", { n }), "aria-label": t("home.width", { n }) }, String(n));
+          b.addEventListener("click", async () => {
+            item.width = n;
+            draw();
+            await save();
+          });
+          return b;
+        });
+        const remove = h("button", { type: "button", class: "wbtn", title: t("home.remove"), "aria-label": t("home.remove") }, icon("close"));
+        remove.addEventListener("click", async () => {
+          items.splice(i, 1);
+          draw();
+          await save();
+        });
+        const bar = h("div", { class: "wbar", draggable: "true", title: t("home.drag") }, icon("list"), h("span", { class: "wbar-name" }, t(`w.${item.id}`)), h("span", { class: "spacer" }), ...widths, remove);
+        bar.addEventListener("dragstart", (e) => {
+          dragged = i;
+          el.classList.add("dragging");
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", item.id);
+        });
+        bar.addEventListener("dragend", () => {
+          el.classList.remove("dragging");
+          dragged = null;
+        });
+        el.addEventListener("dragover", (e) => {
+          if (dragged === null) return;
+          e.preventDefault();
+          el.classList.add("drop-here");
+        });
+        el.addEventListener("dragleave", () => el.classList.remove("drop-here"));
+        el.addEventListener("drop", async (e) => {
+          e.preventDefault();
+          el.classList.remove("drop-here");
+          if (dragged === null || dragged === i) return;
+          const [moved] = items.splice(dragged, 1);
+          items.splice(i, 0, moved);
+          dragged = null;
+          draw();
+          await save();
+        });
+        el.prepend(bar);
+        return el;
+      }),
+    );
   }
-  root.append(h("div", { class: "widgets" }, shown.map((id) => h("div", { class: "widget", dataset: { widget: id } }, WIDGETS[id](data)))));
+  draw();
   return root;
 }
 

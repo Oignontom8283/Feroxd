@@ -83,12 +83,23 @@ pub const DEFAULT_HOME: [&str; 9] = [
 /// # Errors
 /// If a word is not a widget, or one is given twice.
 pub fn validate_widgets(list: &[String]) -> Result<(), String> {
+    let ids: Vec<&str> = list
+        .iter()
+        .map(|w| w.split_once(':').map_or(w.as_str(), |(id, _)| id))
+        .collect();
     for (i, w) in list.iter().enumerate() {
-        if !HOME_WIDGETS.contains(&w.as_str()) {
+        // a widget is its name, or its name and how many columns it takes: `cpu_graph:2`
+        let id = ids[i];
+        if !HOME_WIDGETS.contains(&id) {
             return Err(format!("{w:?} is not something the home page can show"));
         }
-        if list[..i].contains(w) {
-            return Err(format!("{w:?} is given twice"));
+        if let Some((_, width)) = w.split_once(':') {
+            if !["1", "2", "3"].contains(&width) {
+                return Err(format!("{w:?}: a widget is 1, 2 or 3 columns wide"));
+            }
+        }
+        if ids[..i].contains(&id) {
+            return Err(format!("{id:?} is given twice"));
         }
     }
     Ok(())
@@ -511,6 +522,9 @@ mod tests {
     fn every_default_widget_exists() {
         assert!(validate_widgets(&DEFAULT_HOME.map(String::from)).is_ok());
         assert!(validate_widgets(&HOME_WIDGETS.map(String::from)).is_ok());
+        assert!(validate_widgets(&["cpu_graph:2".to_owned(), "raid:3".to_owned(), "uptime".to_owned()]).is_ok());
+        assert!(validate_widgets(&["cpu_graph:4".to_owned()]).is_err());
+        assert!(validate_widgets(&["cpu_graph:2".to_owned(), "cpu_graph".to_owned()]).is_err());
     }
 
     #[test]
