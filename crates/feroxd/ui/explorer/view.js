@@ -1,14 +1,15 @@
-// The details view of the explorer: a header of columns and the rows of a folder, in the manner of Windows.
+// The list of a folder in the explorer, in the manner of Windows: the details view (a header of columns and rows) or a
+// grid of tiles (small icons, medium or large icons, images shown in the large ones).
 //
-// Fast whatever the size of the folder: only the rows on screen exist (a few dozen, reused while scrolling); a
-// selection only switches classes on them; which row is under the mouse, or under the selection rectangle, is
-// computed from the position (every row has the same height), never by asking the page. The rectangle is drawn once
-// per frame. Columns are as wide as set (the rows are not stretched to the window); their edges are dragged to resize
-// them (double click: fit the content), their titles dragged to move them, clicked to sort.
+// Fast whatever the size of the folder: only the items on screen exist (a few dozen, reused while scrolling); a
+// selection only switches classes on them; which item is under the mouse, or under the selection rectangle, is
+// computed from the position (every row, every tile has the same size), never by asking the page. The rectangle is
+// drawn once per frame. Columns are as wide as set (the rows are not stretched to the window); their edges are
+// dragged to resize them (double click: fit the content), their titles dragged to move them, clicked to sort.
 
 import { h } from "../dom.js";
 import { setFileIcon } from "../icons.js";
-import { rowsBetween, marqueeSelection, clickSelection, typeAhead, COLUMNS } from "./model.js";
+import { rowsBetween, tilesInRect, selectionOf, clickSelection, typeAhead, COLUMNS } from "./model.js";
 
 const OVERSCAN = 8;
 const DRAG_START = 5; // pixels the mouse moves before a press becomes a drag
@@ -18,15 +19,25 @@ const HEAD_CELL = ".fxd-hcell";
 const RESIZE = ".fxd-resize";
 const CELL = ".fxd-cell";
 
+/** The tiles of the grid views: their size, the size of their icon. */
+const TILES = {
+  list: { w: 240, h: 28, icon: 16 },
+  "icons-small": { w: 240, h: 28, icon: 16 },
+  "icons-medium": { w: 108, h: 100, icon: 48 },
+  "icons-large": { w: 150, h: 150, icon: 96 },
+};
+
 /**
- * options: entries, columns [{id, width}], sort, desc, compact, cellText(entry, id), cellTitle?(entry, id),
+ * options: mode (details, list, icons-medium, icons-large), thumb(entry) (an image to show instead of the icon in
+ * the large views, or null), entries, columns [{id, width}], sort, desc, compact, cellText(entry, id), cellTitle?(entry, id),
  * isCut(entry), title(id), emptyText, onOpen(index), onContext(event, index|null), onSelect(selection),
  * onSort(id), onColumns(columns), onColumnMenu(event), onDragItems(event, names) (a drag of selected items begins),
  * onKey(event) (keys the view does not use; return true when used).
  */
-export function detailsView(options) {
+export function fileView(options) {
   const o = options;
-  const rowHeight = o.compact ? 24 : 30;
+  const grid = TILES[o.mode] || null;
+  const rowHeight = grid ? grid.h : o.compact ? 24 : 30;
   let entries = o.entries;
   let names = entries.map((e) => e.name);
   let columns = o.columns.map((c) => ({ ...c }));
@@ -41,7 +52,7 @@ export function detailsView(options) {
   const band = h("div", { class: "fxd-band" });
   band.hidden = true;
   const empty = h("div", { class: "fxd-empty" }, o.emptyText || "");
-  const root = h("div", { class: "fxd", tabindex: "0", role: "grid", "aria-multiselectable": "true", "aria-rowcount": String(entries.length) }, head, body, empty);
+  const root = h("div", { class: `fxd${grid ? ` grid ${o.mode}` : ""}`, tabindex: "0", role: grid ? "listbox" : "grid", "aria-multiselectable": "true", "aria-rowcount": String(entries.length) }, grid ? null : head, body, empty);
   body.append(band);
   root.style.setProperty("--fxd-row", `${rowHeight}px`);
 
@@ -53,6 +64,15 @@ export function detailsView(options) {
     return total;
   }
   let totalWidth = layoutColumns();
+  /** How many tiles a row of the grid holds (1 for the details view). */
+  const perRow = () => (grid ? Math.max(1, Math.floor(root.clientWidth / grid.w)) : 1);
+  const headHeight = () => (grid ? 0 : head.offsetHeight);
+  /** Where an item is, from the top left of the list. */
+  const placeOf = (i) => {
+    if (!grid) return { x: 0, y: i * rowHeight };
+    const cols = perRow();
+    return { x: (i % cols) * grid.w, y: Math.floor(i / cols) * grid.h };
+  };
   const alignOf = (id) => (COLUMNS.find((c) => c.id === id) || {}).align || (id === "size" ? "right" : "left");
 
   function drawHead() {
@@ -76,9 +96,10 @@ export function detailsView(options) {
   const spare = [];
 
   function makeRow() {
-    const icon = h("img", { class: "ficon", width: "16", height: "16", alt: "", draggable: "false" });
+    const size = grid ? grid.icon : 16;
+    const icon = h("img", { class: "ficon", width: String(size), height: String(size), alt: "", draggable: "false" });
     const name = h("span", { class: "fxd-name" });
-    const row = h("div", { class: "fxd-row", role: "row" });
+    const row = h("div", { class: grid ? "fxd-tile" : "fxd-row", role: grid ? "option" : "row" });
     row._icon = icon;
     row._name = name;
     row._cells = [];
@@ -89,8 +110,24 @@ export function detailsView(options) {
     const entry = entries[index];
     row._index = index;
     row._version = version;
-    row.style.transform = `translateY(${index * rowHeight}px)`;
+    const at = placeOf(index);
+    row.style.transform = `translate(${at.x}px, ${at.y}px)`;
     row.setAttribute("aria-rowindex", String(index + 1));
+    if (grid) {
+      const thumb = grid.icon >= 48 && o.thumb ? o.thumb(entry) : null;
+      if (thumb) {
+        row._icon.classList.add("thumb");
+        row._icon.setAttribute("loading", "lazy");
+        row._icon.setAttribute("src", thumb);
+      } else {
+        row._icon.classList.remove("thumb");
+        setFileIcon(row._icon, entry.name, entry.kind);
+      }
+      row._name.textContent = o.cellText(entry, "name");
+      row.replaceChildren(row._icon, row._name);
+      row.title = o.cellTitle ? o.cellTitle(entry) : "";
+      return;
+    }
     const cells = columns.map((c) => {
       if (c.id === "name") {
         setFileIcon(row._icon, entry.name, entry.kind);
@@ -124,11 +161,19 @@ export function detailsView(options) {
     });
   }
 
+  let laidCols = 0;
   function render() {
     const view = root.clientHeight;
     const top = root.scrollTop;
-    const first = Math.max(0, Math.floor(top / rowHeight) - OVERSCAN);
-    const last = Math.min(entries.length - 1, Math.ceil((top + view) / rowHeight) + OVERSCAN);
+    const cols = perRow();
+    if (grid && cols !== laidCols) {
+      // the window changed width: the tiles move
+      laidCols = cols;
+      version += 1;
+      setBodySize();
+    }
+    const first = Math.max(0, (Math.floor(top / rowHeight) - OVERSCAN) * cols);
+    const last = Math.min(entries.length - 1, (Math.ceil((top + view) / rowHeight) + OVERSCAN) * cols + cols - 1);
     for (const [i, row] of pool) {
       if (i < first || i > last) {
         pool.delete(i);
@@ -155,7 +200,7 @@ export function detailsView(options) {
   }
 
   function setBodySize() {
-    body.style.height = `${entries.length * rowHeight}px`;
+    body.style.height = `${Math.ceil(entries.length / perRow()) * rowHeight}px`;
     empty.hidden = entries.length > 0;
     root.setAttribute("aria-rowcount", String(entries.length));
   }
@@ -167,6 +212,16 @@ export function detailsView(options) {
     const r = body.getBoundingClientRect();
     const x = clientX - r.left;
     const y = clientY - r.top;
+    if (grid) {
+      const cols = perRow();
+      const c = Math.floor(x / grid.w);
+      // the margin around a tile is empty space (the rectangle starts there)
+      const inX = x - c * grid.w;
+      const inY = y - Math.floor(y / grid.h) * grid.h;
+      if (x < 0 || y < 0 || c >= cols || inX < 3 || inX > grid.w - 3 || inY < 2 || inY > grid.h - 2) return -1;
+      const i = Math.floor(y / grid.h) * cols + c;
+      return i < entries.length ? i : -1;
+    }
     if (x < 0 || x >= totalWidth || y < 0) return -1;
     const i = Math.floor(y / rowHeight);
     return i < entries.length ? i : -1;
@@ -185,8 +240,8 @@ export function detailsView(options) {
   }
 
   function scrollIntoView(i) {
-    const top = i * rowHeight;
-    const headH = head.offsetHeight;
+    const top = placeOf(i).y;
+    const headH = headHeight();
     if (top < root.scrollTop) root.scrollTop = top;
     else if (top + rowHeight > root.scrollTop + root.clientHeight - headH) root.scrollTop = top + rowHeight - root.clientHeight + headH;
   }
@@ -243,7 +298,7 @@ export function detailsView(options) {
     const m = marquee;
     // scrolls by itself when the mouse is near the top or the bottom
     const box = root.getBoundingClientRect();
-    const headH = head.offsetHeight;
+    const headH = headHeight();
     let scrolled = false;
     if (m.lastY < box.top + headH + AUTOSCROLL_ZONE) {
       root.scrollTop -= Math.ceil((box.top + headH + AUTOSCROLL_ZONE - m.lastY) / 2);
@@ -255,20 +310,28 @@ export function detailsView(options) {
     const r = body.getBoundingClientRect();
     // kept inside the list, so that the rectangle never makes the list longer than it is
     const x = Math.max(0, Math.min(m.lastX - r.left, Math.max(totalWidth, root.clientWidth) - 1));
-    const y = Math.max(0, Math.min(m.lastY - r.top, Math.max(body.offsetHeight, root.clientHeight - head.offsetHeight) - 1));
+    const y = Math.max(0, Math.min(m.lastY - r.top, Math.max(body.offsetHeight, root.clientHeight - headH) - 1));
     const left = Math.min(m.x0, x);
     const top = Math.min(m.y0, y);
     band.hidden = false;
     band.style.transform = `translate(${left}px, ${top}px)`;
     band.style.width = `${Math.abs(x - m.x0)}px`;
     band.style.height = `${Math.abs(y - m.y0)}px`;
-    // every row the rectangle crosses, whether it starts on the columns or in the empty part beside them
-    const range = rowsBetween(m.y0, y, rowHeight, entries.length);
-    const key = range ? `${range[0]}:${range[1]}` : "";
+    // details: every row the rectangle crosses, whether it starts on the columns or in the empty part beside them;
+    // grid: every tile it touches
+    let covered;
+    if (grid) {
+      covered = tilesInRect({ left, top, right: left + Math.abs(x - m.x0), bottom: top + Math.abs(y - m.y0) }, grid.w, grid.h, perRow(), entries.length);
+    } else {
+      const range = rowsBetween(m.y0, y, rowHeight, entries.length);
+      covered = [];
+      if (range) for (let i = range[0]; i <= range[1]; i += 1) covered.push(i);
+    }
+    const key = covered.length ? `${covered[0]}:${covered[covered.length - 1]}:${covered.length}` : "";
     if (key !== m.key) {
       m.key = key;
-      select(marqueeSelection(m.base, names, range, m.toggle));
-      if (range) focus = m.y0 <= y ? range[1] : range[0];
+      select(selectionOf(m.base, names, covered, m.toggle));
+      if (covered.length) focus = m.y0 <= y ? covered[covered.length - 1] : covered[0];
     }
     if (scrolled) {
       render();
@@ -338,8 +401,10 @@ export function detailsView(options) {
     if (e.target !== root) return;
     const n = entries.length;
     const ctrl = e.ctrlKey || e.metaKey;
-    const page = Math.max(1, Math.floor((root.clientHeight - head.offsetHeight) / rowHeight) - 1);
-    const moves = { ArrowDown: 1, ArrowUp: -1, PageDown: page, PageUp: -page, Home: -Infinity, End: Infinity };
+    const cols = perRow();
+    const page = Math.max(1, Math.floor((root.clientHeight - headHeight()) / rowHeight) - 1) * cols;
+    const moves = { ArrowDown: cols, ArrowUp: -cols, PageDown: page, PageUp: -page, Home: -Infinity, End: Infinity };
+    if (grid) Object.assign(moves, { ArrowRight: 1, ArrowLeft: -1 });
     if (e.key in moves && n && !e.altKey) {
       e.preventDefault();
       const from = focus < 0 ? (moves[e.key] > 0 ? -1 : n) : focus;
@@ -537,13 +602,21 @@ export function detailsView(options) {
       const entry = entries[index];
       if (!entry) return;
       scrollIntoView(index);
-      const nameCol = columns.findIndex((c) => c.id === "name");
-      const left = columns.slice(0, nameCol).reduce((sum, c) => sum + c.width, 0) + 10 + 16 + 4;
       const input = h("input", { type: "text", class: "fxd-edit", spellcheck: "false", autocomplete: "off" });
       input.value = entry.name;
-      input.style.transform = `translate(${left}px, ${index * rowHeight + 3}px)`;
-      input.style.width = `${Math.max(120, columns[nameCol].width - 10 - 16 - 8)}px`;
-      input.style.height = `${rowHeight - 6}px`;
+      if (grid) {
+        const at = placeOf(index);
+        const small = grid.icon < 48;
+        input.style.transform = small ? `translate(${at.x + 26}px, ${at.y + 3}px)` : `translate(${at.x + 2}px, ${at.y + grid.icon + 10}px)`;
+        input.style.width = `${small ? grid.w - 30 : grid.w - 4}px`;
+        input.style.height = "22px";
+      } else {
+        const nameCol = columns.findIndex((c) => c.id === "name");
+        const left = columns.slice(0, nameCol).reduce((sum, c) => sum + c.width, 0) + 10 + 16 + 4;
+        input.style.transform = `translate(${left}px, ${index * rowHeight + 3}px)`;
+        input.style.width = `${Math.max(120, columns[nameCol].width - 10 - 16 - 8)}px`;
+        input.style.height = `${rowHeight - 6}px`;
+      }
       body.append(input);
       input.focus();
       const dot = entry.kind === "dir" ? -1 : entry.name.lastIndexOf(".");

@@ -14,7 +14,7 @@ import { dropdown, openDialog, toast, field, checkbox } from "../components.js";
 import { openMenu } from "../contextmenu.js";
 import { whoAmI } from "../perm.js";
 import { loadIcons } from "../icons.js";
-import { detailsView } from "../explorer/details.js";
+import { fileView } from "../explorer/view.js";
 import { COLUMNS, BIN_COLUMNS, normalizePrefs, parseRoute, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName } from "../explorer/model.js";
 import { upload, onFinished, track } from "../explorer/transfers.js";
 import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, IMAGE } from "../explorer/viewers.js";
@@ -271,7 +271,19 @@ function folderView(data, reload) {
   // ----- the status bar
   const countEl = h("span", {});
   const selEl = h("span", {});
-  const status = h("div", { class: "fx-status" }, countEl, selEl);
+  const viewSwitch = h(
+    "span",
+    { class: "fx-viewswitch" },
+    ...[
+      ["details", "list", "files.view_details"],
+      ["icons-large", "image", "files.view_large"],
+    ].map(([id, iconName, label]) => {
+      const b = h("button", { type: "button", class: `btn fx-btn icon-only${prefs.view === id ? " on" : ""}`, title: t(label), "aria-label": t(label), "aria-pressed": String(prefs.view === id) }, icon(iconName));
+      b.addEventListener("click", () => setView(id));
+      return b;
+    }),
+  );
+  const status = h("div", { class: "fx-status" }, countEl, selEl, inBin ? null : viewSwitch);
   const updateStatus = () => {
     const entries = view.entries;
     countEl.textContent = t("files.n_items", { n: entries.length });
@@ -698,6 +710,12 @@ function folderView(data, reload) {
     });
   }
 
+  function setView(id) {
+    if (prefs.view === id) return;
+    setPref({ view: id });
+    reload();
+  }
+
   function setPref(change) {
     prefs = normalizePrefs({ ...prefs, ...change });
     savePrefs();
@@ -708,7 +726,9 @@ function folderView(data, reload) {
   }
 
   // ----- the list
-  const view = detailsView({
+  const view = fileView({
+    mode: inBin ? "details" : prefs.view,
+    thumb: (e) => (kindOf(e) === "image" ? rawUrl(share, pathOf(e), true) : null),
     entries: visible(),
     columns: inBin ? BIN_COLUMNS : prefs.columns,
     sort: prefs.sort,
@@ -920,6 +940,12 @@ function folderView(data, reload) {
       { label: t("files.descending"), checked: prefs.desc, onClick: () => setPref({ desc: true }) },
     ]);
     const viewMenu = dropdown([icon("list"), t("files.view")], [
+      ...[
+        ["icons-large", "files.view_large"],
+        ["icons-medium", "files.view_medium"],
+        ["list", "files.view_list"],
+        ["details", "files.view_details"],
+      ].map(([id, label]) => ({ label: t(label), checked: prefs.view === id, onClick: () => setView(id) })),
       { label: t("files.show_hidden"), checked: prefs.hidden, onClick: () => setPref({ hidden: !prefs.hidden }) },
       { label: t("files.show_extensions"), checked: prefs.extensions, onClick: () => setPref({ extensions: !prefs.extensions }) },
       {

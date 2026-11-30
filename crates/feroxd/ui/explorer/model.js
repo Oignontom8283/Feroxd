@@ -117,6 +117,34 @@ export function rowsBetween(y0, y1, rowHeight, count) {
   return first > last ? null : [first, last];
 }
 
+/** The tiles of a grid (`cols` per row, `w`×`h` each) a rectangle touches, in order. */
+export function tilesInRect(rect, w, h, cols, count) {
+  const out = [];
+  if (!count || rect.right <= 0 || rect.bottom <= 0) return out;
+  const c0 = Math.max(0, Math.floor(rect.left / w));
+  const c1 = Math.min(cols - 1, Math.floor((rect.right - 0.001) / w));
+  const r0 = Math.max(0, Math.floor(rect.top / h));
+  const r1 = Math.floor((rect.bottom - 0.001) / h);
+  for (let r = r0; r <= r1; r += 1) {
+    for (let c = c0; c <= c1; c += 1) {
+      const i = r * cols + c;
+      if (i < count) out.push(i);
+    }
+  }
+  return out;
+}
+
+/** The selection after a rectangle that covers the items `indices`: added to (or, with Ctrl, switched in) `base`. */
+export function selectionOf(base, names, indices, toggle) {
+  const out = new Set(toggle ? base : []);
+  for (const i of indices) {
+    const n = names[i];
+    if (toggle && base.has(n)) out.delete(n);
+    else out.add(n);
+  }
+  return out;
+}
+
 /** The selection after a rectangle: the rows it covers, added to (or, with Ctrl, switched in) what was selected. */
 export function marqueeSelection(base, names, range, toggle) {
   const out = new Set(toggle ? base : []);
