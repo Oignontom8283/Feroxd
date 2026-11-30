@@ -276,3 +276,36 @@ fn the_recycle_bin_keeps_the_tree_gives_back_and_keeps_its_owner_out_of_the_othe
         "nothing outside the bins is touched"
     );
 }
+
+#[test]
+fn what_feroxd_makes_the_group_may_write_whatever_the_umask() {
+    let (dir, share) = share();
+    let root = dir.path();
+    share.make_dir("made", NOBODY).unwrap();
+    drop(share.create_file("made/new.txt", false, NOBODY).unwrap());
+    let mode = |p: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(root.join(p))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    assert_eq!(mode("made"), 0o2775);
+    assert_eq!(mode("made/new.txt"), 0o664);
+    // what a program made with umask 022 is opened up, the execution bits kept
+    std::fs::create_dir_all(root.join("x/y")).unwrap();
+    std::fs::write(root.join("x/y/run.sh"), "#!/bin/sh").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join("x/y"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            root.join("x/y/run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    share.open_to_group("x");
+    assert_eq!(mode("x/y"), 0o2775);
+    assert_eq!(mode("x/y/run.sh"), 0o775);
+}

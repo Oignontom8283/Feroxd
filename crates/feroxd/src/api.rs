@@ -339,6 +339,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/me/shares", get(my_shares))
         .route("/api/services/{id}/{action}", post(service_act))
         .route("/api/tasks", get(tasks))
+        .route("/api/me/tasks/{id}", get(my_task))
+        .route("/api/me/tasks/{id}/cancel", post(my_task_cancel))
         .route(
             "/api/settings",
             get(settings)
@@ -1254,6 +1256,55 @@ struct TaskRow {
     state: &'static str,
     detail: Option<String>,
     lines: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct MyTask {
+    state: &'static str,
+    progress: Option<u8>,
+    detail: Option<String>,
+}
+
+fn own_task(state: &AppState, who: &Authed, id: u32) -> Result<feroxd_core::tasks::Task, ApiError> {
+    state
+        .tasks
+        .get(feroxd_core::tasks::TaskId(id))
+        .filter(|t| t.owner.as_deref() == Some(who.user.as_str()))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such task of yours"))
+}
+
+/// A task the person started (an archive being made…): where it stands.
+async fn my_task(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(id): Path<u32>,
+) -> Result<Json<MyTask>, ApiError> {
+    let t = own_task(&state, &who, id)?;
+    let (name, detail) = match t.state {
+        TaskState::Running => ("running", None),
+        TaskState::Succeeded => ("succeeded", None),
+        TaskState::Failed(m) => ("failed", Some(m)),
+        TaskState::Stopped(m) => ("stopped", Some(m)),
+    };
+    Ok(Json(MyTask {
+        state: name,
+        progress: t.progress,
+        detail,
+    }))
+}
+
+/// Asks a task the person started to stop.
+async fn my_task_cancel(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(id): Path<u32>,
+) -> Result<Json<Changed>, ApiError> {
+    let t = own_task(&state, &who, id)?;
+    state.tasks.cancel(t.id);
+    Ok(Json(Changed {
+        ok: true,
+        warning: None,
+    }))
 }
 
 async fn tasks(State(state): State<Shared>, who: Authed) -> Result<Json<Vec<TaskRow>>, ApiError> {

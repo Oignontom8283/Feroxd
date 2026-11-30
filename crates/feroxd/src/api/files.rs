@@ -44,6 +44,8 @@ pub fn routes() -> Router<Shared> {
         .route("/api/files/{share}/rename", post(rename))
         .route("/api/files/{share}/delete", post(delete))
         .route("/api/files/{share}/restore", post(restore))
+        .route("/api/files/{share}/compress", post(compress))
+        .route("/api/files/{share}/extract", post(extract))
         .route("/api/files/{share}/bin", get(bin_info).delete(empty_bin))
         .route("/api/files/{share}/paste", post(paste))
 }
@@ -460,6 +462,9 @@ struct ArchiveQuery {
     path: String,
     /// The names to put in, as a JSON list (`["a","b"]`).
     names: String,
+    /// `zip` (when bsdtar is there: what Windows opens everywhere) or `tar`.
+    #[serde(default)]
+    format: Option<String>,
 }
 
 fn add_tree<W: Write>(
@@ -522,11 +527,45 @@ async fn archive(
     let share =
         blocking(move || open_share(&st, &user, &share_name, Right::Read).map(|(s, _, _)| s))
             .await?;
+    let zip = q.format.as_deref() != Some("tar") && crate::archives::available();
+    let ext = if zip { "zip" } else { "tar" };
     let file_name = if names.len() == 1 {
-        format!("{}.tar", names[0])
+        format!("{}.{ext}", names[0])
     } else {
-        format!("{name}.tar")
+        format!("{name}.{ext}")
     };
+    if zip {
+        // checked through the share first (no way out of it), then made by bsdtar as the person
+        for n in &names {
+            let p = if base.is_empty() {
+                n.clone()
+            } else {
+                format!("{base}/{n}")
+            };
+            if !share.exists_at(&p) {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!("{p}: nothing is there"),
+                ));
+            }
+        }
+        let def = def_of(&state, &who.user, &name)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such share"))?;
+        let ident = identity_of(&state, &who.user);
+        let dir = crate::archives::real(&def.path, &base);
+        let mut response =
+            stream(move |w| crate::archives::zip_to(&ident, &dir, &names, w)).into_response();
+        let h = response.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/zip"),
+        );
+        h.insert(
+            header::CONTENT_DISPOSITION,
+            disposition("attachment", &file_name),
+        );
+        return Ok(response);
+    }
     let mut response = stream(move |w| {
         let mut tar = crate::tar::TarWriter::new(w);
         for n in &names {
@@ -1012,6 +1051,268 @@ async fn delete(
         Ok(Json(Changed {
             ok: true,
             warning: None,
+        }))
+    })
+    .await
+}
+
+// -------------------------------------------------------------------------------------------------- archives
+
+/// Who the work runs as: the account of the person (the administrator of Feroxd is no account: the service itself).
+fn identity_of(state: &Shared, user: &str) -> crate::archives::Identity {
+    let passwd = std::fs::read_to_string(&state.account_files.0).unwrap_or_default();
+    crate::archives::Identity {
+        uid: crate::files::uid_of(&passwd, user),
+        gid: crate::files::gid_of(&passwd, user),
+    }
+}
+
+struct TaskReport(feroxd_core::tasks::TaskHandle);
+
+impl crate::archives::Report for TaskReport {
+    fn progress(&self, percent: u8) {
+        self.0.progress(percent);
+    }
+    fn line(&self, text: &str) {
+        self.0.log(text);
+    }
+    fn cancelled(&self) -> bool {
+        self.0.cancel_asked()
+    }
+}
+
+#[derive(Serialize)]
+struct Started2 {
+    task: u32,
+    /// Where the result goes.
+    target: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompressBody {
+    /// The folder the things are in.
+    dir: String,
+    /// Their names in it.
+    names: Vec<String>,
+    format: crate::archives::Format,
+    /// The name of the archive without its end (default: the one thing, or "Archive").
+    #[serde(default)]
+    name: Option<String>,
+}
+
+fn free_name(share: &Share, dir: &str, wanted: &str, ext: &str) -> String {
+    let at = |n: &str| {
+        if dir.is_empty() {
+            n.to_owned()
+        } else {
+            format!("{dir}/{n}")
+        }
+    };
+    let mut candidate = format!("{wanted}{ext}");
+    let mut i = 2;
+    while share.exists_at(&at(&candidate)) {
+        candidate = format!("{wanted} ({i}){ext}");
+        i += 1;
+    }
+    at(&candidate)
+}
+
+/// Makes an archive of things of a folder, beside them, as a task the person follows.
+async fn compress(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(b): Json<CompressBody>,
+) -> Result<Json<Started2>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (share, _, _) = open_share(&state, &who.user, &name, Right::Write)?;
+        let def = def_of(&state, &who.user, &name)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such share"))?;
+        if b.names.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "nothing to put in the archive",
+            ));
+        }
+        let dir = b.dir.trim_matches('/').to_owned();
+        let mut expected = 0u64;
+        for n in &b.names {
+            crate::files::check_name(n).map_err(file_error)?;
+            let p = if dir.is_empty() {
+                n.clone()
+            } else {
+                format!("{dir}/{n}")
+            };
+            if !share.exists_at(&p) {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!("{p}: nothing is there"),
+                ));
+            }
+            expected += 1 + count_tree(&share, &p);
+        }
+        let stem = match &b.name {
+            Some(n) if !n.trim().is_empty() => n.trim().to_owned(),
+            _ if b.names.len() == 1 => crate::archives::stem_of(&b.names[0])
+                .unwrap_or(&b.names[0])
+                .to_owned(),
+            _ => "Archive".to_owned(),
+        };
+        crate::files::check_name(&stem).map_err(file_error)?;
+        let target = free_name(&share, &dir, &stem, b.format.extension());
+        let id = crate::uploads::Uploads::new_id()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let temp = crate::uploads::temp_path(&target, &id);
+        let ident = identity_of(&state, &who.user);
+        let task = state
+            .tasks
+            .start_for(&format!("Archive {name}/{target}"), &who.user);
+        let task_id = task.id().0;
+        let st = state.clone();
+        let user = who.user.clone();
+        let target2 = target.clone();
+        std::thread::spawn(move || {
+            let report = TaskReport(task);
+            let args = crate::archives::create_args(
+                b.format,
+                &crate::archives::real(&def.path, &temp),
+                &crate::archives::real(&def.path, &dir),
+                &b.names,
+            );
+            let result = crate::archives::run(
+                &ident,
+                &args,
+                None,
+                expected,
+                std::path::Path::new(&def.path),
+                &report,
+            )
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                share
+                    .move_to(&temp, &target2, false)
+                    .map_err(|e| e.to_string())
+            });
+            share.open_to_group(&target2);
+            match result {
+                Ok(()) => {
+                    st.journal
+                        .info("files", &format!("{user} made {name}/{target2}"));
+                    report.0.succeed();
+                }
+                Err(e) => {
+                    let _ = share.delete(&temp);
+                    report.0.fail(&e);
+                }
+            }
+        });
+        Ok(Json(Started2 {
+            task: task_id,
+            target,
+        }))
+    })
+    .await
+}
+
+fn count_tree(share: &Share, path: &str) -> u64 {
+    share.list(path).map_or(0, |list| {
+        list.iter()
+            .map(|e| {
+                1 + if e.kind == "dir" {
+                    count_tree(share, &format!("{path}/{}", e.name))
+                } else {
+                    0
+                }
+            })
+            .sum()
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtractBody {
+    /// The archive.
+    path: String,
+    /// The folder it is opened into (made if missing).
+    to: String,
+    /// Replace the files already there (else they are kept, and the archive's are skipped).
+    #[serde(default)]
+    replace: bool,
+}
+
+/// Takes what an archive holds out into a folder, as a task the person follows.
+async fn extract(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(b): Json<ExtractBody>,
+) -> Result<Json<Started2>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (share, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
+        let def = def_of(&state, &who.user, &name)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such share"))?;
+        let leaf = b.path.trim_matches('/').rsplit('/').next().unwrap_or("");
+        if crate::archives::stem_of(leaf).is_none() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("{leaf} is not an archive Feroxd can open"),
+            ));
+        }
+        let size = share
+            .open_file(&b.path)
+            .map_err(file_error)?
+            .metadata()
+            .map_or(0, |m| m.len());
+        let to = b.to.trim_matches('/').to_owned();
+        if to.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "choose a folder to open the archive into",
+            ));
+        }
+        share.make_dirs(&to, owner).map_err(file_error)?;
+        let ident = identity_of(&state, &who.user);
+        let task = state
+            .tasks
+            .start_for(&format!("Extract {name}/{}", b.path), &who.user);
+        let task_id = task.id().0;
+        let st = state.clone();
+        let user = who.user.clone();
+        let to2 = to.clone();
+        std::thread::spawn(move || {
+            let report = TaskReport(task);
+            let archive = crate::archives::real(&def.path, &b.path);
+            let canonical = std::fs::canonicalize(&archive).unwrap_or(archive.clone());
+            let args = crate::archives::extract_args(
+                &archive,
+                &crate::archives::real(&def.path, &to2),
+                b.replace,
+            );
+            match crate::archives::run(
+                &ident,
+                &args,
+                Some((&canonical, size)),
+                0,
+                std::path::Path::new(&def.path),
+                &report,
+            ) {
+                Ok(()) => {
+                    share.open_to_group(&to2);
+                    st.journal.info(
+                        "files",
+                        &format!("{user} opened {name}/{} into {to2}", b.path),
+                    );
+                    report.0.succeed();
+                }
+                Err(e) => report.0.fail(&e.to_string()),
+            }
+        });
+        Ok(Json(Started2 {
+            task: task_id,
+            target: to,
         }))
     })
     .await

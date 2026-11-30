@@ -3,6 +3,7 @@
 
 mod accounts;
 mod api;
+mod archives;
 mod auth;
 mod cli;
 mod config;

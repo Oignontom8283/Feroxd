@@ -277,6 +277,10 @@ impl Share {
             BENEATH,
         )
         .map_err(|e| from_errno(path, e))?;
+        if !replace {
+            // as Samba makes them in a share (create mask 0664), whatever the umask of the service
+            let _ = rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o664));
+        }
         give(&fd, &dir, owner);
         Ok(File::from(fd))
     }
@@ -319,6 +323,8 @@ impl Share {
             Mode::empty(),
             BENEATH,
         ) {
+            // as Samba makes them in a share (directory mask 2775), whatever the umask of the service
+            let _ = rustix::fs::fchmod(&made, Mode::from_raw_mode(0o2775));
             give(&made, &dir, owner);
         }
         Ok(())
@@ -528,7 +534,10 @@ impl Share {
     }
 
     /// Makes the folders of `path` that are missing (each given to `owner`).
-    fn make_dirs(&self, path: &str, owner: Owner) -> Result<(), FileError> {
+    ///
+    /// # Errors
+    /// If the path is not acceptable, a part of it is a file, or a folder cannot be made.
+    pub fn make_dirs(&self, path: &str, owner: Owner) -> Result<(), FileError> {
         let names = self.names(path)?;
         // the path as a whole was checked; its first steps (`.recycle` alone) are made without the check
         let open = Self {
@@ -654,6 +663,45 @@ impl Share {
         Ok(left)
     }
 
+    /// Lets the group write what is at `path` and inside it, as Samba makes things in a share (folders 2775, files
+    /// 0664 plus the execution bits they had): what a program made with its own umask is opened to the others who may
+    /// write. Links are left alone.
+    pub fn open_to_group(&self, path: &str) {
+        let Ok(names) = self.names(path) else { return };
+        let joined = names.join("/");
+        let Ok(fd) = rustix::fs::openat2(
+            self.root.as_fd(),
+            if joined.is_empty() {
+                "."
+            } else {
+                joined.as_str()
+            },
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            BENEATH,
+        ) else {
+            return;
+        };
+        let Ok(st) = rustix::fs::fstat(&fd) else {
+            return;
+        };
+        match rustix::fs::FileType::from_raw_mode(st.st_mode) {
+            rustix::fs::FileType::Directory => {
+                let _ = rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o2775));
+                for e in self.list(path).unwrap_or_default() {
+                    if e.kind == "dir" || e.kind == "file" {
+                        self.open_to_group(&format!("{}/{}", joined, e.name));
+                    }
+                }
+            }
+            rustix::fs::FileType::RegularFile => {
+                let exec = st.st_mode & 0o111;
+                let _ = rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o664 | exec));
+            }
+            _ => {}
+        }
+    }
+
     /// Is something at this path (a link counts, and is not followed)? A path that is not acceptable is nothing.
     #[must_use]
     pub fn exists_at(&self, path: &str) -> bool {
@@ -727,6 +775,16 @@ fn delete_in(dir: &OwnedFd, name: &OsStr) -> Result<(), rustix::io::Errno> {
         delete_in(&inner, n)?;
     }
     rustix::fs::unlinkat(dir.as_fd(), name, AtFlags::REMOVEDIR)
+}
+
+/// The number of the main group of an account, from the text of `/etc/passwd`.
+#[must_use]
+pub fn gid_of(passwd: &str, user: &str) -> Option<u32> {
+    passwd.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next()? == user).then_some(())?;
+        f.nth(2)?.parse().ok()
+    })
 }
 
 /// The number of an account, from the text of `/etc/passwd`.
