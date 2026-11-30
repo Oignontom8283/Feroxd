@@ -12,7 +12,7 @@ In both, once the machine runs:
 
 | What | Where |
 |---|---|
-| Feroxd interface and API | http://127.0.0.1:8080 (user `admin`, password `admin`) |
+| Feroxd interface and API | http://127.0.0.1:8090 (user `admin`, password `admin`) |
 | SSH | `ssh -p 2222 root@127.0.0.1` (password `feroxd`) |
 | Console | the terminal that runs `main.py` (log in as `root`) |
 

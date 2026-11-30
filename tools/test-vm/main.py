@@ -48,7 +48,7 @@ from pathlib import Path
 ROOT_PASSWORD = "feroxd"            # root, on the console and over SSH
 FEROXD_PASSWORD = "admin"           # administrator of the Feroxd web interface
 HOSTNAME = {"server": "server", "ts219": "nas"}
-WEB_PORT = 8080                     # on this computer; goes to Feroxd (port 8080 in the machine)
+WEB_PORT = 8090                     # on this computer; goes to Feroxd (port 8080 in the machine)
 WEB_INNER_PORT = WEB_PORT + 10000   # where QEMU itself listens; WEB_PORT is a small relay in front of it (see Relay)
 SSH_PORT = 2222                     # on this computer; goes to SSH (port 22 in the machine)
 DEBIAN_SUITE = "bookworm"
