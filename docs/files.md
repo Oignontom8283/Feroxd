@@ -34,14 +34,30 @@ address can be kept as a bookmark.
   choose the columns (name, date modified, type, size, extension).
 - **Tiles**: an icon with the type and the size under the name.
 - **List**, **small icons**, **medium icons**, **large icons**. In the tiles, medium and large icons, images (JPEG,
-  PNG, GIF, WebP, BMP) and PDF files show a small picture of what they hold, made by the NAS the first time and kept
-  (`/var/lib/feroxd/thumbs`, pictures not shown for 30 days are removed). PDF files need the tool **PDF previews
-  (poppler)** in Settings, Services (the Debian package `poppler-utils`).
-- **Preview pane** (Alt+P): what the selected file holds (an image, the beginning of a text, a PDF, a player).
-- Hidden items (whose name starts with a dot), file name extensions, compact rows.
+  PNG, GIF, WebP, BMP), PDF files and office documents show a small picture of what they hold, made by the NAS the
+  first time and kept (`/var/lib/feroxd/thumbs`, pictures not shown for 30 days are removed).
+  - PDF files need the tool **PDF previews (poppler)** in Settings, Services (the Debian package `poppler-utils`).
+  - Office documents show the picture of their first page they hold: LibreOffice (`.odt`, `.ods`, `.odp`…) always
+    saves one; Word, Excel and PowerPoint (`.docx`, `.xlsx`, `.pptx`…) only when "Save preview picture" (or
+    "Save thumbnail") was ticked. Without it, the icon stays.
+- **Preview pane** (Alt+P): what the selected file holds (an image, the beginning of a text, a PDF, the picture of a
+  document, a player).
+- Hidden items (whose name starts with a dot), file name extensions, **compact view** (rows close together; without
+  it, as in Windows 11, the rows have room between them and a larger icon). The compact view is the one by default.
 
-The view, the columns and their widths, the order and these choices are kept for your account: they follow you from
-one browser to another.
+### Each folder its view
+
+As in Windows, a folder keeps its own view and order:
+
+- the **View** and **Sort** menus of the command bar, and a click on a column title, change **this folder** only;
+- the two buttons at the bottom right change the view **of every folder** that has none of its own;
+- a folder without a view of its own that is mostly pictures (two out of three of what it holds, three at least)
+  opens with large icons;
+- **View › Use the usual view here** makes the folder forget its own view and order; **View › Apply to all folders**
+  makes them the ones of every folder and forgets what each folder had.
+
+The views of the folders (the last 500 changed), the columns and their widths and the other choices are kept for your
+account: they follow you from one browser to another.
 
 ## Selecting
 
@@ -63,9 +79,11 @@ Double-click (or Enter):
 - a **PDF** opens in the reader of the browser, inside a window;
 - **sound and video** play with the player of the browser (you can move in them at once);
 - an **archive** asks where to extract it (below);
-- anything else is downloaded.
+- anything else opens as text, in the editor. A file that is not text says so, and offers to download it.
 
-The right-click menu also has **Open as text** (any file, in the editor) and **Open in the browser** (the file alone in
+Opening never downloads: **Download** is an action of its own (command bar, right-click menu).
+
+The right-click menu also has **Open as text** (images, PDF, archives…) and **Open in the browser** (the file alone in
 a new tab; text of every kind, web pages included, is shown as plain text there: nothing in a file of a share ever
 runs in your session).
 
@@ -79,8 +97,8 @@ page with a double click on the title; several stay open while you use the list.
 - **Wrap lines**; **Save** or **Ctrl+S**. A byte order mark that was there is kept. In a share you may only read,
   the editor only shows. Closing it with changes not saved asks first.
 
-A file that does not look like text is not opened at once: a window offers **Read anyway**. Files above 8 MiB are not
-opened in the editor; download them.
+A file that does not look like text is not opened at once: a window offers **Download** and **Read anyway**. Files
+above 8 MiB are not opened in the editor; download them.
 
 ## Changing things
 
@@ -89,12 +107,18 @@ opened in the editor; download them.
 - **Cut**, **Copy**, **Paste** (Ctrl+X, Ctrl+C, Ctrl+V), also between shares where you may write. A copy pasted in
   its own folder is named "… - Copy".
 - **Drag** selected items onto a folder of the list or a part of the address bar to move them there; hold **Ctrl**
-  when letting go to copy them. A label under the pointer says what will happen; Escape gives up.
+  when letting go to copy them. As in Windows, the pictures of the items follow the pointer, with their number, and
+  a label says what will happen ("Move to Invoices"); Escape gives up.
 - When a name is already taken where things go, a window asks: **Replace** (a folder: **Merge the folders**),
   **Skip** or **Keep both** (the new one takes a free name), for one conflict or all of them.
 - **Delete** (the Delete key) puts things in the **recycle bin** of the share, when it has one (see
   [shares.md](shares.md)); **Shift+Delete** deletes for good, after asking. The **Recycle bin** button opens your bin:
   **Restore** puts things back where they were, **Delete for good**, **Empty the recycle bin**.
+- **Ctrl+Z** undoes the last move, copy, rename, new folder, deletion to the recycle bin or restoration, and the one
+  before, as long as the page stays open (whatever folder it happened in); **Ctrl+Y** (or Ctrl+Shift+Z) does it again.
+  The right-click menu of the empty part of the list has them too ("Undo Move"). A copy undone goes to the recycle
+  bin; a new folder is undone only while it is empty. When the things changed in the meantime (moved or deleted by
+  someone else), nothing is done and a message says why. A deletion for good cannot be undone.
 - **Properties**: type, place, size (folders counted with all they hold), date.
 - **Copy the network path** (shares served by Samba): `\\NAS\Docs\Invoices\january.pdf`, to open the file from the
   applications of your computer through the network drive.
@@ -111,8 +135,10 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
 - **Drop files or folders** from your computer onto the list (or use **Upload**). They are sent three at a time, in
   parts of 16 MiB: a connection that breaks goes on where it stopped, and a proxy that limits the size of a request
   (Cloudflare: 100 MB) is no obstacle. A file is only seen under its name once it is whole, with the date it had on
-  your computer. The **Transfers and operations** window shows each file with its progress, speed and time left, and
-  can cancel or retry; the browser asks before you leave the page while something is being sent.
+  your computer. The **Transfers and operations** window shows what is under way, with its progress, speed and time
+  left, and can cancel it. What ends well leaves the window at once; what failed stays, to retry or dismiss; the
+  window closes itself when nothing is left. The browser asks before you leave the page while something is being
+  sent.
 - **Download** saves one file as it is. Several items, or a folder, come as one `.zip` (made while it is downloaded,
   nothing is stored on the NAS), or as a `.tar` when the archive tool is not installed.
 
@@ -121,6 +147,16 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
 - **Compress to ›** in the right-click menu makes an archive of the selection beside it, as Windows 11 does:
   **ZIP file** (opened by every system), **7z file** (smaller, slower to make), **TAR file** or **TAR.GZ file**. It is
   named after the item clicked; once made, its name can be typed in place.
+- **Compress to › More options…** opens a window with every setting:
+  - **Archive**: the whole path of the file made (`/Docs/Invoices/2025.zip`), in any folder of any share you may
+    write (it is made if missing); **Browse…** chooses the folder. A name already taken gets a free one ("2025 (2)").
+  - **Format**: ZIP, 7z, TAR, TAR.GZ, TAR.XZ (smallest of the tar, slowest), TAR.ZST (fast, small) or TAR.BZ2.
+  - **Compression**: None (store, ZIP and 7z), Fastest, Fast, Normal, Maximum. The highest levels of 7z and TAR.XZ
+    stay within what a NAS with little memory can do.
+  - **Method** (7z): LZMA2, LZMA, PPMd (good on text), BZip2, Deflate.
+  - **Protect with a password** (ZIP): **AES-256** (strong; opened by 7-Zip, WinRAR, macOS and Linux, not by the
+    explorer of Windows) or **ZipCrypto** (weak, but the explorer of Windows opens it). The names of the files stay
+    readable without the password, as in every ZIP.
 - **Extract…** (or a double click on an archive) takes out what a `.zip`, `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`,
   `.tar.zst`, `.7z` or `.rar` holds. The window proposes a folder named as the archive, beside it
   (`/Docs/Invoices/archive`): it is made if it does not exist, and if it does, the content goes inside it. **Browse…**
@@ -140,6 +176,7 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
 | F2 | Rename |
 | Delete / Shift+Delete | To the recycle bin / for good |
 | Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+A, Escape | Select everything, nothing |
 | Ctrl+Space | Select or unselect the focused item |
 | Backspace, Alt+↑ | Up one folder |
