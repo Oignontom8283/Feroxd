@@ -31,10 +31,12 @@ feroxd [--config FILE] [--json] COMMAND
 | `config init` | Creates the file with a random administrator password if it does not exist. An existing file is left alone. |
 | `samba status` | The version of Samba found, what Feroxd allows with it, and whether Samba is prepared for Feroxd. |
 | `samba enable` | Prepares Samba once: `smb.conf` includes the file of the shares Feroxd manages. |
-| `share list` | The shares Samba serves; the ones created by Feroxd are marked. |
-| `share add NAME PATH` | Shares a directory. |
-| `share set NAME` | Changes who can use a share, its description or its mode. |
-| `share remove NAME` | Stops sharing a directory that Feroxd shared. |
+| `share list` | The shares of `shares.toml`, and the ones written in `smb.conf` by hand. |
+| `share add NAME PATH` | Shares a folder. |
+| `share set NAME` | Changes who may read or write, the folder, the description or the services. |
+| `share prepare NAME` | Gives the folder to the group of the shares, so that the rights of the share are what counts. |
+| `share remove NAME` | Stops sharing a folder (its files are not touched). |
+| `reload` | Tells the running service to read its files again (configuration, users, shares). |
 | `user list`, `user add`, `user passwd`, `user remove` | The users of the shares: see [users.md](users.md). |
 | `user perms`, `permissions` | What a user may do in the interface, and the list of permissions: see [permissions.md](permissions.md). |
 | `user grant`, `user revoke` | Let an account that already exists on the machine open shares, or take that back. |

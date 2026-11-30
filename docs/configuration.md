@@ -10,10 +10,18 @@ file can only be read by `root`). Open it to see the password:
 cat /etc/feroxd/config.toml
 ```
 
-The file only holds what is specific to Feroxd. The shares are in the Samba configuration and the disks are the
-ones of the system: Feroxd shows and changes them where they already are.
+Three files sit in the same folder, all in TOML and all meant to be readable and editable by hand:
 
-After editing the file, restart the service (`systemctl restart feroxd`). `feroxd check-config` reads the file and
+- `config.toml`: the settings of Feroxd (this page);
+- `users.toml`: the users of the interface and their permissions ([permissions.md](permissions.md));
+- `shares.toml`: the shares, their services and who may read or write them ([shares.md](shares.md)).
+
+The disks are the ones of the system: Feroxd shows and changes them where they already are.
+
+Feroxd reads these files when it starts and keeps them in memory. After editing one, run `feroxd reload` (or
+`systemctl reload feroxd`, or restart the service): the running service reads them again, checks them, and keeps what
+was in force if a file is not acceptable. The login, the users, the shares and the length of passwords change at once;
+the address, the folders, the limits of logins and `web` take a restart. `feroxd config check` reads the file and
 tells whether it is acceptable. A setting that Feroxd does not know, or a value it cannot use, is an error: Feroxd
 does not start on a file it only half understands.
 
@@ -22,6 +30,7 @@ does not start on a file it only half understands.
 | Setting | Default | Meaning |
 |---|---|---|
 | `bind` | `"0.0.0.0:8080"` | Address and port of the web interface. Use `"127.0.0.1:8080"` to reach it only from the machine itself. |
+| `web` | `true` | Serve the web interface. `false`: no web page at all; the service only keeps the configuration and everything is done with the [command line](command-line.md). |
 | `auth` | `"password"` | `"password"`: one administrator password. `"none"`: no login at all, for a machine that nobody else can reach. |
 | `password` | none | The administrator password, written in clear. It must follow `password_min_length` and `password_max_length`. |
 | `hashed_password` | none | The administrator password as an Argon2 hash, written by `feroxd set-password`. Give `password` or `hashed_password`, not both. |

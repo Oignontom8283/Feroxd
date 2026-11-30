@@ -1,69 +1,113 @@
-# Shares (Samba)
+# Shares
 
-Feroxd does not keep a list of shares of its own. It reads what Samba serves and creates the shares you ask for in
-Samba's own configuration, so Samba stays the one source of truth: shares you wrote in `smb.conf` by hand are shown
-too.
+A share is a folder that other machines can open over the network. Feroxd keeps the shares in one file,
+`shares.toml`, beside its [configuration file](configuration.md) (`/etc/feroxd/shares.toml`). It says which folder is
+shared, by which services, and who may read or write it. Feroxd writes the configuration of each service from it:
+for Samba, the file `/etc/samba/feroxd.conf`, which `smb.conf` includes.
+
+## The file
+
+```toml
+[share.Photos]
+path = "/srv/volumes/data/photos"
+description = "Photos of the family"
+services = ["smb"]          # the services that serve it (smb for now)
+guest = false               # true: no password needed (Samba)
+
+[share.Photos.access]       # r = read only, rw = read and write
+anna = "rw"
+"@family" = "r"             # @ = a group
+"*" = "r"                   # every account
+```
+
+- Who is not named has no access. A share that names nobody is not served at all.
+- A person gets the most of what their name, their groups and `*` give.
+- The names are the users of the shares ([users.md](users.md)), their groups, and the accounts of the machine that
+  were given access to the shares.
+
+The file can be written by hand. Run `feroxd reload` afterwards (or restart Feroxd). The running service reads it
+again, checks it, and makes Samba serve exactly what it says. If the file is not acceptable, the service says why in the
+journal and keeps what was in force. `feroxd reload` checks the file first and says what is wrong there and then.
+
+When `shares.toml` does not exist yet, Feroxd writes it once from the shares it had created before (in
+`/etc/samba/feroxd.conf`).
 
 ## Supported Samba versions
 
-Feroxd checks the version of Samba (`smbd --version`) before it reads or changes anything.
+Feroxd checks the version of Samba (`smbd --version`) before it changes anything.
 
 | Version | What Feroxd does |
 |---|---|
 | 4.17 to 4.22 | Everything. |
-| A newer 4.x | Shows the shares. Changes need `--confirm` (or `"confirm": true` in the API). |
-| Older than 4.17, or another major (3.x, 5.x...) | Refuses everything and says why. |
-| Not installed, or version unreadable | Refuses everything and says why. |
+| A newer 4.x | Changes need `--confirm` (or `"confirm": true` in the API). |
+| Older than 4.17, or another major (3.x, 5.x...) | Refuses to change Samba and says why. |
+| Not installed, or version unreadable | The shares are kept in `shares.toml` and served once Samba is there. |
 
 `feroxd samba status` shows the version found and the decision.
 
-## Getting ready (once)
+## Getting Samba ready (once)
 
 ```
 feroxd samba enable
 ```
 
-Feroxd keeps the shares it creates in one file, `/etc/samba/feroxd.conf`. This command adds a single line,
-`include = /etc/samba/feroxd.conf`, at the end of the `[global]` section of `/etc/samba/smb.conf`. A copy of your
-original file is saved beside it as `smb.conf.feroxd-backup` (it is never overwritten). Samba must accept the result,
-otherwise the original is put back. To undo it, delete that line.
+This adds a single line, `include = /etc/samba/feroxd.conf`, at the end of the `[global]` section of
+`/etc/samba/smb.conf`. A copy of your original file is saved beside it as `smb.conf.feroxd-backup` (it is never
+overwritten). Samba must accept the result, otherwise the original is put back. To undo it, delete that line.
+
+Shares written in `smb.conf` by hand are shown (as "written in smb.conf") and left alone. A share of Feroxd cannot take
+the name of one of them.
 
 ## Commands
 
 ```
 feroxd share list
-feroxd share add Photos /srv/photos --comment "Family photos" --user maman --user @family
-feroxd share add Public /srv/public --guest --read-only
+feroxd share add Photos /srv/volumes/data/photos --description "Family" --allow anna=rw --allow @family=r
+feroxd share set Photos --allow '*=r' --deny @family
+feroxd share prepare Photos
 feroxd share remove Photos
+feroxd reload
 ```
 
-| Option of `share add` | Meaning |
+| Option | Meaning |
 |---|---|
-| `--comment TEXT` | A description. |
-| `--read-only` | Clients cannot write. |
-| `--guest` | Clients need no password. |
-| `--user NAME` | Who may use the share: a user, or `@group`. Repeat it for several. See [users.md](users.md). |
-| `--everyone` | Every user who has a password for the shares may use it. |
+| `--allow WHO=r` or `WHO=rw` | Give a right to a user, a `@group` or `*` (every account). Repeat it for several. |
+| `--deny WHO` | `share set`: take every right of someone away. |
+| `--nobody` | `share set`: take every right away (the share is no longer served). |
+| `--description TEXT` | A description (empty to remove it). |
+| `--path FOLDER` | `share set`: share another folder. |
+| `--service NAME` | The services that serve it (`smb`). |
+| `--guest`, `--no-guest` | No password needed, or a password needed. |
 | `--confirm` | Accept to change a Samba newer than the tested versions. |
 
 Names of shares have at most 80 characters: letters, digits, space, `-`, `_` and `.`. Names reserved by Samba
 (`global`, `homes`, `printers`...) are refused.
 
-A share created without `--user` and without `--everyone` is open to **nobody**: it is not served until you choose.
+`feroxd share remove` only stops sharing: the folder and its files are never touched.
 
-`feroxd share set NAME` changes who can use a share (`--user`, `--everyone` or `--nobody`), its description (`--comment`), `--read-only` or `--read-write`, `--guest` or `--no-guest`.
+## Preparing the folder
 
-`feroxd share remove` only stops sharing: the directory and its files are never touched. It only removes shares that
-Feroxd created; the ones written in `smb.conf` are left alone.
+Samba checks the rights of `shares.toml`, and Linux checks the rights of the files. If the folder belongs to root,
+nobody can write in it, whatever the share says. `feroxd share prepare NAME` (or **Prepare the folder** in the
+interface, ticked by default when a share is created) fixes that once:
+
+- the folder and everything in it are given to the group `feroxd` (made as a system group if needed: no account is
+  changed), which may read and write;
+- what is created in it keeps that group;
+- Samba works in it as that group.
+
+The owners of the files do not change. Who may read or write is still what `shares.toml` says. The Shares page shows
+which folders are prepared.
 
 ## What is checked
 
-- The directory must exist, and Feroxd must accept it: the running system, Feroxd itself and the volumes that carry
-  them cannot be shared. `feroxd check-path DIRECTORY` tells why a directory is refused.
-- Every change is first written, then checked by Samba (`testparm`) and only then applied (`smbcontrol reload-config`).
-  If Samba refuses it, nothing changes.
-- If the change is saved but Samba could not be told to reload it (it is not running), Feroxd says so: restart Samba.
+- The folder must exist, and Feroxd must accept it: the running system, Feroxd itself and the volumes that carry them
+  cannot be shared. `feroxd check-path FOLDER` tells why a folder is refused. A share whose folder is refused is left
+  out and said in the journal.
+- Samba's file is written, checked by Samba (`testparm`), then Samba is told to reload it (`smbcontrol
+  reload-config`). If Samba refuses it, the previous file is put back and nothing changes.
+- If the change is saved but Samba could not be told (it is not running), Feroxd says so: restart Samba.
 - Everything is recorded in the journal.
 
-The same operations are available in the web interface API: `GET /api/samba`, `POST /api/shares` and
-`DELETE /api/shares/NAME`.
+The same operations are in the API: `GET /api/samba`, `POST /api/shares`, `PUT /api/shares/NAME`,
+`DELETE /api/shares/NAME` and `POST /api/shares/NAME/prepare`.

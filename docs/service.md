@@ -28,12 +28,15 @@ After=network.target
 [Service]
 ExecStart=/usr/local/bin/feroxd --config /etc/feroxd/config.toml run
 Restart=on-failure
+ExecReload=/bin/kill -HUP $MAINPID
 RestartSec=5
 MemoryMax=64M
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+`systemctl reload feroxd` (like `feroxd reload`) makes the service read its files again.
 
 Feroxd must run as root: it creates users, mounts volumes and drives the disks. The interface should only be reachable
 from your own network.
