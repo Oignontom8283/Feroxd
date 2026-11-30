@@ -310,3 +310,51 @@ export function raidCandidates(summary) {
     .filter((d) => d.kind === "disk" && !d.add_partition_blocked && (d.free_regions || []).length)
     .map((d) => ({ disk: d.name, regions: d.free_regions, largest: Math.max(...d.free_regions.map((r) => r.size_sectors)) }));
 }
+
+/**
+ * What a block is, for its colour: `raid` (an array, red), `member` (a partition or disk that belongs to an array, red
+ * too), `feroxd` (a volume of Feroxd, green), `system` (what carries the system or Feroxd), `other` (anything else, or
+ * what is not known), `unalloc` (room, black).
+ */
+export function natureOf(block) {
+  if (block.type === "free") return "unalloc";
+  if (block.type === "array") return "raid";
+  if (block.state === "member") return "member";
+  if (block.state === "system") return "system";
+  if (block.volume) return "feroxd";
+  return "other";
+}
+
+/** How full the file system of a block is (0 to 1), or null when it holds none that is mounted. */
+export function usageOf(block) {
+  const fs = block.fs;
+  if (!fs || !fs.total) return null;
+  const room = (fs.used || 0) + (fs.available || 0);
+  return room ? fs.used / room : null;
+}
+
+/**
+ * The rows of the table in the manner of `lsblk`: each disk, then what is on it (partitions and room, one level in);
+ * the arrays are devices of their own, with their partitions in the same way. `depth` is 0 or 1, `last` says whether
+ * the row is the last one at its level (for the ├─ and └─ of the tree). The ids are those of the graphic view, so a row
+ * and a block are the same thing for the selection and the actions.
+ */
+export function treeRows(summary, volumes = []) {
+  const rows = diskRows(summary, volumes);
+  const shown = new Set(rows.map((r) => r.name));
+  const out = [];
+  const push = (row) => {
+    // a whole array or a blank disk is one block that stands for the device: no child line
+    const children = row.blocks.filter((b) => b.type === "partition" || b.type === "free");
+    const self = row.blocks.find((b) => b.id === row.id) || null;
+    out.push({ id: row.id, depth: 0, last: true, kind: row.kind, row, block: self, item: row.item, name: row.name, sizeBytes: row.sizeBytes });
+    children.forEach((b, i) => out.push({ id: b.id, depth: 1, last: i === children.length - 1, kind: b.type, row, block: b, item: b.item || null, name: b.name, sizeBytes: b.sizeSectors * SECTOR }));
+  };
+  rows.filter((r) => r.kind === "array").forEach(push);
+  rows.filter((r) => r.kind === "disk").forEach(push);
+  // the disks that are entirely in an array are not in the graphic view: they are listed, with what holds them
+  for (const d of summary.disks.filter((x) => x.kind !== "raid" && !shown.has(x.name))) {
+    out.push({ id: `d:${d.name}`, depth: 0, last: true, kind: "disk", row: null, block: null, item: d, name: d.name, sizeBytes: d.size_bytes, heldBy: d.held_by });
+  }
+  return out;
+}

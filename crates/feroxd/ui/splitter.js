@@ -115,5 +115,9 @@ export function splitter({ name, label, axis, frame, cssVar, from, min, maxShare
   });
 
   show(false);
+  // a handle made before its frame is on the page measures nothing yet: measure again once it is shown
+  requestAnimationFrame(() => {
+    if (frame.isConnected) show(false);
+  });
   return handle;
 }

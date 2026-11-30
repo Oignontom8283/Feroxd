@@ -6,10 +6,10 @@
 import { h, icon, clear } from "../dom.js";
 import { t } from "../i18n.js";
 import * as fmt from "../format.js";
-import { button } from "../components.js";
+import { button, openDialog, field, toast } from "../components.js";
 import { api } from "../api.js";
 import { can } from "../perm.js";
-import { diskRows, volumeRows, findBlock, actionsFor, layoutOfArray, SECTOR } from "../disk-model.js";
+import { diskRows, treeRows, findBlock, actionsFor, layoutOfArray, natureOf, usageOf, SECTOR } from "../disk-model.js";
 import { openMenu } from "../contextmenu.js";
 import { splitter } from "../splitter.js";
 import { runAction, ACTION_ICON } from "./storage-wizards.js";
@@ -18,8 +18,38 @@ let selection = [];
 const BLOCKS = ".dblock, .dlabel";
 
 export async function load() {
-  const [summary, volumes] = await Promise.all([api.summary(), api.volumes().catch(() => [])]);
-  return { summary, volumes };
+  const [summary, volumes, names] = await Promise.all([api.summary(), api.volumes().catch(() => []), api.names().catch(() => ({}))]);
+  return { summary, volumes, names };
+}
+
+/** A small bar of how full a file system is, with its percentage. */
+function usageBar(ratio) {
+  if (ratio === null) return null;
+  const pct = Math.round(ratio * 100);
+  const fill = h("i", { class: `ufill ${pct >= 90 ? "high" : pct >= 75 ? "mid" : "low"}` });
+  fill.style.width = `${pct}%`;
+  return h("span", { class: "ubar", title: `${pct} %`, role: "img", "aria-label": `${pct} %` }, fill);
+}
+
+/** The window to give a disk, an array or a partition a name of one's own. */
+function nameDialog(item, current, reload) {
+  const input = h("input", { id: "dm-name", type: "text", maxlength: "40", autocomplete: "off" });
+  input.value = current || "";
+  openDialog({
+    title: t("disks.name_title", { name: item.name }),
+    body: h("form", { onsubmit: (e) => e.preventDefault() }, field("dm-name", t("disks.name_label"), input, t("disks.name_help"))),
+    actions: [
+      {
+        label: t("settings.save"),
+        kind: "primary",
+        run: async () => {
+          await api.setName(item.id, input.value.trim());
+          toast(t("disks.name_saved"));
+          reload();
+        },
+      },
+    ],
+  });
 }
 
 /** What the model says when an entry is not available, as a sentence: a code of ours, or the text of the server. */
@@ -73,6 +103,8 @@ function classOf(block) {
 
 export function render(data, { reload }) {
   const { summary, volumes } = data;
+  const names = data.names || {};
+  const nameOf = (item) => (item && item.id ? names[item.id] || "" : "");
   const root = h("div", { class: "page diskmgr" });
   const actionsBox = h("span", { class: "dm-actions" });
   const bar = h("div", { class: "toolbar pagebar" }, h("h2", {}, t("nav.disks")), button(t("app.reload"), { iconName: "refresh", onClick: reload }), actionsBox);
@@ -81,8 +113,9 @@ export function render(data, { reload }) {
   const info = h("div", { class: "dm-info", role: "status" });
   const panes = h("div", { class: "panes" }, volPane, graphPane, info);
   root.append(bar, panes);
-  volPane.append(
-    splitter({ name: "volumes", label: t("disks.resize"), axis: "y", frame: panes, cssVar: "--vol-h", from: "start", min: 70, maxShare: 0.7, keep: 150, fallback: 170 }),
+  // the graphic view sits at the bottom; its handle sets how tall it may get, the table takes the rest
+  graphPane.append(
+    splitter({ name: "graph", label: t("disks.resize"), axis: "y", frame: panes, cssVar: "--graph-h", from: "end", min: 90, maxShare: 0.8, keep: 90, fallback: 340 }),
   );
 
   if (!summary.disks.length) {
@@ -160,39 +193,62 @@ export function render(data, { reload }) {
   }
 
   // ---------------------------------------------------------------------------------------------- the table
+  // devices, disks and partitions one inside the other, in the manner of lsblk
+  function typeText(r) {
+    if (r.depth === 0) return r.kind === "array" ? layoutName(layoutOfArray(r.row && r.row.array)) : t("disks.kind.disk");
+    if (r.kind === "free") return t("disks.unallocated");
+    return t("disks.lg.part");
+  }
+  function stateText(r) {
+    if (!r.block) return r.heldBy && r.heldBy.length ? t("disks.st.member", { array: r.heldBy.join(", ") }) : r.depth === 0 ? t("disks.online") : "";
+    return blockLines(r.block)[2] || blockLines(r.block)[1];
+  }
   function drawVolumes() {
-    const list = volumeRows(summary, volumes);
+    const list = treeRows(summary, volumes);
     const columns = [
-      [t("disks.col.volume"), (r) => h("span", { class: "dm-cell" }, icon(r.layout === "simple" ? "disk" : "raid"), r.name)],
-      [t("disks.col.device"), (r) => r.device],
-      [t("disks.col.layout"), (r) => layoutName(r.layout)],
-      [t("disks.col.fs"), (r) => r.fs],
-      [t("disks.col.status"), (r) => statusText(r.status)],
-      [t("disks.col.capacity"), (r) => fmt.size(r.capacityBytes), "num"],
-      [t("disks.col.free"), (r) => (r.availableBytes === null ? "" : fmt.size(r.availableBytes)), "num"],
-      [t("disks.col.pct"), (r) => (r.availableBytes === null || !r.capacityBytes ? "" : `${Math.round((r.availableBytes / r.capacityBytes) * 100)} %`), "num"],
+      [t("disks.col.device"), (r) => {
+        const branch = r.depth ? h("span", { class: "tree" }, r.last ? "└─" : "├─") : null;
+        const nat = r.block ? natureOf(r.block) : r.kind === "array" ? "raid" : "disk";
+        return h("span", { class: "dm-cell" }, branch, h("i", { class: `sw ${nat}` }), icon(r.kind === "array" ? "raid" : r.depth ? "part" : "disk"), r.kind === "free" ? h("span", { class: "muted" }, t("disks.unallocated")) : r.name);
+      }],
+      [t("disks.col.label"), (r) => nameOf(r.item)],
+      [t("disks.col.type"), typeText],
+      [t("disks.col.size"), (r) => fmt.size(r.sizeBytes), "num"],
+      [t("disks.col.fs"), (r) => (r.block && r.block.fs ? r.block.fs.type : "")],
+      [t("disks.col.mounted"), (r) => (r.block && r.block.fs && r.block.fs.mount ? h("code", {}, r.block.fs.mount) : "")],
+      [t("disks.col.use"), (r) => (r.block ? usageBar(usageOf(r.block)) : null)],
+      [t("disks.col.status"), stateText],
     ];
     const head = h("tr", {}, columns.map(([title, , cls]) => h("th", { scope: "col", class: cls || "" }, title)));
     const body = h("tbody", {});
-    if (!list.length) body.append(h("tr", {}, h("td", { colspan: String(columns.length), class: "empty" }, t("disks.none"))));
     for (const r of list) {
-      const tr = h("tr", { class: selection.includes(r.id) ? "selected" : "", tabindex: "0", "aria-selected": String(selection.includes(r.id)) }, columns.map(([, cell, cls]) => h("td", { class: cls || "", title: "" }, cell(r))));
-      attach(tr, r.id);
+      const picked = selection.includes(r.id);
+      const tr = h("tr", { class: `${picked ? "selected" : ""} depth-${r.depth}`, tabindex: "0", "aria-selected": String(picked) }, columns.map(([, cell, cls]) => h("td", { class: cls || "" }, cell(r))));
+      if (r.block || r.row) attach(tr, r.id);
       body.append(tr);
     }
     const wrap = h("div", { class: "vol-scroll" }, h("table", { class: "grid vol-grid" }, h("thead", {}, head), body));
-    volPane.querySelectorAll(".vol-scroll").forEach((n) => n.remove());
-    volPane.prepend(wrap);
+    clear(volPane).append(wrap);
   }
 
   // ----------------------------------------------------------------------------------------------- the disks
   function blockEl(block) {
     const lines = blockLines(block);
+    const given = nameOf(block.item);
+    // the coloured bar carries the name given to the block; a click on it renames it
+    const head = h("div", { class: "dhead", title: block.item && can("disks.manage") ? t("disks.name_click") : "" }, block.state === "system" ? icon("lock") : null, given ? h("span", { class: "dlabel-text" }, given) : null);
+    if (block.item && block.item.id && can("disks.manage")) {
+      head.classList.add("named");
+      head.addEventListener("click", (e) => {
+        e.stopPropagation();
+        nameDialog(block.item, given, reload);
+      });
+    }
     const el = h(
       "div",
-      { class: `dblock ${classOf(block)}${selection.includes(block.id) ? " selected" : ""}`, tabindex: "-1", role: "button", "aria-pressed": String(selection.includes(block.id)), title: lines.join("\n") },
-      h("div", { class: "dhead" }, block.state === "system" ? icon("lock") : null),
-      h("div", { class: "dbody" }, lines.map((line, i) => h("div", { class: i === 0 && block.type !== "free" ? "dname" : "dline" }, line))),
+      { class: `dblock ${classOf(block)} n-${natureOf(block)}${selection.includes(block.id) ? " selected" : ""}`, tabindex: "-1", role: "button", "aria-pressed": String(selection.includes(block.id)), title: [given, ...lines].filter(Boolean).join("\n") },
+      head,
+      h("div", { class: "dbody" }, lines.map((line, i) => h("div", { class: i === 0 && block.type !== "free" ? "dname" : "dline" }, line)), usageBar(usageOf(block))),
     );
     el.style.setProperty("flex", `${Math.max(block.sizeSectors, 1)} 1 0`);
     attach(el, block.id);
@@ -204,10 +260,12 @@ export function render(data, { reload }) {
       const selected = selection.includes(row.id);
       const kind = row.kind === "array" ? layoutName(layoutOfArray(row.array)) : t("disks.basic");
       const state = row.kind === "array" ? (row.array && row.array.degraded ? t("disks.st.degraded") : t("disks.online")) : t("disks.online");
+      const given = nameOf(row.item);
       const label = h(
         "div",
         { class: `dlabel${selected ? " selected" : ""}`, tabindex: "-1", role: "button", "aria-pressed": String(selected) },
         h("div", { class: "dlname" }, icon(row.kind === "array" ? "raid" : "disk"), row.kind === "array" ? `${t("disks.array")} ${row.name}` : `${t("disks.disk")} ${row.name}`),
+        given ? h("div", { class: "dlgiven" }, given) : null,
         h("div", {}, kind),
         h("div", {}, fmt.size(row.sizeBytes)),
         h("div", {}, state),
@@ -219,12 +277,14 @@ export function render(data, { reload }) {
       "div",
       { class: "dm-legend" },
       h("span", {}, h("i", { class: "sw unalloc" }), t("disks.unallocated")),
-      h("span", {}, h("i", { class: "sw part" }), t("disks.lg.part")),
+      h("span", {}, h("i", { class: "sw system" }), t("disks.lg.system")),
+      h("span", {}, h("i", { class: "sw feroxd" }), t("disks.lg.feroxd")),
       h("span", {}, h("i", { class: "sw raid" }), t("disks.lg.raid")),
-      h("span", {}, h("i", { class: "sw member" }), t("disks.lg.member")),
-      h("span", {}, icon("lock"), t("disks.lg.system")),
+      h("span", {}, h("i", { class: "sw other" }), t("disks.lg.other")),
+      h("span", {}, icon("lock"), t("disks.lg.locked")),
     );
-    graphPane.replaceChildren(...lines, legend);
+    const handle = graphPane.querySelector(".splitter");
+    graphPane.replaceChildren(...(handle ? [handle] : []), h("div", { class: "graph-rows" }, ...lines, legend));
   }
 
   // ------------------------------------------------------------------------------------- toolbar and information
@@ -240,6 +300,7 @@ export function render(data, { reload }) {
   }
 
   function drawInfo() {
+    void nameOf;
     const found = selection.map((id) => findBlock(summary, id, volumes)).filter(Boolean);
     if (!found.length) {
       info.textContent = t("disks.pick");
