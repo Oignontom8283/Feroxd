@@ -890,6 +890,9 @@ struct MyShare {
     total_bytes: Option<u64>,
     used_bytes: Option<u64>,
     available_bytes: Option<u64>,
+    /// The name of the machine on the network, to write the path of the share for Windows (`\\NAS\Share`) or
+    /// macOS and Linux (`smb://NAS/Share`) when Samba serves it.
+    host: Option<String>,
 }
 
 /// The shares the person logged in may open, with what they may do there, as `shares.toml` says. Whoever holds every
@@ -919,12 +922,23 @@ async fn my_shares(
 ) -> Result<Json<Vec<MyShare>>, ApiError> {
     who.require_any(&state, &["shares.stats", "files.browse"])?;
     blocking(move || {
+        let host = state
+            .source
+            .read("/proc/sys/kernel/hostname")
+            .ok()
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty());
         Ok(Json(
             shares_of_user(&state, &who.user)
                 .into_iter()
                 .map(|(s, right)| {
                     let usage = state.source.usage(&s.path).ok();
                     MyShare {
+                        host: if s.services.iter().any(|x| x == "smb") {
+                            host.clone()
+                        } else {
+                            None
+                        },
                         total_bytes: usage.as_ref().map(|u| u.total_bytes),
                         used_bytes: usage.as_ref().map(|u| u.used_bytes),
                         available_bytes: usage.as_ref().map(|u| u.available_bytes),

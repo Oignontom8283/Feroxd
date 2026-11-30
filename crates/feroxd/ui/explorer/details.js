@@ -34,6 +34,7 @@ export function detailsView(options) {
   let anchor = null;
   let focus = -1;
   let version = 0;
+  let dropTarget = -1;
 
   const head = h("div", { class: "fxd-head", role: "row" });
   const body = h("div", { class: "fxd-body", role: "rowgroup" });
@@ -109,6 +110,7 @@ export function detailsView(options) {
     row.classList.toggle("sel", selected);
     row.classList.toggle("focus", i === focus);
     row.classList.toggle("cut", Boolean(o.isCut && o.isCut(entry)));
+    row.classList.toggle("drop", i === dropTarget);
     row.setAttribute("aria-selected", String(selected));
   }
 
@@ -519,6 +521,51 @@ export function detailsView(options) {
       render();
     },
     repaint: paintAll,
+    /** The index of the row under a point of the window, or -1. */
+    indexAt: (x, y) => hit(x, y),
+    /** Shows a row as the folder things will be dropped in (-1: none). */
+    setDropTarget(i) {
+      if (i === dropTarget) return;
+      dropTarget = i;
+      paintAll();
+    },
+    /**
+     * A field over the name of a row, to type a new name (Enter keeps it, Escape or an empty name gives up). The part
+     * before the extension is selected, as in Windows. `done(name|null)`.
+     */
+    editName(index, done) {
+      const entry = entries[index];
+      if (!entry) return;
+      scrollIntoView(index);
+      const nameCol = columns.findIndex((c) => c.id === "name");
+      const left = columns.slice(0, nameCol).reduce((sum, c) => sum + c.width, 0) + 10 + 16 + 4;
+      const input = h("input", { type: "text", class: "fxd-edit", spellcheck: "false", autocomplete: "off" });
+      input.value = entry.name;
+      input.style.transform = `translate(${left}px, ${index * rowHeight + 3}px)`;
+      input.style.width = `${Math.max(120, columns[nameCol].width - 10 - 16 - 8)}px`;
+      input.style.height = `${rowHeight - 6}px`;
+      body.append(input);
+      input.focus();
+      const dot = entry.kind === "dir" ? -1 : entry.name.lastIndexOf(".");
+      input.setSelectionRange(0, dot > 0 ? dot : entry.name.length);
+      let finished = false;
+      const finish = (keep) => {
+        if (finished) return;
+        finished = true;
+        const value = input.value.trim();
+        input.remove();
+        root.focus({ preventScroll: true });
+        done(keep && value && value !== entry.name ? value : null);
+      };
+      input.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") finish(true);
+        else if (e.key === "Escape") finish(false);
+      });
+      input.addEventListener("pointerdown", (e) => e.stopPropagation());
+      input.addEventListener("dblclick", (e) => e.stopPropagation());
+      input.addEventListener("blur", () => finish(true));
+    },
     get scrollTop() {
       return root.scrollTop;
     },

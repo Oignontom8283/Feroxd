@@ -10,7 +10,7 @@ import { h, icon, svgEl } from "../dom.js";
 import { t, lang } from "../i18n.js";
 import { api } from "../api.js";
 import * as fmt from "../format.js";
-import { dropdown, openDialog, field, toast } from "../components.js";
+import { dropdown, openDialog, toast } from "../components.js";
 import { openMenu } from "../contextmenu.js";
 import { loadIcons } from "../icons.js";
 import { detailsView } from "../explorer/details.js";
@@ -116,18 +116,70 @@ function navButton(name, label, onClick, disabled = false) {
   return b;
 }
 
-// --------------------------------------------------------------------------------------------- small windows
+/** Puts text on the clipboard; over plain HTTP (no secure context) through a hidden field, as browsers allow. */
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = h("textarea", { class: "offscreen" });
+    area.value = text;
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
 
-function askName(title, initial, run) {
-  const input = h("input", { id: "fx-name", type: "text", autocomplete: "off", spellcheck: "false" });
-  input.value = initial;
-  openDialog({
-    title,
-    body: h("form", { onsubmit: (e) => e.preventDefault() }, field("fx-name", t("files.name"), input)),
-    actions: [{ label: t("files.ok"), kind: "primary", run: () => run(input.value.trim()) }],
+/**
+ * Asks, for each name already taken in the folder things go to, what to do: replace (a folder: merge), skip, or
+ * keep both (the new one takes another name). A box applies the answer to the conflicts left. Resolves to a map
+ * name → "replace" | "skip" | "both", or null when the window is closed (nothing is done then).
+ */
+function askConflicts(conflicts, folderName) {
+  return new Promise((resolve) => {
+    const answers = new Map();
+    let i = 0;
+    const next = () => {
+      if (i >= conflicts.length) {
+        resolve(answers);
+        return;
+      }
+      const c = conflicts[i];
+      const left = conflicts.length - i - 1;
+      const all = h("input", { type: "checkbox", id: "fx-all" });
+      let answered = false;
+      const answer = (choice) => () => {
+        answered = true;
+        if (all.checked) {
+          for (; i < conflicts.length; i += 1) answers.set(conflicts[i].name, choice);
+        } else {
+          answers.set(c.name, choice);
+          i += 1;
+        }
+        setTimeout(next);
+      };
+      openDialog({
+        title: t("files.conflict_title"),
+        body: h(
+          "div",
+          {},
+          h("p", {}, t(c.dir ? "files.conflict_dir" : "files.conflict_file", { name: c.name, folder: folderName })),
+          left ? h("p", {}, all, " ", h("label", { for: "fx-all" }, t("files.conflict_all", { n: left }))) : null,
+        ),
+        actions: [
+          { label: c.dir ? t("files.merge") : t("files.replace"), kind: "primary", run: answer("replace") },
+          { label: t("files.skip"), run: answer("skip") },
+          { label: t("files.keep_both"), run: answer("both") },
+        ],
+        onClose: () => {
+          if (!answered) resolve(null);
+        },
+      });
+    };
+    next();
   });
-  const dot = initial.lastIndexOf(".");
-  input.setSelectionRange(0, dot > 0 ? dot : initial.length);
 }
 
 // ---------------------------------------------------------------------------------------------------- sending
@@ -234,6 +286,72 @@ function folderView(data, reload) {
     }
   }
 
+  const shareInfo = data.shares.find((x) => x.name === share) || {};
+  const networkPath = (p) => (shareInfo.host ? `\\\\${shareInfo.host}\\${share}${p ? `\\${p.split("/").join("\\")}` : ""}` : "");
+
+  /**
+   * Copies or moves things (paths in `fromShare`) into the folder `to` of this share, asking what to do with the
+   * names already there. A copy into the folder it comes from is named "… - Copy", as in Windows.
+   */
+  async function transfer(paths, fromShare, to, cut) {
+    const sameFolder = (p) => fromShare === share && parentOf(p) === to;
+    let list = paths.filter((p) => !(cut && sameFolder(p)) && !(fromShare === share && (to === p || to.startsWith(`${p}/`))));
+    if (!list.length) return;
+    const existing = to === path ? all : (await api.files(share, to)).entries;
+    const taken = new Set(existing.map((e) => e.name));
+    const kinds = new Map(existing.map((e) => [e.name, e.kind]));
+    const names = {};
+    const replace = [];
+    for (const p of list) {
+      if (!cut && sameFolder(p)) {
+        const leaf = p.split("/").pop();
+        const dot = leaf.lastIndexOf(".");
+        const wanted = dot > 0 ? `${leaf.slice(0, dot)} - ${t("files.copy_suffix")}${leaf.slice(dot)}` : `${leaf} - ${t("files.copy_suffix")}`;
+        names[p] = freeName(wanted, taken);
+        taken.add(names[p]);
+      }
+    }
+    const conflicts = list.filter((p) => !names[p] && taken.has(p.split("/").pop())).map((p) => ({ path: p, name: p.split("/").pop(), dir: kinds.get(p.split("/").pop()) === "dir" }));
+    if (conflicts.length) {
+      const answers = await askConflicts(conflicts, to.split("/").pop() || share);
+      if (!answers) return;
+      for (const c of conflicts) {
+        const choice = answers.get(c.name);
+        if (choice === "skip") list = list.filter((p) => p !== c.path);
+        else if (choice === "replace") replace.push(c.path);
+        else {
+          names[c.path] = freeName(c.name, taken);
+          taken.add(names[c.path]);
+        }
+      }
+    }
+    if (!list.length) return;
+    try {
+      await api.pasteFiles(share, { from_share: fromShare, paths: list, to, cut, replace, names });
+      if (cut && clip && clip.cut) clip = null;
+      const landed = list.map((p) => names[p] || p.split("/").pop());
+      await refresh(to === path ? landed : null);
+    } catch (err) {
+      toast(err.message, "error");
+      await refresh();
+    }
+  }
+
+  /** Types the name of a row in place; `apply(newName)` does what has to be done. */
+  function nameInPlace(name, apply) {
+    const index = view.entries.findIndex((e) => e.name === name);
+    if (index < 0) return;
+    view.editName(index, async (chosen) => {
+      if (!chosen) return;
+      try {
+        await apply(chosen);
+        await refresh([chosen]);
+      } catch (err) {
+        toast(err.message, "error");
+      }
+    });
+  }
+
   // ----- what can be done
   const imagesHere = () => view.entries.filter((e) => kindOf(e) === "image").map((e) => e.name);
   const actions = {
@@ -266,22 +384,17 @@ function folderView(data, reload) {
     },
     async paste(into = path) {
       if (!clip) return;
-      try {
-        await api.pasteFiles(share, { from_share: clip.share, paths: clip.paths, to: into, cut: clip.cut });
-        const names = clip.paths.map((p) => p.split("/").pop());
-        if (clip.cut) clip = null;
-        await refresh(into === path ? names : null);
-      } catch (err) {
-        toast(err.message, "error");
-      }
+      await transfer(clip.paths, clip.share, into, clip.cut);
     },
     rename() {
       const [e] = selected();
       if (!e) return;
-      askName(t("files.rename_title", { name: e.name }), e.name, async (name) => {
-        await api.renameFile(share, pathOf(e), joinPath(path, name));
-        await refresh([name]);
-      });
+      nameInPlace(e.name, (name) => api.renameFile(share, pathOf(e), joinPath(path, name)));
+    },
+    async copyNetworkPath() {
+      const list = selected();
+      const text = (list.length ? list.map((e) => networkPath(pathOf(e))) : [networkPath(path)]).join("\n");
+      if (text && (await copyText(text))) toast(t("files.path_copied"));
     },
     remove() {
       const list = selected();
@@ -301,19 +414,26 @@ function folderView(data, reload) {
         ],
       });
     },
-    newFolder() {
+    // as in Windows: made at once with a free name, then the name is typed in place
+    async newFolder() {
       const name = freeName(t("files.new_folder_name"), new Set(all.map((e) => e.name)));
-      askName(t("files.new_folder"), name, async (chosen) => {
-        await api.makeDir(share, joinPath(path, chosen));
-        await refresh([chosen]);
-      });
+      try {
+        await api.makeDir(share, joinPath(path, name));
+        await refresh([name]);
+        nameInPlace(name, (chosen) => api.renameFile(share, joinPath(path, name), joinPath(path, chosen)));
+      } catch (err) {
+        toast(err.message, "error");
+      }
     },
-    newText() {
+    async newText() {
       const name = freeName(t("files.new_text_name"), new Set(all.map((e) => e.name)));
-      askName(t("files.new_text"), name, async (chosen) => {
-        await api.uploadFile(share, joinPath(path, chosen), new Uint8Array(0), false);
-        await refresh([chosen]);
-      });
+      try {
+        await api.uploadFile(share, joinPath(path, name), new Uint8Array(0), false);
+        await refresh([name]);
+        nameInPlace(name, (chosen) => api.renameFile(share, joinPath(path, name), joinPath(path, chosen)));
+      } catch (err) {
+        toast(err.message, "error");
+      }
     },
     send() {
       const input = h("input", { type: "file", multiple: true });
@@ -345,16 +465,41 @@ function folderView(data, reload) {
     },
   };
 
-  /** Sends files (with their folders, from a drop) into this folder, one after the other. */
+  /** Sends files (with their folders, from a drop) into this folder, one after the other, asking first what to do
+   * with the names already there (a folder already there is merged into). */
   async function sendAll(items) {
+    const taken = new Set(all.map((e) => e.name));
+    const kinds = new Map(all.map((e) => [e.name, e.kind]));
+    const tops = [...new Set(items.map((i) => i.rel.split("/")[0]))].filter((n) => taken.has(n));
+    const rename = new Map();
+    const replace = new Set();
+    if (tops.length) {
+      const answers = await askConflicts(tops.map((n) => ({ name: n, dir: kinds.get(n) === "dir" })), path.split("/").pop() || share);
+      if (!answers) return;
+      for (const n of tops) {
+        const choice = answers.get(n);
+        if (choice === "replace") replace.add(n);
+        else if (choice === "both") {
+          rename.set(n, freeName(n, taken));
+          taken.add(rename.get(n));
+        } else rename.set(n, null);
+      }
+    }
+    items = items
+      .filter((i) => rename.get(i.rel.split("/")[0]) !== null)
+      .map((i) => {
+        const [top, ...rest] = i.rel.split("/");
+        const name = rename.get(top) || top;
+        return { ...i, rel: [name, ...rest].join("/"), replace: replace.has(top) };
+      });
     let done = 0;
-    for (const { file, rel } of items) {
+    for (const { file, rel, replace: overwrite } of items) {
       const dirs = rel.split("/").slice(0, -1);
       for (let i = 1; i <= dirs.length; i += 1) {
         await api.makeDir(share, joinPath(path, dirs.slice(0, i).join("/"))).catch(() => {});
       }
       try {
-        await api.uploadFile(share, joinPath(path, rel), file, false, (p) => {
+        await api.uploadFile(share, joinPath(path, rel), file, Boolean(overwrite), (p) => {
           progressEl.textContent = t("files.sending", { name: rel, percent: Math.round(p * 100), n: done + 1, total: items.length });
         });
       } catch (e) {
@@ -382,6 +527,7 @@ function folderView(data, reload) {
     items.push({ label: t("files.cut"), iconName: "cut", disabled: !canWrite, reason: readOnly, onClick: actions.cut });
     items.push({ label: t("files.copy"), iconName: "copy", onClick: actions.copy });
     if (n === 1 && e.kind === "dir" && clip) items.push({ label: t("files.paste_into"), iconName: "paste", disabled: !canWrite, reason: readOnly, onClick: () => actions.paste(pathOf(e)) });
+    if (shareInfo.host) items.push({ label: t("files.copy_network_path"), iconName: "network", onClick: actions.copyNetworkPath });
     items.push({ separator: true });
     items.push({ label: t("files.delete"), iconName: "trash", danger: true, disabled: !canWrite, reason: readOnly, onClick: actions.remove });
     items.push({ label: t("files.rename"), iconName: "rename", disabled: !(canWrite && n === 1), reason: canWrite ? t("files.one_only") : readOnly, onClick: actions.rename });
@@ -400,6 +546,7 @@ function folderView(data, reload) {
       { label: t("files.send"), iconName: "upload", disabled: !canWrite, reason: readOnly, onClick: actions.send },
       { separator: true },
       { label: t("files.select_all"), iconName: "selectall", onClick: actions.selectAll },
+      ...(shareInfo.host ? [{ label: t("files.copy_network_path"), iconName: "network", onClick: actions.copyNetworkPath }] : []),
       { label: t("act.properties"), iconName: "info", onClick: actions.properties },
     ];
   }
@@ -454,6 +601,7 @@ function folderView(data, reload) {
     },
     onColumns: (columns) => setPref({ columns }),
     onColumnMenu: columnMenu,
+    onDragItems: (ev, names) => dragItems(ev, names),
     onKey: (e) => {
       const ctrl = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
@@ -471,6 +619,70 @@ function folderView(data, reload) {
   });
   const goUp = () => (path ? go(share, parentOf(path)) : go(null));
 
+  /**
+   * Moving things with the mouse: onto a folder of the list or a part of the address bar. A move by default, a copy
+   * with Ctrl held when letting go; a label under the pointer says which, and where; Escape gives up.
+   */
+  function dragItems(start, names) {
+    const paths = names.map((n) => joinPath(path, n));
+    const badge = h("div", { class: "fx-dragbadge" });
+    document.body.append(badge);
+    let target = null;
+    let copy = false;
+    let crumbEl = null;
+    const where = (ev) => {
+      copy = ev.ctrlKey || ev.metaKey;
+      badge.style.transform = `translate(${ev.clientX + 14}px, ${ev.clientY + 18}px)`;
+      const el = document.elementFromPoint(ev.clientX, ev.clientY);
+      const crumb = el && el.closest("[data-crumb]");
+      if (crumbEl && crumbEl !== crumb) crumbEl.classList.remove("drop");
+      crumbEl = null;
+      target = null;
+      let row = -1;
+      if (crumb) {
+        target = crumb.dataset.crumb.slice(1);
+        crumbEl = crumb;
+      } else if (el && view.el.contains(el)) {
+        row = view.indexAt(ev.clientX, ev.clientY);
+        const e = view.entries[row];
+        if (e && e.kind === "dir" && !names.includes(e.name)) target = joinPath(path, e.name);
+        else row = -1;
+      }
+      view.setDropTarget(row);
+      const moving = !copy;
+      const ok = target !== null && canWrite && !(moving && target === path) && !paths.some((p) => target === p || target.startsWith(`${p}/`));
+      if (crumbEl) crumbEl.classList.toggle("drop", ok);
+      badge.classList.toggle("no", target !== null && !ok);
+      const label = target === null ? "" : target.split("/").pop() || share;
+      badge.textContent = target === null ? t("files.drag_n", { n: names.length }) : !canWrite ? readOnly : ok ? t(copy ? "files.drag_copy" : "files.drag_move", { n: names.length, name: label }) : t("files.drag_no");
+      return ok;
+    };
+    let ok = where(start);
+    const move = (ev) => {
+      ok = where(ev);
+    };
+    const end = (ev, cancel) => {
+      window.removeEventListener("pointermove", move, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("keydown", key, true);
+      badge.remove();
+      view.setDropTarget(-1);
+      if (crumbEl) crumbEl.classList.remove("drop");
+      if (!cancel && ev && where(ev)) transfer(paths, share, target, !copy);
+    };
+    const up = (ev) => end(ev, false);
+    const key = (ev) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        end(null, true);
+      }
+    };
+    window.addEventListener("pointermove", move, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("keydown", key, true);
+    void ok;
+  }
+
   // ----- the address bar: parts to click, the chevron of each lists its folders, a click on the empty part types
   function crumbs() {
     const box = h("div", { class: "fx-crumbs", title: t("files.type_path") });
@@ -482,7 +694,7 @@ function folderView(data, reload) {
     }
     box.append(h("button", { type: "button", class: "crumb", onclick: () => go(null) }, icon("pc")), chevron(null));
     parts.forEach((p, i) => {
-      box.append(h("button", { type: "button", class: "crumb", onclick: () => go(share, p.path) }, p.label));
+      box.append(h("button", { type: "button", class: "crumb", dataset: { crumb: `/${p.path}` }, onclick: () => go(share, p.path) }, p.label));
       if (i < parts.length - 1 || all.some((e) => e.kind === "dir")) box.append(chevron(p.path));
     });
     box.addEventListener("click", (e) => {
