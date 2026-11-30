@@ -10,13 +10,13 @@ import { h, icon, svgEl } from "../dom.js";
 import { t, lang } from "../i18n.js";
 import { api } from "../api.js";
 import * as fmt from "../format.js";
-import { dropdown, openDialog, toast } from "../components.js";
+import { dropdown, openDialog, toast, field, checkbox } from "../components.js";
 import { openMenu } from "../contextmenu.js";
 import { whoAmI } from "../perm.js";
 import { loadIcons } from "../icons.js";
 import { detailsView } from "../explorer/details.js";
 import { COLUMNS, BIN_COLUMNS, normalizePrefs, parseRoute, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName } from "../explorer/model.js";
-import { upload, onFinished } from "../explorer/transfers.js";
+import { upload, onFinished, track } from "../explorer/transfers.js";
 import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, IMAGE } from "../explorer/viewers.js";
 
 /** What was cut or copied: {share, paths, cut}. Kept while the person moves. */
@@ -375,6 +375,7 @@ function folderView(data, reload) {
       else if (kind === "text") openEditor({ share, path: p, entry: e, canWrite, onSaved: () => refresh([e.name]) });
       else if (kind === "pdf") openPdf({ share, path: p });
       else if (kind === "audio" || kind === "video") openMedia({ share, path: p, video: kind === "video" });
+      else if (archiveStem(e.name) && canWrite) actions.extract(e);
       else download(rawUrl(share, p), e.name);
     },
     edit: (e) => openEditor({ share, path: pathOf(e), entry: e, canWrite, onSaved: () => refresh([e.name]) }),
@@ -402,6 +403,69 @@ function folderView(data, reload) {
       const [e] = selected();
       if (!e) return;
       nameInPlace(e.name, (name) => api.renameFile(share, pathOf(e), joinPath(path, name)));
+    },
+    /** Makes an archive of the selection, beside it: a name and a kind are asked (RAR cannot be made: greyed). */
+    compress() {
+      const list = selected();
+      if (!list.length) return;
+      const first = list[0].name;
+      const input = h("input", { id: "fx-arch", type: "text", autocomplete: "off", spellcheck: "false" });
+      input.value = list.length === 1 ? (list[0].kind === "dir" ? first : first.replace(/\.[^.]+$/, "") || first) : t("files.archive_name");
+      let format = "zip";
+      const kinds = [
+        ["zip", "ZIP", t("files.fmt_zip")],
+        ["tar.gz", "TAR.GZ", t("files.fmt_targz")],
+        ["7z", "7Z", t("files.fmt_7z")],
+        ["rar", "RAR", t("files.fmt_rar")],
+      ].map(([id, label, help]) => {
+        const radio = h("input", { type: "radio", name: "fx-fmt", id: `fx-fmt-${id.replace(".", "")}`, value: id, checked: id === "zip", disabled: id === "rar" });
+        radio.addEventListener("change", () => (format = id));
+        return h("label", { class: `fx-fmt${id === "rar" ? " muted" : ""}`, for: radio.id }, radio, h("strong", {}, label), h("span", { class: "small muted" }, help));
+      });
+      openDialog({
+        title: t("files.compress_title", { n: list.length }),
+        body: h("form", { onsubmit: (e) => e.preventDefault() }, field("fx-arch", t("files.archive_label"), input), h("div", { class: "fx-fmts" }, kinds)),
+        actions: [
+          {
+            label: t("files.compress"),
+            kind: "primary",
+            run: async () => {
+              const started = await api.compress(share, { dir: path, names: list.map((e) => e.name), format, name: input.value.trim() });
+              track({ task: started.task, title: `${share}/${started.target}`, done: (ok) => ok && refresh([started.target.split("/").pop()]) });
+            },
+          },
+        ],
+      });
+      input.select();
+    },
+    /** Opens an archive into a folder: by default one of its name beside it, made if missing. */
+    extract(e) {
+      const archivePath = pathOf(e);
+      const stem = archiveStem(e.name);
+      const input = h("input", { id: "fx-dest", type: "text", autocomplete: "off", spellcheck: "false" });
+      input.value = joinPath(path, stem);
+      const replace = checkbox("fx-replace", t("files.extract_replace"), false);
+      openDialog({
+        title: t("files.extract_title", { name: e.name }),
+        body: h(
+          "form",
+          { onsubmit: (ev) => ev.preventDefault() },
+          field("fx-dest", t("files.extract_to", { share }), input, t("files.extract_help")),
+          replace.row,
+        ),
+        actions: [
+          {
+            label: t("files.extract"),
+            kind: "primary",
+            run: async () => {
+              const to = input.value.trim().replace(/^\/+|\/+$/g, "");
+              const started = await api.extract(share, { path: archivePath, to, replace: replace.input.checked });
+              track({ task: started.task, title: `${share}/${archivePath}`, done: (ok) => ok && (parentOf(to) === path ? refresh([to.split("/").pop()]) : refresh()) });
+            },
+          },
+        ],
+      });
+      input.setSelectionRange(input.value.length - stem.length, input.value.length);
     },
     async copyNetworkPath() {
       const list = selected();
@@ -577,7 +641,10 @@ function folderView(data, reload) {
       if (e.kind === "file" && kindOf(e) !== "text") items.push({ label: t("files.edit_text"), iconName: "filetext", onClick: () => actions.edit(e) });
       if (showable(e)) items.push({ label: t("files.open_browser"), iconName: "external", onClick: () => actions.browser(e) });
     }
-    items.push({ label: t("files.download"), iconName: "download", onClick: actions.download }, { separator: true });
+    items.push({ label: t("files.download"), iconName: "download", onClick: actions.download });
+    if (n === 1 && e.kind === "file" && archiveStem(e.name)) items.push({ label: t("files.extract_dots"), iconName: "folder", disabled: !canWrite, reason: readOnly, onClick: () => actions.extract(e) });
+    items.push({ label: t("files.compress_dots"), iconName: "archive", disabled: !canWrite, reason: readOnly, onClick: actions.compress });
+    items.push({ separator: true });
     items.push({ label: t("files.cut"), iconName: "cut", disabled: !canWrite, reason: readOnly, onClick: actions.cut });
     items.push({ label: t("files.copy"), iconName: "copy", onClick: actions.copy });
     if (n === 1 && e.kind === "dir" && clip) items.push({ label: t("files.paste_into"), iconName: "paste", disabled: !canWrite, reason: readOnly, onClick: () => actions.paste(pathOf(e)) });
@@ -916,6 +983,12 @@ function folderView(data, reload) {
 
   drawCommands();
   return h("div", { class: "page explorer" }, addressBar, cmdbar, listBox, status);
+}
+
+/** The name of an archive without its end, or "" when it is not one that can be opened. */
+function archiveStem(name) {
+  const m = /^(.+?)\.(tar\.gz|tar\.bz2|tar\.xz|tar\.zst|tgz|tbz2|txz|tzst|zip|7z|rar|tar)$/i.exec(name);
+  return m ? m[1] : "";
 }
 
 function sep() {

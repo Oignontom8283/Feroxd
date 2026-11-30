@@ -587,3 +587,5 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .tr-bar i.done { background: var(--ok); }
 .tr-bar i.failed, .tr-bar i.cancelled { background: var(--bad); }
 .tr-line.bad { color: var(--bad); }
+.fx-fmts { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.fx-fmt { display: grid; grid-template-columns: auto 70px 1fr; align-items: center; gap: 8px; }

@@ -5,7 +5,7 @@
 
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
-import { ApiError } from "../api.js";
+import { ApiError, api } from "../api.js";
 import * as fmt from "../format.js";
 import { openFloating } from "../components.js";
 
@@ -153,6 +153,35 @@ export function upload(items) {
   pump();
 }
 
+/**
+ * Follows a task of the server (an archive being made or opened) in the same window: its progress, a button to stop
+ * it. `done(ok)` is called at the end.
+ */
+export function track({ task, title, done }) {
+  const job = { op: true, task, path: title, share: "", file: { size: 100 }, state: "sending", sent: 0, received: 0, speed: 0, error: "", done };
+  jobs.push(job);
+  show();
+  const poll = async () => {
+    try {
+      const st = await api.myTask(task);
+      if (st.progress !== null && st.progress !== undefined) job.sent = st.progress;
+      if (st.state === "running") {
+        setTimeout(poll, 600);
+      } else {
+        job.state = st.state === "succeeded" ? "done" : job.state === "cancelled" ? "cancelled" : "failed";
+        job.error = st.detail || "";
+        if (job.state === "done") job.sent = 100;
+        if (done) done(job.state === "done");
+      }
+    } catch (e) {
+      job.state = "failed";
+      job.error = e.message;
+    }
+    queueDraw();
+  };
+  poll();
+}
+
 /** Whether something is being sent (the page asks before it is left). */
 export function busy() {
   return jobs.some((j) => j.state === "sending" || j.state === "waiting");
@@ -165,6 +194,11 @@ window.addEventListener("beforeunload", (e) => {
 function cancel(job) {
   const was = job.state;
   job.state = "cancelled";
+  if (job.op) {
+    api.cancelMyTask(job.task).catch(() => {});
+    queueDraw();
+    return;
+  }
   if (job.xhr) job.xhr.abort();
   if (job.id && was !== "done") call("DELETE", `${base(job)}/${job.id}`).catch(() => {});
   queueDraw();
@@ -211,7 +245,7 @@ function timeLeft(job) {
 
 function draw() {
   if (!win || !win.win.isConnected) return;
-  const active = jobs.filter((j) => j.state === "sending" || j.state === "waiting");
+  const active = jobs.filter((j) => !j.op && (j.state === "sending" || j.state === "waiting"));
   const total = active.reduce((s, j) => s + j.file.size, 0);
   const sent = active.reduce((s, j) => s + j.sent, 0);
   summaryEl.textContent = active.length ? t("tr.summary", { n: active.length, sent: fmt.size(sent), total: fmt.size(total) }) : t("tr.idle");
@@ -221,13 +255,15 @@ function draw() {
       const fill = h("i", { class: job.state });
       fill.style.width = `${Math.round(ratio * 100)}%`;
       const line =
-        job.state === "sending"
+        job.op && job.state === "sending"
+          ? `${job.sent} %`
+          : job.state === "sending"
           ? `${fmt.size(job.sent)} / ${fmt.size(job.file.size)}${job.speed ? ` · ${fmt.size(job.speed)}/s · ${timeLeft(job)}` : ""}`
           : job.state === "failed"
             ? job.error
-            : t(`tr.state.${job.state}`);
+            : t(job.op && job.state === "done" ? "tr.state.finished" : `tr.state.${job.state}`);
       const actions = [];
-      if (job.state === "failed") {
+      if (job.state === "failed" && !job.op) {
         const b = h("button", { type: "button", class: "btn fx-btn icon-only", title: t("tr.retry"), "aria-label": t("tr.retry") }, icon("refresh"));
         b.addEventListener("click", () => retry(job));
         actions.push(b);
@@ -240,7 +276,7 @@ function draw() {
       return h(
         "div",
         { class: `tr-item ${job.state}` },
-        h("div", { class: "tr-head" }, h("span", { class: "tr-name", title: `${job.share}/${job.path}` }, job.path.split("/").pop()), h("span", { class: "tr-actions" }, actions)),
+        h("div", { class: "tr-head" }, h("span", { class: "tr-name", title: job.op ? job.path : `${job.share}/${job.path}` }, job.op ? job.path : job.path.split("/").pop()), h("span", { class: "tr-actions" }, actions)),
         h("span", { class: "tr-bar" }, fill),
         h("span", { class: `tr-line small${job.state === "failed" ? " bad" : " muted"}` }, line),
       );
