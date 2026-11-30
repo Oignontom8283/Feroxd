@@ -30,6 +30,7 @@ does not start on a file it only half understands.
 | Setting | Default | Meaning |
 |---|---|---|
 | `bind` | `"0.0.0.0:8080"` | Address and port of the web interface. Use `"127.0.0.1:8080"` to reach it only from the machine itself. |
+| `admin_enabled` | `true` | The account `admin` of this file can log in. Set to `false` when the administrator is removed from the interface; set it back to `true` by hand. |
 | `web` | `true` | Serve the web interface. `false`: no web page at all; the service only keeps the configuration and everything is done with the [command line](command-line.md). |
 | `auth` | `"password"` | `"password"`: one administrator password. `"none"`: no login at all, for a machine that nobody else can reach. |
 | `password` | none | The administrator password, written in clear. It must follow `password_min_length` and `password_max_length`. |
