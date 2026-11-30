@@ -10,6 +10,14 @@ import { accessTags } from "../access-tags.js";
 import { can } from "../perm.js";
 
 let selectedName = null;
+/** A share to show at once, asked from elsewhere (the explorer's "Edit the share"): selected and lit up. */
+let flashName = null;
+
+/** Shows this share when the page opens next: selected, scrolled to and briefly lit up. */
+export function focusShare(name) {
+  selectedName = name;
+  flashName = name;
+}
 
 /** The services a share can have, in the order they are shown. */
 const SERVICES = [{ id: "smb", label: "SMB", icon: "smb" }];
@@ -94,7 +102,6 @@ function shareDialog(data, share, reload) {
   const guest = checkbox("f-guest", t("shares.f.guest"), share ? share.guest : false);
   const recycle = checkbox("f-recycle", t("shares.f.recycle"), share ? share.recycle !== false : true);
   const prepare = isNew ? checkbox("f-prepare", t("shares.f.prepare"), true) : null;
-  if (prepare) prepare.row.querySelector(".fcontrol").append(h("p", { class: "help" }, t("shares.f.prepare_help")));
   const confirm = cautious ? checkbox("f-confirm", t("shares.f.confirm"), false) : null;
 
   const body = h(
@@ -102,7 +109,7 @@ function shareDialog(data, share, reload) {
     { onsubmit: (e) => e.preventDefault() },
     h("h4", { class: "form-h" }, t("shares.f.common")),
     field("f-name", t("shares.f.name"), name, t("shares.f.name_help")),
-    field("f-path", t("shares.f.path"), h("span", {}, path, list), t("shares.f.path_help")),
+    field("f-path", t("shares.f.path"), h("span", {}, path, list)),
     field("f-description", t("shares.f.description"), description),
     field("f-access", t("shares.f.access"), access.node, t("shares.f.access_help")),
     prepare ? prepare.row : null,
@@ -216,6 +223,8 @@ export function render(data, { reload }) {
   if (!shares.some((s) => s.name === selectedName)) selectedName = null;
   const selected = shares.find((s) => s.name === selectedName) || null;
   const cautious = status.support === "cautious";
+  const flash = flashName;
+  flashName = null;
 
   const add = button(t("app.add"), { iconName: "plus", disabled: !manage, onClick: () => shareDialog(data, null, reload) });
   const edit = button(t("shares.edit"), { iconName: "gear", disabled: !(manage && selected), onClick: () => shareDialog(data, selected, reload) });
@@ -238,15 +247,28 @@ export function render(data, { reload }) {
       shares,
       {
         empty: t("shares.none"),
+        label: t("shares.title"),
         onSelect: (s) => {
           selectedName = s.name;
           reload();
         },
         isSelected: (s) => s.name === selectedName,
+        rowClass: (s) => (s.name === flash ? "flash" : ""),
+        menu: (s) => [
+          { label: t("shares.edit"), iconName: "gear", disabled: !manage, reason: t("app.not_allowed"), onClick: () => shareDialog(data, s, reload) },
+          { label: t("shares.open_files"), iconName: "folder", onClick: () => (location.hash = `#/files/${encodeURIComponent(s.name)}`) },
+          { label: t("shares.prepare_folder"), iconName: "folder", disabled: !manage || prepared.has(s.name), reason: manage ? t("shares.prepared_already") : t("app.not_allowed"), onClick: () => prepareFolderDialog(s, reload) },
+          { separator: true },
+          { label: t("app.remove"), iconName: "trash", danger: true, disabled: !manage, reason: t("app.not_allowed"), onClick: () => removeDialog(s, cautious, reload) },
+        ],
+        emptyMenu: () => [
+          { label: t("app.add"), iconName: "plus", disabled: !manage, reason: t("app.not_allowed"), onClick: () => shareDialog(data, null, reload) },
+          { label: t("app.reload"), iconName: "refresh", onClick: reload },
+        ],
       },
     ),
   );
-  root.append(h("p", { class: "muted small pad" }, t("shares.file", { file: samba.file })));
+  if (flash) requestAnimationFrame(() => root.querySelector("tr.flash")?.scrollIntoView({ block: "nearest" }));
 
   if (samba.error) root.append(notice("error", "", t("shares.unreadable", { error: samba.error })));
   const foreign = samba.foreign || [];
@@ -254,7 +276,6 @@ export function render(data, { reload }) {
     root.append(
       panel(
         t("shares.foreign"),
-        h("p", { class: "muted small panel-text" }, t("shares.foreign_help", { config: status.config_file })),
         grid(
           [
             { title: t("shares.name"), cell: (s) => h("span", { class: "strong" }, icon("lock"), s.name) },

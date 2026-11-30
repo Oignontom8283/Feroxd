@@ -9,11 +9,16 @@
 
 import { h } from "../dom.js";
 import { setFileIcon } from "../icons.js";
-import { rowsBetween, tilesInRect, selectionOf, clickSelection, typeAhead, COLUMNS } from "./model.js";
+import { rowsInRect, tilesInRect, selectionOf, clickSelection, typeAhead, COLUMNS } from "./model.js";
 
 const OVERSCAN = 8;
+/** The pictures the server could not give, not asked again while the page lives. */
+const noThumb = new Set();
 const DRAG_START = 5; // pixels the mouse moves before a press becomes a drag
 const AUTOSCROLL_ZONE = 28;
+// the margin of a tile that is empty space: a press there starts the rectangle, the rectangle there touches nothing
+const TILE_GAP_X = 3;
+const TILE_GAP_Y = 2;
 // selectors kept in names (a call like closest("…") would be taken for a text to translate by the tests)
 const HEAD_CELL = ".fxd-hcell";
 const RESIZE = ".fxd-resize";
@@ -21,6 +26,7 @@ const CELL = ".fxd-cell";
 
 /** The tiles of the grid views: their size, the size of their icon. */
 const TILES = {
+  tiles: { w: 280, h: 66, icon: 48 },
   list: { w: 240, h: 28, icon: 16 },
   "icons-small": { w: 240, h: 28, icon: 16 },
   "icons-medium": { w: 108, h: 100, icon: 48 },
@@ -28,8 +34,9 @@ const TILES = {
 };
 
 /**
- * options: mode (details, list, icons-medium, icons-large), thumb(entry) (an image to show instead of the icon in
- * the large views, or null), entries, columns [{id, width}], sort, desc, compact, cellText(entry, id), cellTitle?(entry, id),
+ * options: mode (details, tiles, list, icons-small, icons-medium, icons-large), thumb(entry) (a small picture to show
+ * instead of the icon in the views of big icons, or null; the icon comes back if it cannot be had), tileLines(entry)
+ * (the lines under the name in the tiles view: texts or elements), entries, columns [{id, width}], sort, desc, compact, cellText(entry, id), cellTitle?(entry, id),
  * isCut(entry), title(id), emptyText, onOpen(index), onContext(event, index|null), onSelect(selection),
  * onSort(id), onColumns(columns), onColumnMenu(event), onDragItems(event, names) (a drag of selected items begins),
  * onKey(event) (keys the view does not use; return true when used).
@@ -75,7 +82,7 @@ export function fileView(options) {
     const cols = perRow();
     return { x: (i % cols) * grid.w, y: Math.floor(i / cols) * grid.h };
   };
-  const alignOf = (id) => (COLUMNS.find((c) => c.id === id) || {}).align || (id === "size" ? "right" : "left");
+  const alignOf = (id) => (COLUMNS.find((c) => c.id === id) || {}).align || (["size", "total", "free"].includes(id) ? "right" : "left");
 
   function drawHead() {
     head.replaceChildren(
@@ -100,6 +107,14 @@ export function fileView(options) {
   function makeRow() {
     const size = grid ? grid.icon : 16;
     const icon = h("img", { class: "ficon", width: String(size), height: String(size), alt: "", draggable: "false" });
+    // a file without a picture (damaged, too big, no tool): its icon, and the picture is not asked again
+    icon.addEventListener("error", () => {
+      if (!icon.classList.contains("thumb")) return;
+      noThumb.add(icon.getAttribute("src"));
+      icon.classList.remove("thumb");
+      const entry = entries[row._index];
+      if (entry) setFileIcon(icon, entry.name, entry.kind);
+    });
     const name = h("span", { class: "fxd-name" });
     const row = h("div", { class: grid ? "fxd-tile" : "fxd-row", role: grid ? "option" : "row" });
     row._icon = icon;
@@ -117,7 +132,7 @@ export function fileView(options) {
     row.setAttribute("aria-rowindex", String(index + 1));
     if (grid) {
       const thumb = grid.icon >= 48 && o.thumb ? o.thumb(entry) : null;
-      if (thumb) {
+      if (thumb && !noThumb.has(thumb)) {
         row._icon.classList.add("thumb");
         row._icon.setAttribute("loading", "lazy");
         row._icon.setAttribute("src", thumb);
@@ -126,7 +141,12 @@ export function fileView(options) {
         setFileIcon(row._icon, entry.name, entry.kind);
       }
       row._name.textContent = o.cellText(entry, "name");
-      row.replaceChildren(row._icon, row._name);
+      if (o.mode === "tiles") {
+        const lines = (o.tileLines ? o.tileLines(entry) : []).filter((l) => l !== null && l !== "");
+        row.replaceChildren(row._icon, h("span", { class: "fxd-lines" }, row._name, ...lines.map((l) => (typeof l === "string" ? h("span", { class: "fxd-line" }, l) : l))));
+      } else {
+        row.replaceChildren(row._icon, row._name);
+      }
       row.title = o.cellTitle ? o.cellTitle(entry) : "";
       return;
     }
@@ -220,7 +240,7 @@ export function fileView(options) {
       // the margin around a tile is empty space (the rectangle starts there)
       const inX = x - c * grid.w;
       const inY = y - Math.floor(y / grid.h) * grid.h;
-      if (x < 0 || y < 0 || c >= cols || inX < 3 || inX > grid.w - 3 || inY < 2 || inY > grid.h - 2) return -1;
+      if (x < 0 || y < 0 || c >= cols || inX < TILE_GAP_X || inX > grid.w - TILE_GAP_X || inY < TILE_GAP_Y || inY > grid.h - TILE_GAP_Y) return -1;
       const i = Math.floor(y / grid.h) * cols + c;
       return i < entries.length ? i : -1;
     }
@@ -319,16 +339,9 @@ export function fileView(options) {
     band.style.transform = `translate(${left}px, ${top}px)`;
     band.style.width = `${Math.abs(x - m.x0)}px`;
     band.style.height = `${Math.abs(y - m.y0)}px`;
-    // details: every row the rectangle crosses, whether it starts on the columns or in the empty part beside them;
-    // grid: every tile it touches
-    let covered;
-    if (grid) {
-      covered = tilesInRect({ left, top, right: left + Math.abs(x - m.x0), bottom: top + Math.abs(y - m.y0) }, grid.w, grid.h, perRow(), entries.length);
-    } else {
-      const range = rowsBetween(m.y0, y, rowHeight, entries.length);
-      covered = [];
-      if (range) for (let i = range[0]; i <= range[1]; i += 1) covered.push(i);
-    }
+    // only what the rectangle really touches: the rows as wide as their columns, the tiles less their margin
+    const rect = { left, top, right: left + Math.abs(x - m.x0), bottom: top + Math.abs(y - m.y0) };
+    const covered = grid ? tilesInRect(rect, grid.w, grid.h, perRow(), entries.length, TILE_GAP_X, TILE_GAP_Y) : rowsInRect(rect, rowHeight, entries.length, totalWidth);
     const key = covered.length ? `${covered[0]}:${covered[covered.length - 1]}:${covered.length}` : "";
     if (key !== m.key) {
       m.key = key;
@@ -549,7 +562,10 @@ export function fileView(options) {
     ctx.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
     let widest = ctx.measureText(o.title(id)).width + 24;
     const step = Math.max(1, Math.floor(entries.length / 5000));
-    for (let i = 0; i < entries.length; i += step) widest = Math.max(widest, ctx.measureText(String(o.cellText(entries[i], id))).width);
+    for (let i = 0; i < entries.length; i += step) {
+      const v = o.cellText(entries[i], id);
+      widest = Math.max(widest, ctx.measureText(typeof v === "string" ? v : (v && v.textContent) || "").width);
+    }
     const extra = id === "name" ? 16 + 8 + 24 : 24;
     const min = (COLUMNS.find((c) => c.id === id) || { min: 40 }).min;
     return Math.max(min, Math.min(1200, Math.ceil(widest + extra)));

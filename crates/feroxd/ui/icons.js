@@ -59,9 +59,14 @@ export function fileIcon(name, kind, size = 16, open = false) {
   return img;
 }
 
-/** Changes the icon an image shows (the list reuses its rows). */
+/** A share, drawn as a drive (on its own 32-pixel grid, so that it stays sharp). */
+const DRIVE = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect x="3" y="11" width="26" height="13" rx="2" fill="#8a96a3"/><rect x="3" y="11" width="26" height="5" rx="2" fill="#b5bfca"/><rect x="5" y="19" width="16" height="2" fill="#6b7682"/><rect x="24" y="19" width="3" height="2" fill="#3fbf5f"/></svg>',
+)}`;
+
+/** Changes the icon an image shows (the list reuses its rows). `kind`: file, dir, link, or share (a drive). */
 export function setFileIcon(img, name, kind, open = false) {
-  const url = bundle ? urlOf(iconName(bundle, name, kind, open)) : "";
+  const url = kind === "share" ? DRIVE : bundle ? urlOf(iconName(bundle, name, kind, open)) : "";
   if (img.getAttribute("src") !== url) {
     if (url) img.setAttribute("src", url);
     else img.removeAttribute("src");

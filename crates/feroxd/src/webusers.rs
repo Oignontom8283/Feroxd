@@ -54,6 +54,13 @@ pub struct ExplorerPrefs {
     /// The preview pane is open.
     #[serde(default)]
     pub preview: bool,
+    /// The view of "This NAS", the list of the shares.
+    #[serde(default = "default_drives_view")]
+    pub drives_view: String,
+}
+
+fn default_drives_view() -> String {
+    "tiles".to_owned()
 }
 
 /// A column of the details view of the explorer, and its width in pixels.
@@ -65,8 +72,9 @@ pub struct ExplorerColumn {
 }
 
 /// The views and the columns the explorer knows (see ui/explorer/model.js).
-pub const EXPLORER_VIEWS: [&str; 5] = [
+pub const EXPLORER_VIEWS: [&str; 6] = [
     "details",
+    "tiles",
     "list",
     "icons-small",
     "icons-medium",
@@ -82,6 +90,12 @@ impl ExplorerPrefs {
     pub fn check(&self) -> Result<(), String> {
         if !EXPLORER_VIEWS.contains(&self.view.as_str()) {
             return Err(format!("{:?} is not a view of the explorer", self.view));
+        }
+        if !EXPLORER_VIEWS.contains(&self.drives_view.as_str()) {
+            return Err(format!(
+                "{:?} is not a view of the explorer",
+                self.drives_view
+            ));
         }
         if !EXPLORER_COLUMNS.contains(&self.sort.as_str()) {
             return Err(format!("{:?} is not a column of the explorer", self.sort));
@@ -415,6 +429,7 @@ impl WebUsers {
             t["extensions"] = value(p.extensions);
             t["compact"] = value(p.compact);
             t["preview"] = value(p.preview);
+            t["drives_view"] = value(p.drives_view.as_str());
             let mut columns = Array::new();
             for c in &p.columns {
                 let mut column = InlineTable::new();
@@ -682,6 +697,7 @@ mod tests {
             extensions: true,
             compact: false,
             preview: true,
+            drives_view: "details".to_owned(),
         };
         s.set_home_widgets("anna", &["uptime".to_owned()]).unwrap();
         s.set_explorer_prefs("anna", &p).unwrap();

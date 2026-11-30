@@ -23,6 +23,7 @@ mod services;
 mod shares;
 mod storage;
 mod tar;
+mod thumbs;
 mod ui;
 mod updates;
 mod uploads;

@@ -278,6 +278,9 @@ async function logout() {
 }
 
 /** The page the address asks for: its exact name, or a page that keeps more after its name (the explorer). */
+/** Where the menu of the browser stays (selectors kept in a name: a call like closest("…") looks like a text). */
+const BROWSER_MENU_PLACES = "input, textarea, select, [contenteditable], a[href], pre, code";
+
 function routeKey(path) {
   if (ROUTES[path]) return path;
   return Object.keys(ROUTES).find((key) => ROUTES[key].prefix && path.startsWith(`${key}/`)) || null;
@@ -313,6 +316,13 @@ function showApp() {
     ),
   );
   const view = h("main", { class: "view", id: "page", tabindex: "-1" });
+  // a right click on the page opens the menu of what was clicked (rows, the explorer, the disks), or nothing: the menu
+  // of the browser only where it is useful (a field, a link, a selected text)
+  view.addEventListener("contextmenu", (e) => {
+    if (e.defaultPrevented) return;
+    if (e.target.closest(BROWSER_MENU_PLACES) || String(window.getSelection() || "").trim()) return;
+    e.preventDefault();
+  });
   const showLog = can("logs.view");
   const log = h("section", { class: "log", id: "log", "aria-label": t("panel.tasks") });
   const shell = h("div", { class: `shell${showLog ? "" : " no-log"}` }, top, nav, view, showLog ? log : null);

@@ -3,6 +3,7 @@
 
 import { h, icon, clear, movable } from "./dom.js";
 import { t } from "./i18n.js";
+import { openMenu } from "./contextmenu.js";
 
 /**
  * A button of the top bar that opens a short list below it (the account, the language, the power menu).
@@ -119,37 +120,61 @@ export function progress(ratio, text) {
 
 /**
  * A grid. `columns`: [{title, cell: (row) => content, class?}]. `rows`: any objects. With `onSelect`, a row can be
- * selected by click or keyboard; `isSelected(row)` says which one is. Returns the table element.
+ * selected by click or keyboard; `isSelected(row)` says which one is. `menu(row)`: the right-click menu of a row (the
+ * row is selected first; the Menu key or Shift+F10 opens it too); `emptyMenu()`: the one of the empty part of the
+ * grid. Returns the element that holds the table.
  */
-export function grid(columns, rows, { onSelect, isSelected, rowClass, empty } = {}) {
+export function grid(columns, rows, { onSelect, isSelected, rowClass, empty, menu, emptyMenu, label = "" } = {}) {
   const head = h("tr", {}, columns.map((c) => h("th", { scope: "col", class: c.class || "" }, c.title)));
   const body = h("tbody", {});
   if (!rows.length && empty) {
     body.append(h("tr", {}, h("td", { colspan: String(columns.length), class: "empty" }, empty)));
   }
+  const openRowMenu = (row, x, y, restore) => {
+    if (onSelect && !(isSelected && isSelected(row))) onSelect(row);
+    openMenu({ x, y, items: menu(row), restore, label });
+  };
   for (const row of rows) {
     const selected = isSelected ? isSelected(row) : false;
     const tr = h(
       "tr",
       {
         class: [rowClass ? rowClass(row) : "", selected ? "selected" : ""].filter(Boolean).join(" "),
-        tabindex: onSelect ? "0" : null,
+        tabindex: onSelect || menu ? "0" : null,
         "aria-selected": onSelect ? String(selected) : null,
       },
       columns.map((c) => h("td", { class: c.class || "" }, c.cell(row))),
     );
     if (onSelect) {
       tr.addEventListener("click", () => onSelect(row));
-      tr.addEventListener("keydown", (e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onSelect(row);
-        }
+    }
+    tr.addEventListener("keydown", (e) => {
+      if (onSelect && (e.key === "Enter" || e.key === " ")) {
+        e.preventDefault();
+        onSelect(row);
+      } else if (menu && (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey))) {
+        e.preventDefault();
+        const r = tr.getBoundingClientRect();
+        openRowMenu(row, r.left + 16, r.bottom - 4, null);
+      }
+    });
+    if (menu) {
+      tr.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        openRowMenu(row, e.clientX, e.clientY, null);
       });
     }
     body.append(tr);
   }
-  return h("div", { class: "grid-wrap" }, h("table", { class: "grid" }, h("thead", {}, head), body));
+  const wrap = h("div", { class: "grid-wrap" }, h("table", { class: "grid" }, h("thead", {}, head), body));
+  if (emptyMenu) {
+    wrap.addEventListener("contextmenu", (e) => {
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      openMenu({ x: e.clientX, y: e.clientY, items: emptyMenu(), label });
+    });
+  }
+  return wrap;
 }
 
 /** A form row: label at the left, control at the right, help below. */

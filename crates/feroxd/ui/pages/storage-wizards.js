@@ -116,7 +116,6 @@ async function partitionAt(disk, start) {
 
 function roomWizard(block, ctx, mode) {
   const { summary, volumes } = ctx;
-  const disk = diskNamed(summary, block.disk);
   const region = block.region;
   const maxMib = Math.floor(region.size_sectors / MIB);
   const taken = new Set(volumes.map((v) => v.name));
@@ -124,7 +123,6 @@ function roomWizard(block, ctx, mode) {
   const name = h("input", { id: "wiz-name", type: "text", maxlength: "16", value: unusedName("data", taken), autocomplete: "off" });
   const label = h("input", { id: "wiz-label", type: "text", maxlength: "16", autocomplete: "off" });
   const feroxd = mode === "feroxd";
-  const others = disk.partitions.map((p) => p.name).join(", ");
   const steps = stepList([
     t("wiz.step.partition", { disk: block.disk }),
     t("wiz.step.format"),
@@ -139,7 +137,6 @@ function roomWizard(block, ctx, mode) {
     body: h(
       "form",
       { onsubmit: (e) => e.preventDefault() },
-      notice("info", "", t("wiz.untouched", { disk: block.disk, parts: others })),
       field("wiz-size", t("wiz.size"), size, t("wiz.size_help", { max: maxMib, total: fmt.size(region.size_sectors * SECTOR) })),
       feroxd ? field("wiz-name", t("wiz.volume_name"), name, t("wiz.volume_name_help")) : field("wiz-label", t("storage.label"), label, t("storage.label_help")),
       h("h4", { class: "wiz-h" }, t("wiz.will_do")),
@@ -269,7 +266,6 @@ function raidWizard(ctx) {
     body: h(
       "form",
       { onsubmit: (e) => e.preventDefault() },
-      notice("info", "", t("wiz.raid_info")),
       field("wiz-level", t("raid.level"), level),
       h("div", { class: "frow" }, h("span", {}, t("raid.members")), h("div", { class: "fcontrol access-list" }, boxes.length ? boxes.map((b) => b.row) : h("span", { class: "muted" }, t("storage.no_free")))),
       field("wiz-size", t("wiz.member_size"), size, t("wiz.member_size_help")),

@@ -18,6 +18,7 @@ use std::time::Duration;
 #[serde(rename_all = "lowercase")]
 pub enum Format {
     Zip,
+    Tar,
     #[serde(rename = "tar.gz")]
     TarGz,
     #[serde(rename = "7z")]
@@ -30,6 +31,7 @@ impl Format {
     pub fn extension(self) -> &'static str {
         match self {
             Self::Zip => ".zip",
+            Self::Tar => ".tar",
             Self::TarGz => ".tar.gz",
             Self::SevenZip => ".7z",
         }
@@ -45,6 +47,7 @@ impl Format {
                 "--options",
                 "zip:compression=deflate,zip:compression-level=6",
             ],
+            Self::Tar => vec!["--format", "pax"],
             Self::TarGz => vec![
                 "--format",
                 "pax",
@@ -404,6 +407,14 @@ mod tests {
         let dash = c.iter().position(|a| a == "--").unwrap();
         assert_eq!(&c[dash + 1..], ["-rf", "a b"]);
         assert!(c.contains(&"zip".to_owned()));
+        let tar = create_args(
+            Format::Tar,
+            Path::new("/s/.o"),
+            Path::new("/s"),
+            &["a".to_owned()],
+        );
+        assert!(tar.contains(&"pax".to_owned()) && !tar.iter().any(|a| a.contains("gzip")));
+        assert_eq!(Format::Tar.extension(), ".tar");
         let x = extract_args(Path::new("/s/a.zip"), Path::new("/s/a"), false);
         for must in ["--no-same-owner", "--no-same-permissions", "-k"] {
             assert!(x.contains(&must.to_owned()), "{must}");

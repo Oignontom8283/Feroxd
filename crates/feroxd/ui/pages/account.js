@@ -3,7 +3,7 @@
 import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { panel, properties, field, button, toast, pageBar, notice } from "../components.js";
+import { panel, properties, field, button, toast, pageBar } from "../components.js";
 import { passwordLimits, permissionCatalog } from "../perm.js";
 
 export async function load() {
@@ -84,6 +84,5 @@ export function render({ me, health }) {
       h("div", { class: "col" }, health.auth === "none" ? panel(t("account.password"), h("p", { class: "muted" }, t("account.password.none"))) : passwordPanel()),
     ),
   );
-  if (!me.admin && !me.permissions.length) root.append(notice("info", "", t("account.nothing_else")));
   return root;
 }

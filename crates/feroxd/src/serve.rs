@@ -199,6 +199,7 @@ pub fn run(config_path: &Path) -> ExitCode {
                 let _ = tokio::task::spawn_blocking(move || {
                     crate::api::files::sweep_uploads(&shared);
                     crate::api::files::purge_bins(&shared);
+                    crate::api::files::sweep_thumbs(&shared);
                 })
                 .await;
                 tokio::time::sleep(Duration::from_secs(3600)).await;

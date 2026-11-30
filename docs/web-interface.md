@@ -25,6 +25,10 @@ the window (or with the arrow at its right), and comes back when it is dragged u
 
 Every window (confirmations, assistants, properties, the login window) can be moved by dragging its title bar.
 
+A right click on a row of a table (shares, users, groups…) opens the menu of what can be done to it (the Menu key or
+Shift+F10 too); on the empty part of a table, what can be added. Elsewhere on a page, a right click opens nothing,
+except on fields, links and selected text, where the menu of the browser stays.
+
 The navigation column, the panel of tasks and logs, and (on the Disks page) the table of volumes are resized by dragging the
 thin handle on their edge with the mouse or a finger, or with the arrow keys when the handle has the focus; a double
 click (or the Home key) gives back the usual size. The sizes are remembered by the browser.

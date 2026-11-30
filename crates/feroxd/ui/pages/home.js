@@ -100,7 +100,6 @@ export function render(data, { reload }) {
   if (data.summary && data.summary.warnings.length) {
     root.append(notice("warn", t("dash.warnings"), h("ul", {}, data.summary.warnings.map((x) => h("li", {}, x)))));
   }
-  if (editing) root.append(h("p", { class: "muted small" }, t("home.editing_help")));
   const box = h("div", { class: "widgets" });
   root.append(box);
 

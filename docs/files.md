@@ -6,7 +6,10 @@ from anywhere, without mounting a network drive. It needs the permission `files.
 ## Where you are
 
 The page opens on **This NAS**: the shares open to you, each as a drive with a bar of how full its disk is (red past
-90 %). A share you may only read is marked *reading only*. Double-click a share to open it.
+90 %). It is a place of the explorer like any folder: the same views (tiles by default, or details with the total size,
+the free space and the description of each share), the same selection and the same menus. Double-click a share to open
+it; its right-click menu also copies its network path, shows its properties and, for the people who manage the
+shares, opens it in the **Shares** page (**Edit the share**).
 
 Who may open which share, and with which right, is what [`shares.toml`](shares.md) says, the same as for Samba: a user
 listed with `r` (directly, through a group, or through `*`) reads, a user listed with `rw` also writes. An account
@@ -18,7 +21,8 @@ browser and of the mouse, Alt+← and Alt+→, move through the folders you open
 address can be kept as a bookmark.
 
 - The **address bar** shows the folder: click a part of it to go there; the **›** after a part lists the folders in
-  it; click the empty part of the bar to type a path (`Docs/Invoices/2025`, Enter).
+  it. Click the empty part of the bar to type an address: `/Docs/Invoices/2025` (`/` alone is This NAS). A network
+  path (`\\NAS\Docs\Invoices`, `smb://NAS/Docs/Invoices`) or an address of the page can be pasted too.
 - The arrows go back, forward and up one folder (Backspace and Alt+↑ too).
 
 ## The views
@@ -28,7 +32,11 @@ address can be kept as a bookmark.
 - **Details**: columns. Drag the edge of a column title to resize it (double-click the edge: as wide as its
   content), drag a title to move the column, click it to sort (again: reverse order). Right-click the titles to
   choose the columns (name, date modified, type, size, extension).
-- **Small icons**, **medium icons**, **large icons**: tiles; images show what they are in the medium and large ones.
+- **Tiles**: an icon with the type and the size under the name.
+- **List**, **small icons**, **medium icons**, **large icons**. In the tiles, medium and large icons, images (JPEG,
+  PNG, GIF, WebP, BMP) and PDF files show a small picture of what they hold, made by the NAS the first time and kept
+  (`/var/lib/feroxd/thumbs`, pictures not shown for 30 days are removed). PDF files need the tool **PDF previews
+  (poppler)** in Settings, Services (the Debian package `poppler-utils`).
 - **Preview pane** (Alt+P): what the selected file holds (an image, the beginning of a text, a PDF, a player).
 - Hidden items (whose name starts with a dot), file name extensions, compact rows.
 
@@ -110,11 +118,15 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
 
 ## Archives
 
-- **Compress to…** makes an archive of the selection beside it: **ZIP** (opened by every system), **TAR.GZ** or
-  **7Z** (smaller, slower to make).
+- **Compress to ›** in the right-click menu makes an archive of the selection beside it, as Windows 11 does:
+  **ZIP file** (opened by every system), **7z file** (smaller, slower to make), **TAR file** or **TAR.GZ file**. It is
+  named after the item clicked; once made, its name can be typed in place.
 - **Extract…** (or a double click on an archive) takes out what a `.zip`, `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`,
-  `.tar.zst`, `.7z` or `.rar` holds. The window proposes a folder named as the archive, beside it: it is made if it does
-  not exist, and if it does, the content goes inside it. Files already there are kept unless you tick **Replace**.
+  `.tar.zst`, `.7z` or `.rar` holds. The window proposes a folder named as the archive, beside it
+  (`/Docs/Invoices/archive`): it is made if it does not exist, and if it does, the content goes inside it. **Browse…**
+  opens a window to choose another folder, in any share you may write: it is the explorer itself, showing only
+  folders, where folders can be made, renamed and deleted. Files already there are kept unless you tick **Replace**;
+  the folder opens when it is done, unless you untick it.
 - Both run on the NAS with your rights (an archive can do nothing you could not do), show their progress in the
   **Transfers and operations** window and can be cancelled. They stop by themselves if the disk is about to be full.
 - They need the archive tool, **Archives (libarchive)** in Settings, Services (the Debian package
@@ -133,4 +145,6 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
 | Backspace, Alt+↑ | Up one folder |
 | Alt+←, Alt+→ | Back, forward |
 | Alt+P | Preview pane |
+| Alt+Enter | Properties |
+| Ctrl+Shift+N | New folder |
 | F5 | Read the folder again |
