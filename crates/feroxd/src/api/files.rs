@@ -49,6 +49,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/files/{share}/size", get(size_of))
         .route("/api/files/{share}/compress", post(compress))
         .route("/api/files/{share}/extract", post(extract))
+        .route("/api/me/archive-tools", get(archive_tools))
         .route("/api/files/{share}/bin", get(bin_info).delete(empty_bin))
         .route("/api/files/{share}/paste", post(paste))
 }
@@ -1180,11 +1181,43 @@ struct CompressBody {
     level: crate::archives::Level,
     #[serde(default)]
     method: Option<crate::archives::Method>,
-    /// A ZIP locked with a password: how, and the password.
+    /// A ZIP or a 7z locked with a password: how, and the password.
     #[serde(default)]
     encryption: Option<crate::archives::Encryption>,
     #[serde(default)]
     password: Option<String>,
+    /// A 7z with a password: the names of the files are locked too.
+    #[serde(default)]
+    hide_names: bool,
+}
+
+/// A password typed in the explorer: 1 to 256 characters, no line breaks (it is given to the tools as a line).
+fn check_password(p: &str) -> Result<(), ApiError> {
+    if p.is_empty() || p.chars().count() > 256 || p.chars().any(char::is_control) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "a password of 1 to 256 characters, without line breaks",
+        ));
+    }
+    Ok(())
+}
+
+/// The tools of the archives that are installed (the explorer offers what they can do).
+#[derive(Serialize)]
+struct ArchiveTools {
+    archives: bool,
+    sevenzip: bool,
+}
+
+async fn archive_tools(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<ArchiveTools>, ApiError> {
+    who.require(&state, "files.browse")?;
+    Ok(Json(ArchiveTools {
+        archives: crate::archives::available(),
+        sevenzip: crate::archives::sevenzip().is_some(),
+    }))
 }
 
 fn free_name(share: &Share, dir: &str, wanted: &str, ext: &str) -> String {
@@ -1231,23 +1264,18 @@ async fn compress(
             level: b.level,
             method: b.method,
             encryption: b.encryption,
+            hide_names: b.hide_names,
         };
         crate::archives::options(settings)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
         let password = match (&b.encryption, &b.password) {
             (None, None) => None,
-            (Some(_), Some(p))
-                if !p.is_empty()
-                    && p.chars().count() <= 256
-                    && !p.chars().any(char::is_control) =>
-            {
+            (Some(_), Some(p)) => {
+                check_password(p)?;
                 Some(p.clone())
             }
-            (Some(_), _) => {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "a password of 1 to 256 characters, without line breaks",
-                ));
+            (Some(_), None) => {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, "type a password"));
             }
             (None, Some(_)) => {
                 return Err(ApiError::new(
@@ -1295,6 +1323,16 @@ async fn compress(
             dest.make_dirs(&out_dir, owner).map_err(file_error)?;
         }
         let target = free_name(&dest, &out_dir, &stem, b.format.extension());
+        let sevenzip = crate::archives::sevenzip();
+        // refused now rather than in the task: a 7z with a password without 7-Zip
+        crate::archives::create_job(
+            settings,
+            std::path::Path::new("/"),
+            std::path::Path::new("/"),
+            &[],
+            sevenzip.as_deref(),
+        )
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
         let id = crate::uploads::Uploads::new_id()
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let temp = crate::uploads::temp_path(&target, &id);
@@ -1308,16 +1346,17 @@ async fn compress(
         let target2 = target.clone();
         std::thread::spawn(move || {
             let report = TaskReport(task);
-            let result = crate::archives::create_args(
+            let result = crate::archives::create_job(
                 settings,
                 &crate::archives::real(&dest_def.path, &temp),
                 &crate::archives::real(&def.path, &dir),
                 &b.names,
+                sevenzip.as_deref(),
             )
-            .and_then(|args| {
+            .and_then(|job| {
                 crate::archives::run(
                     &ident,
-                    &args,
+                    &job,
                     password.as_deref(),
                     None,
                     expected,
@@ -1378,6 +1417,9 @@ struct ExtractBody {
     /// Replace the files already there (else they are kept, and the archive's are skipped).
     #[serde(default)]
     replace: bool,
+    /// The password of an archive locked with one (asked by the explorer when the task says it needs it).
+    #[serde(default)]
+    password: Option<String>,
 }
 
 /// Takes what an archive holds out into a folder, as a task the person follows.
@@ -1424,6 +1466,10 @@ async fn extract(
         if !to.is_empty() {
             dest.make_dirs(&to, owner).map_err(file_error)?;
         }
+        if let Some(p) = &b.password {
+            check_password(p)?;
+        }
+        let sevenzip = crate::archives::sevenzip();
         let ident = identity_of(&state, &who.user);
         let task = state
             .tasks
@@ -1436,20 +1482,32 @@ async fn extract(
             let report = TaskReport(task);
             let archive = crate::archives::real(&def.path, &b.path);
             let canonical = std::fs::canonicalize(&archive).unwrap_or(archive.clone());
-            let args = crate::archives::extract_args(
+            let job = crate::archives::extract_job(
                 &archive,
                 &crate::archives::real(&dest_def.path, &to2),
                 b.replace,
+                sevenzip.as_deref(),
             );
-            match crate::archives::run(
-                &ident,
-                &args,
-                None,
-                Some((&canonical, size)),
-                0,
-                std::path::Path::new(&dest_def.path),
-                &report,
-            ) {
+            let password = b.password.as_deref().unwrap_or("");
+            let by_bsdtar = job.tool == crate::archives::Tool::Bsdtar;
+            let checked = if by_bsdtar {
+                crate::archives::check_zip_password(&ident, &archive, password)
+            } else {
+                Ok(())
+            };
+            // no password: an empty one, so that a locked archive ends at once, saying it needs one
+            let outcome = checked.and_then(|()| {
+                crate::archives::run(
+                    &ident,
+                    &job,
+                    Some(password),
+                    Some((&canonical, size)),
+                    0,
+                    std::path::Path::new(&dest_def.path),
+                    &report,
+                )
+            });
+            match outcome {
                 Ok(()) => {
                     dest.open_to_group(&to2);
                     st.journal.info(
@@ -1457,6 +1515,14 @@ async fn extract(
                         &format!("{user} opened {name}/{} into {to_name}/{to2}", b.path),
                     );
                     report.0.succeed();
+                }
+                // bsdtar cannot open a 7z locked with a password at all
+                Err(crate::archives::JobError::Password(_))
+                    if by_bsdtar && crate::archives::is_7z(&archive) =>
+                {
+                    report.0.fail(
+                        "this 7z is protected by a password: opening it needs the tool 7-Zip (Settings, Services)",
+                    );
                 }
                 Err(e) => report.0.fail(&e.to_string()),
             }

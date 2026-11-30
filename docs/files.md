@@ -154,15 +154,21 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
   - **Compression**: None (store, ZIP and 7z), Fastest, Fast, Normal, Maximum. The highest levels of 7z and TAR.XZ
     stay within what a NAS with little memory can do.
   - **Method** (7z): LZMA2, LZMA, PPMd (good on text), BZip2, Deflate.
-  - **Protect with a password** (ZIP): **AES-256** (strong; opened by 7-Zip, WinRAR, macOS and Linux, not by the
-    explorer of Windows) or **ZipCrypto** (weak, but the explorer of Windows opens it). The names of the files stay
-    readable without the password, as in every ZIP.
+  - **Protect with a password**:
+    - ZIP: **AES-256** (strong; opened by 7-Zip, WinRAR, macOS and Linux, **not by the explorer of Windows**, which
+      shows the files but fails to take them out) or **ZipCrypto** (weak, but the explorer of Windows opens it and asks
+      for the password). The names of the files stay readable without the password, as in every ZIP.
+    - 7z: AES-256, and **Encrypt the file names too** (nothing of the archive can be seen without the password). It
+      needs the tool **7-Zip** in Settings, Services (the Debian package `7zip`); without it the box is greyed.
 - **Extract…** (or a double click on an archive) takes out what a `.zip`, `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`,
   `.tar.zst`, `.7z` or `.rar` holds. The window proposes a folder named as the archive, beside it
   (`/Docs/Invoices/archive`): it is made if it does not exist, and if it does, the content goes inside it. **Browse…**
   opens a window to choose another folder, in any share you may write: it is the explorer itself, showing only
   folders, where folders can be made, renamed and deleted. Files already there are kept unless you tick **Replace**;
   the folder opens when it is done, unless you untick it.
+- An archive protected by a password brings the window back with a **Password** field ("This archive is protected
+  by a password", then "Wrong password" if it is not the right one). The password of a ZIP is tried before anything
+  is written: a wrong one leaves nothing behind. A 7z protected by a password needs the tool **7-Zip**.
 - Both run on the NAS with your rights (an archive can do nothing you could not do), show their progress in the
   **Transfers and operations** window and can be cancelled. They stop by themselves if the disk is about to be full.
 - They need the archive tool, **Archives (libarchive)** in Settings, Services (the Debian package

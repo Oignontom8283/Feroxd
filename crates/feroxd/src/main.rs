@@ -28,6 +28,7 @@ mod ui;
 mod updates;
 mod uploads;
 mod webusers;
+mod zipdir;
 
 use std::process::ExitCode;
 

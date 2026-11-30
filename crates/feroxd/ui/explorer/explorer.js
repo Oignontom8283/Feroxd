@@ -1482,12 +1482,16 @@ function compressWindow({ share, dir, names, base, title, shares, onDone }) {
   level.value = "normal";
   const method = select("fx-cmethod", METHODS);
   const encryption = select("fx-ccrypt", [
-    ["aes256", "AES-256"],
+    ["aes256", t("files.aes_zip")],
     ["zipcrypto", t("files.zipcrypto")],
   ]);
   const password = h("input", { id: "fx-cpass", type: "password", autocomplete: "new-password" });
   const again = h("input", { id: "fx-cpass2", type: "password", autocomplete: "new-password" });
   const lock = checkbox("fx-clock", t("files.compress_lock"), false);
+  const hideNames = checkbox("fx-chide", t("files.compress_hide_names"), true);
+  const lockNote = h("p", { class: "muted small fx-lock-note" }, t("files.need_7zip"));
+  // 7-Zip (an optional tool) locks a 7z: asked once the window is open
+  let sevenzip = false;
   const file = h("input", { id: "fx-cfile", type: "text", class: "fx-dest", autocomplete: "off", spellcheck: "false" });
   const browse = h("button", { type: "button", class: "btn" }, t("files.browse"));
   const go = h("button", { type: "button", class: "btn primary" }, t("files.compress"));
@@ -1499,7 +1503,8 @@ function compressWindow({ share, dir, names, base, title, shares, onDone }) {
 
   const levelRow = row("fx-clevel", t("files.compress_level"), level);
   const methodRow = row("fx-cmethod", t("files.compress_method"), method);
-  const lockRows = [lock.row, row("fx-ccrypt", t("files.compress_encryption"), encryption), row("fx-cpass", t("files.password"), password), row("fx-cpass2", t("files.password_again"), again)];
+  const cryptRow = row("fx-ccrypt", t("files.compress_encryption"), encryption);
+  const passRows = [row("fx-cpass", t("files.password"), password), row("fx-cpass2", t("files.password_again"), again)];
   // only what the format has
   const fit = () => {
     const f = format.value;
@@ -1508,8 +1513,17 @@ function compressWindow({ share, dir, names, base, title, shares, onDone }) {
     level.querySelector('option[value="store"]').hidden = tar;
     if (tar && level.value === "store") level.value = "normal";
     methodRow.hidden = f !== "7z" || level.value === "store";
-    lockRows[0].hidden = f !== "zip";
-    for (const r of lockRows.slice(1)) r.hidden = f !== "zip" || !lock.input.checked;
+    const lockable = f === "zip" || f === "7z";
+    const usable = f === "zip" || sevenzip;
+    lock.row.hidden = !lockable;
+    lock.input.disabled = !usable;
+    if (!usable) lock.input.checked = false;
+    lockNote.hidden = !(f === "7z" && !sevenzip);
+    const locked = lockable && lock.input.checked;
+    // a 7z is locked with AES-256 only
+    cryptRow.hidden = !locked || f !== "zip";
+    hideNames.row.hidden = !locked || f !== "7z";
+    for (const r of passRows) r.hidden = !locked;
   };
   let was = "zip";
   format.addEventListener("change", () => {
@@ -1540,11 +1554,18 @@ function compressWindow({ share, dir, names, base, title, shares, onDone }) {
       { class: "fx-extract" },
       h("label", { for: "fx-cfile" }, t("files.compress_file")),
       h("div", { class: "fx-dest-row" }, file, browse),
-      h("div", { class: "fx-form" }, row("fx-cformat", t("files.compress_format"), format), levelRow, methodRow, ...lockRows),
+      h("div", { class: "fx-form" }, row("fx-cformat", t("files.compress_format"), format), levelRow, methodRow, lock.row, lockNote, cryptRow, hideNames.row, ...passRows),
       error,
     ),
     footer: h("div", { class: "float-actions" }, go, cancel),
   });
+  api
+    .archiveTools()
+    .then((tools) => {
+      sevenzip = tools.sevenzip;
+      fit();
+    })
+    .catch(() => {});
   cancel.addEventListener("click", () => win.close());
   browse.addEventListener("click", async () => {
     const leaf = file.value.trim().split("/").pop();
@@ -1567,13 +1588,14 @@ function compressWindow({ share, dir, names, base, title, shares, onDone }) {
     if (!place || !place.share || !leaf) return fail(t("files.no_such_place", { path: file.value.trim() }));
     const end = endOf(format.value);
     const stem = leaf.toLowerCase().endsWith(end) && leaf.length > end.length ? leaf.slice(0, -end.length) : leaf;
-    const locked = format.value === "zip" && lock.input.checked;
+    const locked = (format.value === "zip" || format.value === "7z") && lock.input.checked;
     if (locked && !password.value) return fail(t("files.password_missing"));
     if (locked && password.value !== again.value) return fail(t("files.password_mismatch"));
     const body = { dir, names, format: format.value, name: stem, to_share: place.share, to_dir: parentOf(place.path) };
     if (format.value !== "tar") body.level = level.value;
     if (format.value === "7z" && level.value !== "store") body.method = method.value;
-    if (locked) Object.assign(body, { encryption: encryption.value, password: password.value });
+    if (locked) Object.assign(body, { encryption: format.value === "7z" ? "aes256" : encryption.value, password: password.value });
+    if (locked && format.value === "7z") body.hide_names = hideNames.input.checked;
     go.disabled = true;
     try {
       const started = await api.compress(share, body);
@@ -1591,13 +1613,23 @@ function compressWindow({ share, dir, names, base, title, shares, onDone }) {
   file.setSelectionRange(leafAt, leafAt + base.length);
 }
 
-function extractWindow({ share, archivePath, name, dir, shares, onDone, go }) {
+/** What a task ends with when the archive is locked (the words of the server, see src/archives.rs). */
+const PASSWORD_NEEDED = "this archive is protected by a password";
+const WRONG_PASSWORD = "wrong password";
+
+/**
+ * The window of an extraction. `again`: shown again after the archive asked for a password ({dest, replace, show,
+ * wrong}): the password field is then there.
+ */
+function extractWindow({ share, archivePath, name, dir, shares, onDone, go, again = null }) {
   const stem = archiveStem(name) || name;
   const input = h("input", { id: "fx-dest", type: "text", class: "fx-dest", autocomplete: "off", spellcheck: "false" });
-  input.value = displayPath(share, joinPath(dir, stem));
+  input.value = again ? again.dest : displayPath(share, joinPath(dir, stem));
+  const password = h("input", { id: "fx-xpass", type: "password", class: "fx-dest", autocomplete: "off" });
+  const passwordRow = again ? h("div", { class: "fx-dest-row fx-pass-row" }, h("label", { for: "fx-xpass" }, t("files.password")), password) : null;
   const browse = h("button", { type: "button", class: "btn" }, t("files.browse"));
-  const replace = checkbox("fx-replace", t("files.extract_replace"), false);
-  const show = checkbox("fx-show", t("files.extract_show"), true);
+  const replace = checkbox("fx-replace", t("files.extract_replace"), again ? again.replace : false);
+  const show = checkbox("fx-show", t("files.extract_show"), again ? again.show : true);
   const extract = h("button", { type: "button", class: "btn primary" }, t("files.extract"));
   const cancel = h("button", { type: "button", class: "btn" }, t("app.cancel"));
   const error = h("p", { class: "win-error", role: "alert" });
@@ -1613,12 +1645,17 @@ function extractWindow({ share, archivePath, name, dir, shares, onDone, go }) {
       { class: "fx-extract" },
       h("label", { for: "fx-dest" }, t("files.extract_to")),
       h("div", { class: "fx-dest-row" }, input, browse),
+      passwordRow,
       replace.row,
       show.row,
       error,
     ),
     footer: h("div", { class: "float-actions" }, extract, cancel),
   });
+  if (again) {
+    error.textContent = t(again.wrong ? "files.extract_wrong_password" : "files.extract_needs_password");
+    error.hidden = false;
+  }
   cancel.addEventListener("click", () => win.close());
   browse.addEventListener("click", async () => {
     const place = resolvePlace(input.value, shares);
@@ -1636,18 +1673,33 @@ function extractWindow({ share, archivePath, name, dir, shares, onDone, go }) {
       error.hidden = false;
       return;
     }
+    if (again && !password.value) {
+      error.textContent = t("files.password_missing");
+      error.hidden = false;
+      password.focus();
+      return;
+    }
     extract.disabled = true;
     try {
-      const started = await api.extract(share, { path: archivePath, to: place.path, to_share: place.share, replace: replace.input.checked });
+      const body = { path: archivePath, to: place.path, to_share: place.share, replace: replace.input.checked };
+      if (again) body.password = password.value;
+      const started = await api.extract(share, body);
       const openAfter = show.input.checked;
+      const dest = input.value;
       win.close();
       track({
         task: started.task,
         title: `${share}/${archivePath}`,
-        done: (ok) => {
-          if (!ok) return;
-          onDone(place);
-          if (openAfter) go(place.share, place.path);
+        done: (ok, why) => {
+          if (ok) {
+            onDone(place);
+            if (openAfter) go(place.share, place.path);
+            return false;
+          }
+          // a locked archive: the window comes back, with a field for its password
+          if (why !== PASSWORD_NEEDED && why !== WRONG_PASSWORD) return false;
+          extractWindow({ share, archivePath, name, dir, shares, onDone, go, again: { dest, replace: replace.input.checked, show: openAfter, wrong: why === WRONG_PASSWORD } });
+          return true;
         },
       });
     } catch (err) {
@@ -1658,6 +1710,11 @@ function extractWindow({ share, archivePath, name, dir, shares, onDone, go }) {
   };
   extract.addEventListener("click", run);
   input.addEventListener("keydown", (e) => e.key === "Enter" && run());
+  password.addEventListener("keydown", (e) => e.key === "Enter" && run());
+  if (again) {
+    password.focus();
+    return;
+  }
   input.focus();
   input.setSelectionRange(input.value.length - stem.length, input.value.length);
 }
