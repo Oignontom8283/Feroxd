@@ -44,7 +44,6 @@ function permissionsDialog(target, reload) {
     body: h(
       "div",
       { class: "access" },
-      h("p", { class: "help" }, t("users.permissions_help")),
       ...boxes.map((b) => h("div", { class: "check" }, b.box.input, h("label", { for: b.box.input.id }, b.text), defaults.has(b.id) ? h("span", { class: "muted small" }, ` – ${t("users.permission_default")}`) : null)),
       h("p", {}, reset),
     ),
@@ -328,7 +327,6 @@ export function render(data, { reload }) {
       button(t("users.permissions_button"), { iconName: "lock", disabled: !(canChange && user && user.web_login), onClick: () => permissionsDialog(user, reload) }),
       button(t("app.reload"), { iconName: "refresh", onClick: reload }),
     ),
-    notice("info", "", t("users.note")),
   );
   if (!canChange) root.append(notice("error", "", t("users.unavailable", { error: status.explanation })));
 
@@ -345,11 +343,25 @@ export function render(data, { reload }) {
       rows,
       {
         empty: t("users.none"),
+        label: t("users.title"),
         onSelect: (u) => {
           selectedUser = u.name;
           reload();
         },
         isSelected: (u) => u.name === selectedUser,
+        menu: (u) =>
+          u.admin
+            ? [{ label: t("users.remove"), iconName: "trash", danger: true, disabled: !can("*"), reason: t("app.not_allowed"), onClick: () => removeAdminDialog(data.configFile, reload) }]
+            : [
+                { label: t("users.password"), iconName: "gear", disabled: !canChange, reason: t("app.not_allowed"), onClick: () => passwordDialog(u, cautious, reload) },
+                { label: t("users.permissions_button"), iconName: "lock", disabled: !(canChange && u.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => permissionsDialog(u, reload) },
+                { separator: true },
+                { label: t("users.remove"), iconName: "trash", danger: true, disabled: !canChange, reason: t("app.not_allowed"), onClick: () => removeUserDialog(u, cautious, reload) },
+              ],
+        emptyMenu: () => [
+          { label: t("users.add"), iconName: "plus", disabled: !canChange, reason: t("app.not_allowed"), onClick: () => addUserDialog(accounts, cautious, reload) },
+          { label: t("app.reload"), iconName: "refresh", onClick: reload },
+        ],
       },
     ),
   );
@@ -371,11 +383,18 @@ export function render(data, { reload }) {
         accounts.groups,
         {
           empty: t("groups.none"),
+          label: t("users.groups"),
           onSelect: (g) => {
             selectedGroup = g.name;
             reload();
           },
           isSelected: (g) => g.name === selectedGroup,
+          menu: (g) => [
+            { label: t("groups.edit"), iconName: "users", disabled: !canChange, reason: t("app.not_allowed"), onClick: () => membersDialog(g, accounts, cautious, reload) },
+            { separator: true },
+            { label: t("users.remove"), iconName: "trash", danger: true, disabled: !canChange, reason: t("app.not_allowed"), onClick: () => removeGroupDialog(g, cautious, reload) },
+          ],
+          emptyMenu: () => [{ label: t("groups.add"), iconName: "plus", disabled: !canChange, reason: t("app.not_allowed"), onClick: () => addGroupDialog(cautious, reload) }],
         },
       ),
     ),
@@ -384,7 +403,6 @@ export function render(data, { reload }) {
     root.append(
       panel(
         t("others.title"),
-        h("p", { class: "panel-text muted" }, t("others.note")),
         toolbar(
           button(t("others.grant"), { iconName: "plus", disabled: !(canChange && other), onClick: () => grantDialog(other, cautious, reload) }),
           button(t("others.revoke"), { iconName: "trash", disabled: !(canChange && other && other.samba), onClick: () => revokeDialog(other, cautious, reload) }),
@@ -400,11 +418,17 @@ export function render(data, { reload }) {
           ],
           accounts.others,
           {
+            label: t("others.title"),
             onSelect: (o) => {
               selectedOther = o.name;
               reload();
             },
             isSelected: (o) => o.name === selectedOther,
+            menu: (o) => [
+              { label: t("others.grant"), iconName: "plus", disabled: !canChange, reason: t("app.not_allowed"), onClick: () => grantDialog(o, cautious, reload) },
+              { label: t("others.revoke"), iconName: "trash", disabled: !(canChange && o.samba), reason: canChange ? "" : t("app.not_allowed"), onClick: () => revokeDialog(o, cautious, reload) },
+              { label: t("users.permissions_button"), iconName: "lock", disabled: !(canChange && o.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => permissionsDialog(o, reload) },
+            ],
           },
         ),
       ),
