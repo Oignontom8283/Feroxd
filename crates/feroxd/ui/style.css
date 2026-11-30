@@ -279,6 +279,14 @@ a.btn { text-decoration: none; }
 .settings-form input[type=number] { width: 110px; }
 .settings-form input[type=text] { width: 100%; max-width: 320px; }
 
+.svc-list { display: flex; flex-direction: column; }
+.svc-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line-soft); }
+.svc-row:last-child { border-bottom: 0; }
+.svc-tag { padding: 0 6px; font-size: 11px; font-weight: 700; border: 1px solid var(--line); }
+.svc-tag.on { color: #fff; background: var(--ok); border-color: var(--ok); }
+.svc-tag.stopped { color: #fff; background: var(--warn); border-color: var(--warn); }
+.svc-tag.off { color: var(--ink-soft); }
+
 /* ---- tags: who may use a share */
 .tag-box { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 28px; padding: 2px 4px; background: var(--panel); border: 1px solid var(--field-line); cursor: text; }
 .tag-box:focus-within { border-color: var(--accent); }

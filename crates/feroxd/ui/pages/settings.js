@@ -8,8 +8,13 @@ import { panel, properties, notice, pageBar, button, toast, field, openDialog } 
 import { can } from "../perm.js";
 
 export async function load() {
-  const [settings, samba, updates] = await Promise.all([api.settings(), api.samba(), can("updates.view") ? api.updates().catch(() => null) : Promise.resolve(null)]);
-  return { settings, samba, updates };
+  const [settings, samba, updates, services] = await Promise.all([
+    api.settings(),
+    api.samba(),
+    can("updates.view") ? api.updates().catch(() => null) : Promise.resolve(null),
+    api.services().catch(() => []),
+  ]);
+  return { settings, samba, updates, services };
 }
 
 /** The settings that can be changed, as the form shows them: [key, kind, label, help]. */
@@ -111,6 +116,56 @@ function configPanel(info, reload) {
   );
 }
 
+/** The services that serve the shares: a tag says how each is, a button changes it, the bin removes it. */
+function servicesPanel(services, reload) {
+  const manage = can("settings.manage");
+  const act = (svc, action, title, text, danger) =>
+    openDialog({
+      title,
+      body: h("p", {}, text),
+      actions: [
+        {
+          label: t(`services.${action}`),
+          kind: danger ? "danger" : "primary",
+          run: async () => {
+            const started = await api.serviceAct(svc.id, action);
+            toast(t("services.started"));
+            // the page follows the task, and shows the new state once it has ended
+            const until = Date.now() + 30 * 60 * 1000;
+            const poll = async () => {
+              const tasks = await api.tasks().catch(() => []);
+              const task = tasks.find((x) => x.id === started.task);
+              if (task && task.state !== "running") {
+                if (task.state !== "succeeded") toast(task.detail || t("err.generic"), "error");
+                reload();
+              } else if (Date.now() < until) setTimeout(poll, 1500);
+            };
+            setTimeout(poll, 1500);
+          },
+        },
+      ],
+    });
+  const rows = services.map((svc) => {
+    const tag = !svc.installed ? ["off", t("services.not_installed")] : svc.active ? ["on", t("services.active")] : ["stopped", t("services.stopped")];
+    const buttons = [];
+    if (!svc.installed) {
+      buttons.push(button(t("services.install"), { iconName: "plus", kind: "primary", disabled: !manage || !svc.can_install, onClick: () => act(svc, "install", t("services.install_title", { name: svc.label }), t("services.install_text"), false) }));
+    } else if (svc.active) {
+      buttons.push(button(t("services.stop"), { iconName: "power", disabled: !manage, onClick: () => act(svc, "stop", t("services.stop_title", { name: svc.label }), t("services.stop_text"), true) }));
+    } else {
+      buttons.push(button(t("services.start"), { iconName: "power", disabled: !manage, onClick: () => act(svc, "start", t("services.start_title", { name: svc.label }), t("services.start_text"), false) }));
+    }
+    if (svc.installed) {
+      const bin = button("", { iconName: "trash", disabled: !manage || !svc.can_install, onClick: () => act(svc, "remove", t("services.remove_title", { name: svc.label }), t("services.remove_text"), true) });
+      bin.title = t("services.remove");
+      bin.setAttribute("aria-label", t("services.remove"));
+      buttons.push(bin);
+    }
+    return h("div", { class: "svc-row" }, h("strong", {}, svc.label), h("span", { class: `svc-tag ${tag[0]}` }, tag[1]), h("span", { class: "spacer" }), ...buttons);
+  });
+  return panel(t("services.title"), h("div", { class: "svc-list" }, rows.length ? rows : h("p", { class: "muted" }, t("app.unknown"))), !services.some((s) => s.can_install) ? h("p", { class: "muted small panel-text" }, t("services.no_apt")) : null);
+}
+
 function sambaPanel(samba) {
   const st = samba.status;
   return panel(
@@ -165,7 +220,7 @@ export function render(data, { reload }) {
       "div",
       { class: "cols" },
       h("div", { class: "col" }, configPanel(data.settings, reload)),
-      h("div", { class: "col" }, sambaPanel(data.samba), updatesPanel(data.updates, reload)),
+      h("div", { class: "col" }, servicesPanel(data.services, reload), sambaPanel(data.samba), updatesPanel(data.updates, reload)),
     ),
   );
   return root;

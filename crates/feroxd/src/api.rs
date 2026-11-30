@@ -324,6 +324,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/updates", get(updates_status))
         .route("/api/updates/run", post(updates_run))
         .route("/api/power", get(power_abilities).post(power_do))
+        .route("/api/services", get(services_list))
+        .route("/api/services/{id}/{action}", post(service_act))
         .route("/api/tasks", get(tasks))
         .route(
             "/api/settings",
@@ -832,6 +834,79 @@ async fn updates_status(
         ))
     })
     .await
+}
+
+/// The services that serve shares, and their state.
+async fn services_list(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<Vec<crate::services::State>>, ApiError> {
+    who.require_any(&state, &["settings.view", "shares.view"])?;
+    blocking(move || Ok(Json(crate::services::states(state.runner.as_ref())))).await
+}
+
+/// Installs, starts, stops or removes a service, as a task. Once Samba is there, it is prepared and serves
+/// `shares.toml`.
+async fn service_act(
+    State(state): State<Shared>,
+    who: Authed,
+    Path((id, action)): Path<(String, String)>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    let service = crate::services::find(&id).ok_or_else(|| {
+        ApiError::new(StatusCode::NOT_FOUND, format!("there is no service {id:?}"))
+    })?;
+    let action: crate::services::Action =
+        serde_json::from_value(serde_json::Value::String(action.clone())).map_err(|_| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("{action:?} is not something a service can do"),
+            )
+        })?;
+    let task = state.tasks.start(&format!(
+        "{} – {}",
+        service.label,
+        format!("{action:?}").to_lowercase()
+    ));
+    let id = task.id().0;
+    state.journal.info(
+        "services",
+        &format!("{} {:?} asked by {}", service.label, action, who.user),
+    );
+    let shared = state.clone();
+    std::thread::spawn(move || {
+        let result =
+            crate::services::act(shared.runner.as_ref(), service, action, &|l| task.log(l));
+        match result {
+            Ok(()) => {
+                if service.id == "smb"
+                    && matches!(
+                        action,
+                        crate::services::Action::Install | crate::services::Action::Start
+                    )
+                {
+                    let samba = samba_of(&shared);
+                    match samba.enable(false) {
+                        Ok(a) => a.warning.iter().for_each(|w| task.log(w)),
+                        Err(e) => task.log(&e.message),
+                    }
+                    let check = folder_check(&shared);
+                    match crate::shares::Manager::new(&shared.shares, &samba, &check)
+                        .apply_file(false)
+                    {
+                        Ok(o) => o.warnings.iter().for_each(|w| task.log(w)),
+                        Err(e) => task.log(&e),
+                    }
+                }
+                task.succeed();
+            }
+            Err(e) => {
+                shared.journal.warn("services", &e);
+                task.fail(&e);
+            }
+        }
+    });
+    Ok(Json(Started { ok: true, task: id }))
 }
 
 /// What the power menu offers on this machine (empty without the permission).

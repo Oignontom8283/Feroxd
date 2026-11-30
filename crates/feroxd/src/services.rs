@@ -1,0 +1,230 @@
+//! The services that serve the shares (Samba for now): whether they are installed and running, and installing,
+//! stopping, starting and removing them. The package manager and the service manager of the machine do the work
+//! (`apt-get` and `systemctl` on Debian); a machine without them is told what to do by hand.
+
+use feroxd_sys::exec::Runner;
+use serde::Serialize;
+use std::time::Duration;
+
+const SHORT: Duration = Duration::from_secs(30);
+const LONG: Duration = Duration::from_secs(30 * 60);
+
+/// A service Feroxd knows.
+pub struct Service {
+    /// Its word in `shares.toml` (`smb`).
+    pub id: &'static str,
+    /// Its name for people.
+    pub label: &'static str,
+    /// The program that shows it is installed.
+    pub program: &'static str,
+    /// The packages to install it (Debian).
+    pub packages: &'static [&'static str],
+    /// The units of the service manager that run it.
+    pub units: &'static [&'static str],
+}
+
+/// The services Feroxd knows.
+pub const SERVICES: &[Service] = &[Service {
+    id: "smb",
+    label: "SMB (Samba)",
+    program: "smbd",
+    packages: &["samba"],
+    units: &["smbd"],
+}];
+
+/// What is known about a service on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct State {
+    /// Its word (`smb`).
+    pub id: &'static str,
+    /// Its name.
+    pub label: &'static str,
+    /// Is it installed?
+    pub installed: bool,
+    /// Is it running?
+    pub active: bool,
+    /// Does it start with the machine?
+    pub enabled: bool,
+    /// Can Feroxd install and remove it here (apt is there)?
+    pub can_install: bool,
+}
+
+/// The service of this word.
+#[must_use]
+pub fn find(id: &str) -> Option<&'static Service> {
+    SERVICES.iter().find(|s| s.id == id)
+}
+
+fn ok(runner: &dyn Runner, program: &str, args: &[&str]) -> bool {
+    runner.run(program, args, SHORT).is_ok_and(|o| o.success())
+}
+
+fn has_program(runner: &dyn Runner, program: &str) -> bool {
+    // `command -v` would need a shell: ask the program for its version, which every one of these answers
+    runner.run(program, &["--version"], SHORT).is_ok()
+}
+
+/// The state of every service.
+#[must_use]
+pub fn states(runner: &dyn Runner) -> Vec<State> {
+    let can_install = has_program(runner, "apt-get");
+    SERVICES
+        .iter()
+        .map(|s| {
+            let installed = has_program(runner, s.program);
+            let active = installed
+                && s.units
+                    .iter()
+                    .all(|u| ok(runner, "systemctl", &["is-active", "--quiet", u]));
+            let enabled = installed
+                && s.units
+                    .iter()
+                    .all(|u| ok(runner, "systemctl", &["is-enabled", "--quiet", u]));
+            State {
+                id: s.id,
+                label: s.label,
+                installed,
+                active,
+                enabled,
+                can_install,
+            }
+        })
+        .collect()
+}
+
+/// What can be done to a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// Install its packages (and start it).
+    Install,
+    /// Start it and make it start with the machine.
+    Start,
+    /// Stop it and keep it from starting with the machine.
+    Stop,
+    /// Remove its packages (its configuration and the shared folders stay).
+    Remove,
+}
+
+/// Does `action` to `service`, writing each command and its output with `log`.
+///
+/// # Errors
+/// If the machine has no apt or systemd, or a command fails.
+pub fn act(
+    runner: &dyn Runner,
+    service: &Service,
+    action: Action,
+    log: &dyn Fn(&str),
+) -> Result<(), String> {
+    let run = |program: &str, args: &[&str], timeout: Duration| -> Result<(), String> {
+        log(&format!("$ {program} {}", args.join(" ")));
+        let out = runner
+            .run_with_input(program, args, None, timeout)
+            .map_err(|e| format!("{program}: {e}"))?;
+        let all = format!("{}{}", out.stdout, out.stderr);
+        let lines: Vec<&str> = all.lines().filter(|l| !l.trim().is_empty()).collect();
+        for line in lines.iter().skip(lines.len().saturating_sub(15)) {
+            log(line);
+        }
+        if out.success() {
+            Ok(())
+        } else {
+            Err(format!("{program} failed: {}", out.explanation()))
+        }
+    };
+    let needs_apt = matches!(action, Action::Install | Action::Remove);
+    if needs_apt && !has_program(runner, "apt-get") {
+        return Err(format!(
+            "this machine has no apt: install or remove the package(s) {} with its own package manager",
+            service.packages.join(" ")
+        ));
+    }
+    if !has_program(runner, "systemctl") {
+        return Err(
+            "this machine has no systemd: start or stop the service with its own service manager"
+                .to_owned(),
+        );
+    }
+    let mut units: Vec<&str> = service.units.to_vec();
+    match action {
+        Action::Install => {
+            run("apt-get", &["update"], LONG)?;
+            let mut args = vec!["install", "-y", "--no-install-recommends"];
+            args.extend(service.packages);
+            run("apt-get", &args, LONG)?;
+            let mut start = vec!["enable", "--now"];
+            start.append(&mut units);
+            run("systemctl", &start, SHORT)
+        }
+        Action::Start => {
+            let mut start = vec!["enable", "--now"];
+            start.append(&mut units);
+            run("systemctl", &start, SHORT)
+        }
+        Action::Stop => {
+            let mut stop = vec!["disable", "--now"];
+            stop.append(&mut units);
+            run("systemctl", &stop, SHORT)
+        }
+        Action::Remove => {
+            let mut args = vec!["remove", "-y"];
+            args.extend(service.packages);
+            run("apt-get", &args, LONG)
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use feroxd_sys::exec::fake::FakeRunner;
+
+    #[test]
+    fn the_state_is_read_from_the_program_and_the_service_manager() {
+        let none = FakeRunner::new().on("apt-get --version", 0, "apt 2.6\n", "");
+        let s = &states(&none)[0];
+        assert!(!s.installed && !s.active && s.can_install);
+        let running = FakeRunner::new()
+            .on("smbd --version", 0, "Version 4.17\n", "")
+            .on("systemctl is-active", 0, "", "")
+            .on("systemctl is-enabled", 1, "", "");
+        let s = &states(&running)[0];
+        assert!(s.installed && s.active && !s.enabled && !s.can_install);
+    }
+
+    #[test]
+    fn installing_uses_apt_then_starts_the_service() {
+        let runner = FakeRunner::new()
+            .on("apt-get", 0, "", "")
+            .on("systemctl", 0, "", "");
+        act(&runner, find("smb").unwrap(), Action::Install, &|_| {}).unwrap();
+        let calls = runner.calls();
+        assert!(
+            calls.contains(&"apt-get install -y --no-install-recommends samba".to_owned()),
+            "{calls:?}"
+        );
+        assert!(calls.contains(&"systemctl enable --now smbd".to_owned()));
+        act(&runner, find("smb").unwrap(), Action::Stop, &|_| {}).unwrap();
+        assert!(
+            runner
+                .calls()
+                .contains(&"systemctl disable --now smbd".to_owned())
+        );
+        act(&runner, find("smb").unwrap(), Action::Remove, &|_| {}).unwrap();
+        assert!(
+            runner
+                .calls()
+                .contains(&"apt-get remove -y samba".to_owned()),
+            "not purge: the configuration stays"
+        );
+    }
+
+    #[test]
+    fn a_machine_without_apt_is_told_what_to_do() {
+        let runner = FakeRunner::new().on("systemctl", 0, "", "");
+        let e = act(&runner, find("smb").unwrap(), Action::Install, &|_| {}).unwrap_err();
+        assert!(e.contains("samba") && e.contains("package manager"), "{e}");
+        assert!(find("ftp").is_none());
+    }
+}
