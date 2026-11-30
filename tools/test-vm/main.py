@@ -9,12 +9,16 @@ Two profiles:
   ts219    a copy of the QNAP TS-219 NAS (emulated 32-bit ARM, the system lives in the "debian" directory of the
            RAID volume, user data sits beside it): for the adaptations Feroxd applies to that model.
 
-In both, the Feroxd interface and API are on http://127.0.0.1:8080 and SSH is on port 2222.
+In both, the Feroxd interface and API are on http://127.0.0.1:8090 and SSH is on port 2222.
 
     python main.py                       build what is missing, then start the machine (profile "server")
     python main.py --profile ts219 ...   the same with the TS-219 copy
     python main.py build [--force | --resume] [--feroxd FILE]
-    python main.py run [--spare]
+    python main.py run [--spare]          start it here, with its console in this terminal
+    python main.py start [--spare]        start it in the background (it keeps running when the terminal closes)
+    python main.py stop [--force]         shut it down properly (--force: at once, as if the power were cut)
+    python main.py restart [--spare]      stop, then start in the background
+    python main.py status                 whether it runs, and where to reach it
     python main.py clean
 
 Needs Python 3.8+ (standard library only) and QEMU. Everything created goes into the "build" folder next to this
@@ -51,6 +55,8 @@ HOSTNAME = {"server": "server", "ts219": "nas"}
 WEB_PORT = 8090                     # on this computer; goes to Feroxd (port 8080 in the machine)
 WEB_INNER_PORT = WEB_PORT + 10000   # where QEMU itself listens; WEB_PORT is a small relay in front of it (see Relay)
 SSH_PORT = 2222                     # on this computer; goes to SSH (port 22 in the machine)
+CONTROL_PORT = WEB_PORT + 10001     # QEMU's control socket (QMP), only on 127.0.0.1: stop asks the machine to shut down there
+STOP_TIMEOUT = 90                   # seconds the machine gets to shut down properly before it is stopped at once
 DEBIAN_SUITE = "bookworm"
 DEBIAN_MIRROR = "http://deb.debian.org/debian"
 ALPINE = "http://dl-cdn.alpinelinux.org/alpine/latest-stable"   # the tools of the helper machine come from here
@@ -844,6 +850,10 @@ def build(prof, args):
 # ---------------------------------------------------------------------------------------------------------------
 def port_is_free(port):
     with socket.socket() as s:
+        if os.name != "nt":
+            # connections that just closed (TIME_WAIT) do not hold the port; on Windows this option would instead let
+            # two programs share a port, so it is left off there
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             s.bind(("127.0.0.1", port))
         except OSError:
@@ -913,38 +923,61 @@ class Relay(threading.Thread):
         self.server.close()
 
 
-def run(prof, args):
+def qemu_command(prof, spare, console_log=None):
+    """The QEMU command line. Without `console_log`, the console is this terminal; with it, the console goes to that
+    file and the machine needs no terminal (to run in the background)."""
     qemu = find_tool(prof.info["qemu"])
-    if not is_built(prof):
-        raise Fatal(f"The '{prof.name}' machine is not built yet: run  python main.py build")
-    for port, what in ((WEB_PORT, "the web interface"), (WEB_INNER_PORT, "the web interface (inside)"), (SSH_PORT, "SSH")):
-        if not port_is_free(port):
-            raise Fatal(f"Port {port} ({what}) is already used on this computer. Change it at the top of main.py.")
-    cmd = [
-        qemu, *prof.machine(), *prof.accel(), "-smp", str(min(2, os.cpu_count() or 1)), "-m", str(prof.settings["ram_mb"]),
-        "-nographic", "-no-reboot",
+    cmd = [qemu, *prof.machine(), *prof.accel(), "-smp", str(min(2, os.cpu_count() or 1)), "-m", str(prof.settings["ram_mb"])]
+    if console_log is None:
+        cmd += ["-nographic"]
+    else:
+        cmd += ["-display", "none", "-monitor", "none", "-serial", f"file:{console_log}"]
+    cmd += [
+        "-no-reboot",
+        "-qmp", f"tcp:127.0.0.1:{CONTROL_PORT},server=on,wait=off",
         "-kernel", str(prof.out / "vmlinuz"), "-initrd", str(prof.out / "initrd.img"),
         "-append", f"console={prof.info['console']} root=/dev/md0 rootfstype=ext4 rw rootwait net.ifnames=0",
         *drive(prof.disks / "disk1.img"), *drive(prof.disks / "disk2.img"),
     ]
-    if args.spare:
-        spare = prof.disks / "spare.img"
-        if not spare.exists():
-            create_disk(spare, 512, find_tool("qemu-img", required=False))
-        cmd += drive(spare)
+    if spare:
+        path = prof.disks / "spare.img"
+        if not path.exists():
+            create_disk(path, 512, find_tool("qemu-img", required=False))
+        cmd += drive(path)
     cmd += [
         "-netdev", f"user,id=n0,hostfwd=tcp:127.0.0.1:{WEB_INNER_PORT}-:8080,hostfwd=tcp:127.0.0.1:{SSH_PORT}-:22",
         "-device", "virtio-net-pci,netdev=n0,romfile=",
     ]
-    disk_mb = prof.settings["disk_mb"]
+    return cmd
+
+
+def check_can_start(prof):
+    if not is_built(prof):
+        raise Fatal(f"The '{prof.name}' machine is not built yet: run  python main.py build")
+    if control() is not None:
+        raise Fatal("A machine is already running (python main.py status). Stop it first: python main.py stop")
+    ports = ((WEB_PORT, "the web interface"), (WEB_INNER_PORT, "the web interface (inside)"), (SSH_PORT, "SSH"), (CONTROL_PORT, "the control of QEMU"))
+    for port, what in ports:
+        if not port_is_free(port):
+            raise Fatal(f"Port {port} ({what}) is already used on this computer. Change it at the top of main.py.")
+
+
+def where(prof):
+    return f"""  Feroxd interface and API   http://127.0.0.1:{WEB_PORT}       user: admin   password: {FEROXD_PASSWORD}
+  SSH                        ssh -p {SSH_PORT} root@127.0.0.1    password: {ROOT_PASSWORD}"""
+
+
+def run(prof, args):
+    check_can_start(prof)
+    cmd = qemu_command(prof, args.spare)
     print(f"""
 Virtual machine '{prof.name}' starting (the interface answers within a minute or two).
 
-  Feroxd interface and API   http://127.0.0.1:{WEB_PORT}       password: {FEROXD_PASSWORD}
-  SSH                        ssh -p {SSH_PORT} root@127.0.0.1    password: {ROOT_PASSWORD}
+{where(prof)}
   Console                    this terminal (log in as root with the same password)
 
-  Two disks of {disk_mb} MB in a RAID 1 array hold the system; stop the machine with Ctrl+C here.
+  Two disks of {prof.settings['disk_mb']} MB in a RAID 1 array hold the system; stop the machine with Ctrl+C here
+  (or python main.py stop from another terminal).
 """)
     relay = Relay(WEB_PORT, WEB_INNER_PORT)
     relay.start()
@@ -954,6 +987,219 @@ Virtual machine '{prof.name}' starting (the interface answers within a minute or
         pass
     finally:
         relay.stop()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# In the background: start, stop, restart, status
+# ---------------------------------------------------------------------------------------------------------------
+class Control:
+    """A connection to QEMU's control socket (QMP: one JSON object per line)."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.file = sock.makefile("rwb")
+        self.file.readline()  # the greeting
+        self.call("qmp_capabilities")
+
+    def call(self, command, **arguments):
+        message = {"execute": command}
+        if arguments:
+            message["arguments"] = arguments
+        self.file.write(json.dumps(message).encode() + b"\n")
+        self.file.flush()
+        while True:
+            line = self.file.readline()
+            if not line:
+                raise OSError("QEMU closed the control socket")
+            answer = json.loads(line)
+            if "return" in answer or "error" in answer:  # events ("event": ...) are skipped
+                return answer
+
+    def close(self):
+        for thing in (self.file, self.sock):
+            try:
+                thing.close()
+            except OSError:
+                pass
+
+
+def control():
+    """The control socket of the running machine, or None when no machine runs."""
+    try:
+        sock = socket.create_connection(("127.0.0.1", CONTROL_PORT), timeout=3)
+    except OSError:
+        return None
+    try:
+        return Control(sock)
+    except (OSError, ValueError):
+        sock.close()
+        return None
+
+
+def state_file(prof):
+    return prof.dir / "running.json"
+
+
+def running_profile():
+    """The profile of the machine started in the background, from its state file (None if unknown)."""
+    for name in PROFILES:
+        path = BUILD / name / "running.json"
+        if path.exists():
+            try:
+                return name, json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+    return None, {}
+
+
+def web_answers():
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{WEB_PORT}/api/health", timeout=3) as response:
+            return response.status == 200
+    except OSError:
+        return False
+
+
+def serve(prof, args):
+    """What `start` runs, detached: QEMU with its console in a file, and the relay in front of the web port. Ends
+    when QEMU ends."""
+    console = prof.dir / "console.log"
+    cmd = qemu_command(prof, args.spare, console_log=console)
+    relay = Relay(WEB_PORT, WEB_INNER_PORT)
+    relay.start()
+    state = state_file(prof)
+    try:
+        process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+        state.write_text(json.dumps({"profile": prof.name, "spare": args.spare, "started": int(time.time()), "qemu_pid": process.pid}), encoding="utf-8")
+        process.wait()
+    finally:
+        relay.stop()
+        try:
+            state.unlink()
+        except OSError:
+            pass
+
+
+def start(prof, args):
+    check_can_start(prof)
+    prof.dir.mkdir(parents=True, exist_ok=True)
+    log = open(prof.dir / "background.log", "wb")
+    command = [sys.executable, str(Path(__file__).resolve()), "--profile", prof.name, "_serve"] + (["--spare"] if args.spare else [])
+    options = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT, "cwd": str(HERE)}
+    if os.name == "nt":
+        options["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    else:
+        options["start_new_session"] = True  # not stopped with the terminal, nor by its Ctrl+C
+    subprocess.Popen(command, **options)
+    log.close()
+    print(f"Virtual machine '{prof.name}' starting in the background", end="", flush=True)
+    begun = time.time()
+    deadline = begun + (600 if not prof.native else 180)
+    while time.time() < deadline:
+        if web_answers():
+            print(" - ready.\n")
+            print(where(prof))
+            print(f"\n  Console log: {prof.dir / 'console.log'}\n  Stop it with: python main.py stop")
+            return
+        # QEMU holds its control socket within a few seconds; if it does not, it did not start
+        if time.time() - begun > 15:
+            c = control()
+            if c is None:
+                tail = (prof.dir / "background.log").read_text(encoding="utf-8", errors="replace")[-1500:]
+                raise Fatal(f"\nThe machine did not start. End of {prof.dir / 'background.log'}:\n{tail}")
+            c.close()
+        print(".", end="", flush=True)
+        time.sleep(2)
+    print("\nThe machine was started but its interface does not answer yet. "
+          f"See {prof.dir / 'console.log'} and {prof.dir / 'background.log'}.")
+
+
+def wait_gone(seconds):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        c = control()
+        if c is None:
+            return True
+        c.close()
+        time.sleep(1)
+    return False
+
+
+def stop(_prof, args):
+    c = control()
+    if c is None:
+        if port_is_free(WEB_PORT) and port_is_free(SSH_PORT):
+            print("No machine is running.")
+            return
+        raise Fatal("Something holds the ports of the machine but QEMU's control does not answer: a machine started "
+                    "by an older main.py? Stop it with Ctrl+C in its terminal, or end its qemu process.")
+    name, _ = running_profile()
+    label = f"'{name}' " if name else ""
+    if not args.force:
+        print(f"Shutting the machine {label}down properly", end="", flush=True)
+        try:
+            c.call("system_powerdown")  # the power button: the system inside shuts down cleanly
+        except OSError:
+            pass
+        c.close()
+        deadline = time.time() + STOP_TIMEOUT
+        while time.time() < deadline:
+            if wait_gone(2):
+                print(" - stopped.")
+                wait_ports_free()
+                return
+            print(".", end="", flush=True)
+        print(f"\nIt did not stop within {STOP_TIMEOUT} s: stopping it at once.")
+        c = control()
+        if c is None:
+            return
+    try:
+        c.call("quit")
+    except OSError:
+        pass
+    c.close()
+    if wait_gone(15):
+        print("Stopped (at once).")
+        wait_ports_free()
+    else:
+        raise Fatal("QEMU did not stop. End its process by hand.")
+
+
+def wait_ports_free():
+    for _ in range(20):
+        if all(port_is_free(port) for port in (WEB_PORT, WEB_INNER_PORT, SSH_PORT, CONTROL_PORT)):
+            return
+        time.sleep(0.5)
+
+
+def restart(prof, args):
+    _, state = running_profile()
+    stop(prof, argparse.Namespace(force=args.force))
+    if not args.spare and state.get("spare"):
+        args.spare = True  # keeps the spare disk it had
+    start(prof, args)
+
+
+def status(prof, _args):
+    c = control()
+    if c is None:
+        print("No machine is running.")
+        return
+    try:
+        answer = c.call("query-status").get("return", {})
+    finally:
+        c.close()
+    name, state = running_profile()
+    since = ""
+    if state.get("started"):
+        minutes = int((time.time() - state["started"]) // 60)
+        since = f", for {minutes // 60} h {minutes % 60:02d} min" if minutes >= 60 else f", for {minutes} min"
+    how = "in the background" if name else "in a terminal (python main.py run)"
+    print(f"Machine '{name or prof.name}' running {how}{since}: QEMU {answer.get('status', 'unknown')}, "
+          f"interface {'answers' if web_answers() else 'does not answer yet'}.\n")
+    print(where(prof))
+    if name:
+        print(f"\n  Console log: {BUILD / name / 'console.log'}")
 
 
 def clean(prof, _args):
@@ -972,6 +1218,16 @@ def main():
     p_build.add_argument("--stop-after", help=argparse.SUPPRESS)
     p_run = sub.add_parser("run", help="start the virtual machine")
     p_run.add_argument("--spare", action="store_true", help="add an empty third disk to try the disk manager")
+    p_start = sub.add_parser("start", help="start the virtual machine in the background")
+    p_start.add_argument("--spare", action="store_true", help="add an empty third disk to try the disk manager")
+    p_stop = sub.add_parser("stop", help="shut the virtual machine down")
+    p_stop.add_argument("--force", action="store_true", help="stop it at once, as if the power were cut")
+    p_restart = sub.add_parser("restart", help="stop the virtual machine, then start it in the background")
+    p_restart.add_argument("--spare", action="store_true", help="add an empty third disk to try the disk manager")
+    p_restart.add_argument("--force", action="store_true", help="stop it at once, as if the power were cut")
+    sub.add_parser("status", help="whether the virtual machine runs, and where to reach it")
+    p_serve = sub.add_parser("_serve")  # what start runs in the background
+    p_serve.add_argument("--spare", action="store_true")
     sub.add_parser("clean", help="delete the machine of this profile")
     args = parser.parse_args()
     try:
@@ -980,7 +1236,11 @@ def main():
             build(prof, args)
         elif args.command == "run":
             run(prof, args)
+        elif args.command in ("start", "stop", "restart", "status", "_serve"):
+            {"start": start, "stop": stop, "restart": restart, "status": status, "_serve": serve}[args.command](prof, args)
         elif args.command == "clean":
+            if control() is not None:
+                raise Fatal("A machine is running: stop it first (python main.py stop).")
             clean(prof, args)
         else:  # no command: build what is missing, then run
             namespace = argparse.Namespace(force=False, resume=False, feroxd=None, stop_after=None, spare=False)

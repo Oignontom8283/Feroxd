@@ -14,7 +14,7 @@ In both, once the machine runs:
 |---|---|
 | Feroxd interface and API | http://127.0.0.1:8090 (user `admin`, password `admin`) |
 | SSH | `ssh -p 2222 root@127.0.0.1` (password `feroxd`) |
-| Console | the terminal that runs `main.py` (log in as `root`) |
+| Console | the terminal that runs `main.py run` (log in as `root`), or the file `build/<profile>/console.log` for a machine started with `start` |
 
 The passwords, the ports and the sizes are plain constants at the top of `main.py`.
 
@@ -38,11 +38,22 @@ and macOS and Linux hosts are written but have not been tried yet.
 python main.py                       build what is missing, then start the machine
 python main.py --profile ts219       the same with the TS-219 copy
 python main.py build                 build only (--force starts over, --feroxd FILE uses that Feroxd program)
-python main.py run                   start only (--spare adds an empty third disk to try the disk manager)
+python main.py run                   start it here, its console in this terminal (--spare adds an empty third disk)
+python main.py start                 start it in the background (--spare too)
+python main.py stop                  shut it down properly (--force: at once, as if the power were cut)
+python main.py restart               stop it, then start it in the background (a spare disk it had is kept)
+python main.py status                whether it runs, and where to reach it
 python main.py clean                 delete the machine of the chosen profile
 ```
 
-Stop a machine with `Ctrl+C` in the terminal that runs it.
+A machine started with `start` does not need a terminal: it keeps running when the terminal closes, until
+`python main.py stop` or until the computer stops. Its console goes to `build/<profile>/console.log`.
+
+`stop` presses the power button of the machine: the system inside shuts down cleanly. If it has not stopped after
+90 seconds, it is stopped at once. `stop` also works on a machine started with `run`; `Ctrl+C` in the terminal of
+`run` still stops it at once. Only one machine runs at a time (they use the same ports).
+
+`start`, `stop` and `status` talk to QEMU through its control socket on `127.0.0.1:18091`.
 
 Everything is created in the `build` folder next to `main.py`, which git ignores: the downloads are shared, each
 profile has its own folder.
