@@ -429,7 +429,7 @@ function folderView(data, reload) {
       if (!e) return;
       nameInPlace(e.name, (name) => api.renameFile(share, pathOf(e), joinPath(path, name)));
     },
-    /** Makes an archive of the selection, beside it: a name and a kind are asked (RAR cannot be made: greyed). */
+    /** Makes an archive of the selection, beside it: a name and a kind are asked (ZIP, TAR.GZ or 7Z). */
     compress() {
       const list = selected();
       if (!list.length) return;
@@ -441,11 +441,10 @@ function folderView(data, reload) {
         ["zip", "ZIP", t("files.fmt_zip")],
         ["tar.gz", "TAR.GZ", t("files.fmt_targz")],
         ["7z", "7Z", t("files.fmt_7z")],
-        ["rar", "RAR", t("files.fmt_rar")],
       ].map(([id, label, help]) => {
-        const radio = h("input", { type: "radio", name: "fx-fmt", id: `fx-fmt-${id.replace(".", "")}`, value: id, checked: id === "zip", disabled: id === "rar" });
+        const radio = h("input", { type: "radio", name: "fx-fmt", id: `fx-fmt-${id.replace(".", "")}`, value: id, checked: id === "zip" });
         radio.addEventListener("change", () => (format = id));
-        return h("label", { class: `fx-fmt${id === "rar" ? " muted" : ""}`, for: radio.id }, radio, h("strong", {}, label), h("span", { class: "small muted" }, help));
+        return h("label", { class: "fx-fmt", for: radio.id }, radio, h("strong", {}, label), h("span", { class: "small muted" }, help));
       });
       openDialog({
         title: t("files.compress_title", { n: list.length }),

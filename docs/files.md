@@ -111,7 +111,7 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
 ## Archives
 
 - **Compress to…** makes an archive of the selection beside it: **ZIP** (opened by every system), **TAR.GZ** or
-  **7Z** (smaller, slower to make). RAR cannot be made: it is a closed format only the program of its owner writes.
+  **7Z** (smaller, slower to make).
 - **Extract…** (or a double click on an archive) takes out what a `.zip`, `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`,
   `.tar.zst`, `.7z` or `.rar` holds. The window proposes a folder named as the archive, beside it: it is made if it does
   not exist, and if it does, the content goes inside it. Files already there are kept unless you tick **Replace**.
