@@ -691,9 +691,16 @@ struct PasteBody {
     /// Cut: they leave where they were.
     #[serde(default)]
     cut: bool,
+    /// The paths whose namesake in the folder is replaced (a file), or merged with (a folder).
+    #[serde(default)]
+    replace: Vec<String>,
+    /// The paths that take another name in the folder (to keep both), as path → new name.
+    #[serde(default)]
+    names: std::collections::BTreeMap<String, String>,
 }
 
-/// Copies (or moves) things into a folder, from this share or another. Nothing is replaced.
+/// Copies (or moves) things into a folder, from this share or another. Nothing is replaced unless asked for, path by
+/// path (`replace`); a thing can take another name there (`names`).
 async fn paste(
     State(state): State<Shared>,
     who: Authed,
@@ -708,17 +715,28 @@ async fn paste(
         let (source, _, _) = open_share(&state, &who.user, &b.from_share, need)?;
         let to = b.to.trim_matches('/');
         for p in &b.paths {
-            let leaf = p.trim_matches('/').rsplit('/').next().unwrap_or(p);
+            let leaf = match b.names.get(p) {
+                Some(n) => {
+                    crate::files::check_name(n).map_err(file_error)?;
+                    n.as_str()
+                }
+                None => p.trim_matches('/').rsplit('/').next().unwrap_or(p),
+            };
             let dest = if to.is_empty() {
                 leaf.to_owned()
             } else {
                 format!("{to}/{leaf}")
             };
+            let replace = b.replace.contains(p);
+            if same && dest.trim_matches('/') == p.trim_matches('/') {
+                // pasted where it already is: nothing to do (Windows makes a copy named "- Copy"; the interface asks)
+                continue;
+            }
             if same && b.cut {
-                target.rename(p, &dest).map_err(file_error)?;
+                target.move_to(p, &dest, replace).map_err(file_error)?;
             } else {
                 source
-                    .copy_to(p, &target, &dest, owner)
+                    .copy_replacing(p, &target, &dest, owner, replace)
                     .map_err(file_error)?;
                 if b.cut {
                     source.delete(p).map_err(file_error)?;

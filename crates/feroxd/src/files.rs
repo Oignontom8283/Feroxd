@@ -296,17 +296,94 @@ impl Share {
         delete_in(&dir, OsStr::new(name)).map_err(|e| from_errno(path, e))
     }
 
-    /// Copies a file or a folder (with what it holds) to `to` in `target` (this share or another). Links are copied
-    /// as nothing: they are skipped. What is made is given to `owner`.
+    /// What kind of thing is at a path (a link is not followed), or None when nothing is there.
+    fn kind_at(&self, path: &str) -> Result<Option<rustix::fs::FileType>, FileError> {
+        let names = split(path)?;
+        let joined = names.join("/");
+        match rustix::fs::statat(
+            self.root.as_fd(),
+            if joined.is_empty() {
+                "."
+            } else {
+                joined.as_str()
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(st) => Ok(Some(rustix::fs::FileType::from_raw_mode(st.st_mode))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(from_errno(path, e)),
+        }
+    }
+
+    /// Moves something inside the share to `to`. With `replace`, what is there is replaced: a file by a file (at
+    /// once, nothing in between is ever seen), a folder by a folder is merged (each thing moved in, the same rule
+    /// inside). Without it, nothing is replaced.
     ///
     /// # Errors
-    /// If a path is not acceptable, something is already at `to`, or something cannot be read or written.
-    pub fn copy_to(
+    /// If a path is not acceptable, something is at `to` and `replace` is false, a folder and a file would replace
+    /// each other, or something cannot be moved.
+    pub fn move_to(&self, from: &str, to: &str, replace: bool) -> Result<(), FileError> {
+        let there = self.kind_at(to)?;
+        if there.is_none() {
+            return self.rename(from, to);
+        }
+        if !replace {
+            return Err(FileError::Exists(format!(
+                "{to}: something with this name is already there"
+            )));
+        }
+        let here = self
+            .kind_at(from)?
+            .ok_or_else(|| FileError::NotFound(format!("{from}: nothing is there")))?;
+        let dir = rustix::fs::FileType::Directory;
+        match (here == dir, there == Some(dir)) {
+            (false, false) => {
+                let (from_dir, from_name) = self.parent(from)?;
+                let (to_dir, to_name) = self.parent(to)?;
+                rustix::fs::renameat(from_dir.as_fd(), from_name, to_dir.as_fd(), to_name)
+                    .map_err(|e| from_errno(from, e))
+            }
+            (true, true) => {
+                if to
+                    .trim_matches('/')
+                    .starts_with(&format!("{}/", from.trim_matches('/')))
+                {
+                    return Err(FileError::Invalid(
+                        "a folder cannot be moved into itself".to_owned(),
+                    ));
+                }
+                for entry in self.list(from)? {
+                    self.move_to(
+                        &format!("{from}/{}", entry.name),
+                        &format!("{to}/{}", entry.name),
+                        true,
+                    )?;
+                }
+                let (dir_fd, name) = self.parent(from)?;
+                rustix::fs::unlinkat(dir_fd.as_fd(), name, AtFlags::REMOVEDIR)
+                    .map_err(|e| from_errno(from, e))
+            }
+            _ => Err(FileError::Exists(format!(
+                "{to}: a folder and a file cannot replace each other"
+            ))),
+        }
+    }
+
+    /// Copies a file or a folder (with what it holds) to `to` in `target` (this share or another). Links are copied
+    /// as nothing: they are skipped. What is made is given to `owner`. Without `replace`, nothing is replaced; with
+    /// it, a file replaces a file (written beside it, then put in its place at once) and a folder is merged into a
+    /// folder (the same rule inside).
+    ///
+    /// # Errors
+    /// If a path is not acceptable, something is in the way and `replace` is false, a folder and a file would replace
+    /// each other, or something cannot be read or written.
+    pub fn copy_replacing(
         &self,
         from: &str,
         target: &Share,
         to: &str,
         owner: Owner,
+        replace: bool,
     ) -> Result<(), FileError> {
         let names = split(from)?;
         let joined = names.join("/");
@@ -332,23 +409,66 @@ impl Share {
                     "a folder cannot be copied into itself".to_owned(),
                 ));
             }
-            target.make_dir(to, owner)?;
+            match target.kind_at(to)? {
+                None => target.make_dir(to, owner)?,
+                Some(rustix::fs::FileType::Directory) if replace => {}
+                Some(rustix::fs::FileType::Directory) => {
+                    return Err(FileError::Exists(format!(
+                        "{to}: something with this name is already there"
+                    )));
+                }
+                Some(_) => {
+                    return Err(FileError::Exists(format!(
+                        "{to}: a folder and a file cannot replace each other"
+                    )));
+                }
+            }
             for entry in self.list(from)? {
                 if entry.kind == "dir" || entry.kind == "file" {
-                    self.copy_to(
+                    self.copy_replacing(
                         &format!("{from}/{}", entry.name),
                         target,
                         &format!("{to}/{}", entry.name),
                         owner,
+                        replace,
                     )?;
                 }
             }
             Ok(())
         } else if kind == rustix::fs::FileType::RegularFile {
             let mut src = self.open_file(from)?;
-            let mut dst = target.create_file(to, false, owner)?;
-            io::copy(&mut src, &mut dst).map_err(|e| from_io(to, &e))?;
-            Ok(())
+            match target.kind_at(to)? {
+                None => {
+                    let mut dst = target.create_file(to, false, owner)?;
+                    io::copy(&mut src, &mut dst).map_err(|e| from_io(to, &e))?;
+                    Ok(())
+                }
+                Some(rustix::fs::FileType::RegularFile) if replace => {
+                    // written under a hidden name beside it, then put in its place: the old file stays whole until then
+                    let (dir, name) = target.parent(to)?;
+                    let temp = format!(".{name}.feroxd-{}", std::process::id());
+                    let temp_path = match to.trim_matches('/').rsplit_once('/') {
+                        Some((d, _)) => format!("{d}/{temp}"),
+                        None => temp.clone(),
+                    };
+                    let written = (|| {
+                        let mut dst = target.create_file(&temp_path, true, owner)?;
+                        io::copy(&mut src, &mut dst).map_err(|e| from_io(to, &e))?;
+                        rustix::fs::renameat(dir.as_fd(), temp.as_str(), dir.as_fd(), name)
+                            .map_err(|e| from_errno(to, e))
+                    })();
+                    if written.is_err() {
+                        let _ = rustix::fs::unlinkat(dir.as_fd(), temp.as_str(), AtFlags::empty());
+                    }
+                    written
+                }
+                Some(rustix::fs::FileType::RegularFile) => Err(FileError::Exists(format!(
+                    "{to}: something with this name is already there"
+                ))),
+                Some(_) => Err(FileError::Exists(format!(
+                    "{to}: a folder and a file cannot replace each other"
+                ))),
+            }
         } else {
             Ok(())
         }

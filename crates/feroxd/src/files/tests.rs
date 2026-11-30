@@ -89,7 +89,8 @@ fn files_are_written_read_renamed_copied_and_deleted() {
         ),
         "nothing is replaced"
     );
-    s.copy_to("photos", &s, "photos-copy", NOBODY).unwrap();
+    s.copy_replacing("photos", &s, "photos-copy", NOBODY, false)
+        .unwrap();
     assert!(
         d.path().join("photos-copy/a.txt").exists() && d.path().join("photos-copy/2024").is_dir()
     );
@@ -136,4 +137,75 @@ fn big_files_and_dates_after_2038_are_listed_as_they_are() {
     let big = listed.iter().find(|e| e.name == "big.bin").unwrap();
     assert_eq!(big.size, 5 << 30);
     assert_eq!(big.modified, 4_300_000_000);
+}
+
+#[test]
+fn a_conflict_replaces_a_file_merges_a_folder_and_never_mixes_them() {
+    let (dir, share) = share();
+    let root = dir.path();
+    let owner = Owner { uid: None };
+    std::fs::create_dir_all(root.join("a/sub")).unwrap();
+    std::fs::write(root.join("a/sub/x.txt"), "new x").unwrap();
+    std::fs::write(root.join("a/y.txt"), "y").unwrap();
+    std::fs::create_dir_all(root.join("b/a/sub")).unwrap();
+    std::fs::write(root.join("b/a/sub/x.txt"), "old x").unwrap();
+    std::fs::write(root.join("b/a/keep.txt"), "kept").unwrap();
+    // without replace: refused, nothing touched
+    assert!(matches!(
+        share.copy_replacing("a", &share, "b/a", owner, false),
+        Err(FileError::Exists(_))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/a/sub/x.txt")).unwrap(),
+        "old x"
+    );
+    // merge by copying: the file inside is replaced, what was only there stays
+    share
+        .copy_replacing("a", &share, "b/a", owner, true)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/a/sub/x.txt")).unwrap(),
+        "new x"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/a/keep.txt")).unwrap(),
+        "kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/a/y.txt")).unwrap(),
+        "y"
+    );
+    assert!(root.join("a/y.txt").exists(), "a copy leaves the source");
+    assert!(
+        std::fs::read_dir(root.join("b/a/sub")).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("feroxd")),
+        "no temporary file left"
+    );
+    // merge by moving: the source folder is gone at the end
+    std::fs::write(root.join("a/sub/x.txt"), "newer x").unwrap();
+    share.move_to("a", "b/a", true).unwrap();
+    assert!(!root.join("a").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/a/sub/x.txt")).unwrap(),
+        "newer x"
+    );
+    // a file and a folder never replace each other
+    std::fs::write(root.join("f"), "file").unwrap();
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::fs::create_dir(root.join("d/f")).unwrap();
+    assert!(share.move_to("f", "d/f", true).is_err());
+    assert!(
+        share
+            .copy_replacing("f", &share, "d/f", owner, true)
+            .is_err()
+    );
+    assert!(root.join("d/f").is_dir() && root.join("f").is_file());
+    // a folder is not merged into itself
+    assert!(share.move_to("b", "b/a", true).is_err());
+    // a move without conflict is a plain rename
+    share.move_to("f", "d/g", false).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("d/g")).unwrap(), "file");
 }
