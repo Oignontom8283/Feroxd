@@ -37,7 +37,7 @@ function nameDialog(item, current, reload) {
   input.value = current || "";
   openDialog({
     title: t("disks.name_title", { name: item.name }),
-    body: h("form", { onsubmit: (e) => e.preventDefault() }, field("dm-name", t("disks.name_label"), input, t("disks.name_help"))),
+    body: h("form", { onsubmit: (e) => e.preventDefault() }, field("dm-name", t("disks.name_label"), input)),
     actions: [
       {
         label: t("settings.save"),

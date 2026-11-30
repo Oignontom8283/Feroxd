@@ -113,7 +113,7 @@ function configPanel(info, reload) {
     ]),
     h("form", { class: "settings-form", onsubmit: (e) => e.preventDefault() }, ...rows),
     editable ? h("p", {}, save) : null,
-    h("p", { class: "muted small" }, t(editable ? "settings.edit_hint2" : "settings.edit_hint")),
+    editable ? null : h("p", { class: "muted small" }, t("settings.edit_hint")),
   );
 }
 

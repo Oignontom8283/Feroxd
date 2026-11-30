@@ -128,7 +128,6 @@ export function render(data, { reload }) {
     "div",
     { class: "page" },
     pageBar(t("journal.title"), button(t("app.reload"), { iconName: "refresh", onClick: reload }), level, text, h("span", { class: "spacer" }), exportAll, exportLast, count, h("span", { class: "muted" }, t("journal.lines"))),
-    h("p", { class: "muted small" }, t("journal.select_help")),
     holder,
     h("p", { class: "muted small" }, info.dir ? t("journal.files_in", { dir: info.dir }) : t("journal.memory_only")),
   );
