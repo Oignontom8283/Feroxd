@@ -1,7 +1,9 @@
 // The uploads of the explorer: a queue, three files at a time, each sent in parts (16 MiB: well under the 100 MB a
 // request may weigh behind Cloudflare). A part that fails is sent again after a pause; after a few failures the
-// file waits for "Retry", which asks the server how much arrived and goes on from there. A window lists the files
-// with their progress, speed and time left; the browser warns before leaving the page while something is sent.
+// file waits for "Retry", which asks the server how much arrived and goes on from there. A window lists what is under
+// way with its progress, speed and time left: what ends well leaves the list at once, what failed stays until it is
+// retried or dismissed, and the window closes itself when nothing is left. The browser warns before leaving the page
+// while something is sent.
 
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
@@ -119,6 +121,7 @@ async function run(job) {
     await call("POST", `${base(job)}/${job.id}/finish`, {});
     job.state = "done";
     job.sent = job.file.size;
+    forget(job);
     for (const l of finishedListeners) l({ share: job.share, path: job.path });
   } catch (e) {
     if (job.state === "cancelled") return;
@@ -170,7 +173,7 @@ export function track({ task, title, done }) {
       } else {
         job.state = st.state === "succeeded" ? "done" : job.state === "cancelled" ? "cancelled" : "failed";
         job.error = st.detail || "";
-        if (job.state === "done") job.sent = 100;
+        if (job.state !== "failed") forget(job);
         if (done) done(job.state === "done");
       }
     } catch (e) {
@@ -182,6 +185,16 @@ export function track({ task, title, done }) {
   poll();
 }
 
+/** Takes a job out of the list; the window goes away with the last one. */
+function forget(job) {
+  const at = jobs.indexOf(job);
+  if (at >= 0) jobs.splice(at, 1);
+  if (!jobs.length && win) {
+    win.close(true);
+    win = null;
+  } else queueDraw();
+}
+
 /** Whether something is being sent (the page asks before it is left). */
 export function busy() {
   return jobs.some((j) => j.state === "sending" || j.state === "waiting");
@@ -191,17 +204,17 @@ window.addEventListener("beforeunload", (e) => {
   if (busy()) e.preventDefault();
 });
 
+/** Stops a job under way, or dismisses one that failed. */
 function cancel(job) {
   const was = job.state;
   job.state = "cancelled";
+  forget(job);
   if (job.op) {
-    api.cancelMyTask(job.task).catch(() => {});
-    queueDraw();
+    if (was !== "failed") api.cancelMyTask(job.task).catch(() => {});
     return;
   }
   if (job.xhr) job.xhr.abort();
-  if (job.id && was !== "done") call("DELETE", `${base(job)}/${job.id}`).catch(() => {});
-  queueDraw();
+  if (job.id) call("DELETE", `${base(job)}/${job.id}`).catch(() => {});
   pump();
 }
 
@@ -219,12 +232,7 @@ function show() {
   }
   listEl = h("div", { class: "tr-list" });
   summaryEl = h("span", { class: "small" });
-  const clear = h("button", { type: "button", class: "btn" }, t("tr.clear"));
-  clear.addEventListener("click", () => {
-    for (let i = jobs.length - 1; i >= 0; i -= 1) if (jobs[i].state === "done" || jobs[i].state === "cancelled") jobs.splice(i, 1);
-    queueDraw();
-  });
-  win = openFloating({ title: t("tr.title"), body: listEl, tools: [summaryEl, h("span", { class: "spacer" }), clear], width: 560, height: 360 });
+  win = openFloating({ title: t("tr.title"), body: listEl, tools: [summaryEl], width: 560, height: 360, onClose: () => (win = null) });
   queueDraw();
 }
 
@@ -248,7 +256,7 @@ function draw() {
   const active = jobs.filter((j) => !j.op && (j.state === "sending" || j.state === "waiting"));
   const total = active.reduce((s, j) => s + j.file.size, 0);
   const sent = active.reduce((s, j) => s + j.sent, 0);
-  summaryEl.textContent = active.length ? t("tr.summary", { n: active.length, sent: fmt.size(sent), total: fmt.size(total) }) : t("tr.idle");
+  summaryEl.textContent = active.length ? t("tr.summary", { n: active.length, sent: fmt.size(sent), total: fmt.size(total) }) : "";
   listEl.replaceChildren(
     ...jobs.map((job) => {
       const ratio = job.file.size ? job.sent / job.file.size : 1;
@@ -258,18 +266,19 @@ function draw() {
         job.op && job.state === "sending"
           ? `${job.sent} %`
           : job.state === "sending"
-          ? `${fmt.size(job.sent)} / ${fmt.size(job.file.size)}${job.speed ? ` · ${fmt.size(job.speed)}/s · ${timeLeft(job)}` : ""}`
-          : job.state === "failed"
-            ? job.error
-            : t(job.op && job.state === "done" ? "tr.state.finished" : `tr.state.${job.state}`);
+            ? `${fmt.size(job.sent)} / ${fmt.size(job.file.size)}${job.speed ? ` · ${fmt.size(job.speed)}/s · ${timeLeft(job)}` : ""}`
+            : job.state === "failed"
+              ? job.error
+              : t(`tr.state.${job.state}`);
       const actions = [];
       if (job.state === "failed" && !job.op) {
         const b = h("button", { type: "button", class: "btn fx-btn icon-only", title: t("tr.retry"), "aria-label": t("tr.retry") }, icon("refresh"));
         b.addEventListener("click", () => retry(job));
         actions.push(b);
       }
-      if (job.state !== "done" && job.state !== "cancelled") {
-        const b = h("button", { type: "button", class: "btn fx-btn icon-only", title: t("tr.cancel"), "aria-label": t("tr.cancel") }, icon("close"));
+      {
+        const what = job.state === "failed" ? t("tr.dismiss") : t("tr.cancel");
+        const b = h("button", { type: "button", class: "btn fx-btn icon-only", title: what, "aria-label": what }, icon("close"));
         b.addEventListener("click", () => cancel(job));
         actions.push(b);
       }
@@ -282,5 +291,4 @@ function draw() {
       );
     }),
   );
-  if (!jobs.length) listEl.append(h("p", { class: "muted pad" }, t("tr.empty")));
 }
