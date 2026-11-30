@@ -180,3 +180,31 @@ test("an array with a file system can be prepared as a partitioned disk, which r
   assert.equal(a.format.enabled, true);
   assert.equal(a.dissolveRaid.enabled, true);
 });
+
+import { natureOf, usageOf, treeRows } from "../../crates/feroxd/ui/disk-model.js";
+
+test("each block has a colour of its nature, never of how full it is", () => {
+  const m = machine();
+  m.disks.push(disk("vde", 1024, [part("vde1", 1, 2048, 500 * MIB, { mounted_at: ["/srv/volumes/data"] }), part("vde2", 2, 2048 + 500 * MIB, 100 * MIB)]));
+  m.volumes.push({ mount_point: "/srv/volumes/data", source: "/dev/vde1", fs_type: "ext4", total_bytes: 400e6, used_bytes: 300e6, available_bytes: 100e6 });
+  const feroxd = [{ name: "data", mount_point: "/srv/volumes/data" }];
+  const rows = diskRows(m, feroxd);
+  const blocks = Object.fromEntries(rows.flatMap((r) => r.blocks).map((b) => [b.id, b]));
+  assert.equal(natureOf(blocks["a:md0"]), "raid");
+  assert.equal(natureOf(blocks["p:vda1"]), "member");
+  assert.equal(natureOf(blocks["p:vde1"]), "feroxd");
+  assert.equal(natureOf(blocks["p:vde2"]), "other");
+  assert.equal(natureOf(rows.find((r) => r.id === "d:vda").blocks[1]), "unalloc");
+  assert.equal(usageOf(blocks["p:vde1"]), 0.75);
+  assert.equal(usageOf(blocks["p:vde2"]), null);
+});
+
+test("the table lists every device and what is on it, like lsblk, with the ids of the graphic view", () => {
+  const m = machine();
+  const rows = treeRows(m);
+  assert.deepEqual(rows.map((r) => [r.id, r.depth]), [["a:md0", 0], ["d:vda", 0], ["p:vda1", 1], [`f:vda:${2048 + 2048 * MIB}`, 1], ["d:vdb", 0], ["p:vdb1", 1], [`f:vdb:${2048 + 2048 * MIB}`, 1], ["d:vdc", 0]]);
+  assert.equal(rows[3].last, true);
+  // a disk wholly in an array is still listed
+  m.raids = [{ name: "md0", level: "raid1", state: "clean", degraded: 0, members: [{ device: "vda" }, { device: "vdb" }], activity: null }];
+  assert.ok(treeRows(m).some((r) => r.id === "d:vda" && r.block === null));
+});

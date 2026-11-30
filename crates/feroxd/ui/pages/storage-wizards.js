@@ -7,7 +7,7 @@ import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api, ApiError } from "../api.js";
 import * as fmt from "../format.js";
-import { notice, field, openDialog, toast, properties } from "../components.js";
+import { notice, field, openDialog, toast, properties, checkbox } from "../components.js";
 import { raidCard } from "../widgets.js";
 import { findBlock, raidCandidates, SECTOR, MIB } from "../disk-model.js";
 import { partitionDialog, formatDialog, raidAddDialog, raidStopDialog, volumeDialog, confirmField, freeDevices, unmountNotice } from "./storage-actions.js";
@@ -371,18 +371,29 @@ function deletePartitionDialog(block, ctx) {
   });
 }
 
-function removeVolumeDialog(volume, ctx) {
+/** Removes a volume of Feroxd; when it lives on a partition, the partition can be deleted with it. */
+function removeVolumeDialog(volume, ctx, block) {
+  const partition = block && block.type === "partition" ? block : null;
+  const alsoPartition = partition ? checkbox("rv-part", t("storage.volume_remove_partition", { name: partition.name }), false) : null;
+  const confirm = partition ? confirmField(partition.name, "rv-confirm") : null;
+  if (confirm) confirm.row.hidden = true;
+  if (alsoPartition) alsoPartition.input.addEventListener("change", () => (confirm.row.hidden = !alsoPartition.input.checked));
   openDialog({
     title: t("storage.volume_remove_title", { name: volume.name }),
-    body: h("p", {}, t("storage.volume_remove_text", { path: volume.mount_point })),
+    body: h("form", { onsubmit: (e) => e.preventDefault() }, h("p", {}, t("storage.volume_remove_text", { path: volume.mount_point })), alsoPartition ? alsoPartition.row : null, confirm ? confirm.row : null),
     actions: [
       {
         label: t("app.remove"),
         kind: "danger",
         run: async () => {
-          await api.removeVolume(volume.name);
-          toast(t("storage.started"));
-          setTimeout(ctx.reload, 1500);
+          const both = alsoPartition && alsoPartition.input.checked;
+          if (both) confirm.check();
+          await waitTask(await api.removeVolume(volume.name));
+          if (both) {
+            await waitTask(await api.deletePartition(partition.name, confirm.value()));
+            toast(t("storage.volume_and_partition_removed"));
+          } else toast(t("storage.started"));
+          setTimeout(ctx.reload, 800);
         },
       },
     ],
@@ -446,7 +457,7 @@ export function runAction(id, ctx) {
     case "stopRaid":
       return raidStopDialog(block.array || { name: block.name }, ctx.reload);
     case "removeVolume":
-      return block.volume ? removeVolumeDialog(block.volume, ctx) : undefined;
+      return block.volume ? removeVolumeDialog(block.volume, ctx, block) : undefined;
     default:
       return undefined;
   }
