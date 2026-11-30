@@ -172,6 +172,48 @@ export function checkbox(id, label, checked = false) {
  * Opens a window. `actions` are buttons: {label, kind: "primary"|"danger"|"", run: async () => void}.
  * If run throws, the message is shown in the window and it stays open; otherwise it closes.
  */
+let floatingTop = 100;
+let floatingCount = 0;
+
+/**
+ * A floating window that does not block the page (the text editor, the image viewer): several can be open, moved by
+ * their title bar; the one clicked comes to the front. `tools` go in a bar under the title. Returns `{win, body, close,
+ * setTitle}`.
+ */
+export function openFloating({ title, body, tools = null, footer = null, width = 760, height = 520, onClose }) {
+  const titleEl = h("h2", {}, title);
+  const closeButton = h("button", { type: "button", class: "win-close", "aria-label": t("app.close") }, icon("close"));
+  const content = h("div", { class: "float-body" }, body);
+  const win = h(
+    "section",
+    { class: "win floating", role: "dialog", "aria-modal": "false" },
+    h("header", {}, titleEl, closeButton),
+    tools ? h("div", { class: "float-tools" }, tools) : null,
+    content,
+    footer ? h("footer", {}, footer) : null,
+  );
+  const offset = (floatingCount % 6) * 24;
+  floatingCount += 1;
+  win.style.width = `min(96vw, ${width}px)`;
+  win.style.height = `min(90vh, ${height}px)`;
+  win.style.left = `max(8px, calc(50vw - ${width / 2}px + ${offset}px))`;
+  win.style.top = `${Math.min(80 + offset, 200)}px`;
+  const front = () => (win.style.zIndex = String((floatingTop += 1)));
+  front();
+  win.addEventListener("mousedown", front);
+  function close() {
+    win.remove();
+    if (onClose) onClose();
+  }
+  closeButton.addEventListener("click", () => close());
+  win.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") close();
+  });
+  document.body.append(win);
+  movable(win, win.querySelector("header"));
+  return { win, body: content, close, setTitle: (text) => (titleEl.textContent = text) };
+}
+
 export function openDialog({ title, body, actions, onClose }) {
   const dialog = h("dialog", { class: "win", "aria-labelledby": "win-title" });
   const error = h("p", { class: "win-error", role: "alert" });
