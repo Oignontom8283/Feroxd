@@ -336,7 +336,7 @@ export function openMedia({ share, path, video }) {
  * The preview pane: what the one thing selected looks like (an image, the beginning of a text, a PDF, a player), or
  * how many things are selected. `show(entry|null, count)` changes it; nothing is fetched until it is asked.
  */
-export function previewPane({ share, pathOf, fileIconOf }) {
+export function previewPane({ share, pathOf, fileIconOf, thumbOf = null }) {
   const body = h("div", { class: "fx-preview-body" });
   const pane = h("aside", { class: "fx-preview", "aria-label": t("files.preview") }, body);
   let token = 0;
@@ -377,7 +377,14 @@ export function previewPane({ share, pathOf, fileIconOf }) {
         if (mine === token) message(t("err.generic"));
       }
     } else {
-      body.replaceChildren(h("div", { class: "fx-preview-big" }, fileIconOf(entry, 96)), title, info);
+      // a document with a picture of its first page shows it
+      const big = fileIconOf(entry, 96);
+      const thumb = thumbOf ? thumbOf(entry) : null;
+      if (thumb) {
+        const img = h("img", { class: "fx-preview-img", src: thumb, alt: entry.name });
+        img.addEventListener("error", () => img.replaceWith(h("div", { class: "fx-preview-big" }, big)), { once: true });
+        body.replaceChildren(img, title, info);
+      } else body.replaceChildren(h("div", { class: "fx-preview-big" }, big), title, info);
     }
   }
   return { el: pane, show };

@@ -81,10 +81,13 @@ export async function loadPlace(where) {
   }
 }
 
-/** Whether the server can make a small picture of a file. */
+/** Documents of LibreOffice and of Microsoft Office: they may hold a picture of their first page. */
+const OFFICE = new Set(["odt", "ods", "odp", "odg", "ott", "ots", "otp", "otg", "docx", "docm", "dotx", "xlsx", "xlsm", "xltx", "pptx", "pptm", "potx", "ppsx"]);
+
+/** Whether the server may make a small picture of a file. */
 function thumbable(entry) {
   const kind = kindOf(entry);
-  return kind === "image" || kind === "pdf";
+  return kind === "image" || kind === "pdf" || (kind === "file" && OFFICE.has(extensionOf(entry.name)));
 }
 
 function savePrefs() {
@@ -272,7 +275,7 @@ export function explorerView(data, ctx) {
   // a view and an order of its own, else the ones of every folder (large icons for a folder of pictures)
   const place = atRoot || inBin ? null : placeOf(share, path);
   const own = () => (place ? folderOwn(prefs, place) : {});
-  const pictures = Boolean(place) && mostlyPictures(all.filter((e) => prefs.hidden || !e.name.startsWith(".")), (e) => Boolean(thumbable(e)));
+  const pictures = Boolean(place) && mostlyPictures(all.filter((e) => prefs.hidden || !e.name.startsWith(".")), (e) => kindOf(e) === "image");
   const usualView = () => (pictures ? "icons-large" : prefs.view);
   const sortKey = () => own().sort ?? prefs.sort;
   const sortDesc = () => own().desc ?? prefs.desc;
@@ -356,7 +359,7 @@ export function explorerView(data, ctx) {
   const pathOf = (e) => (e.dir !== undefined ? joinPath(e.dir, e.name) : joinPath(path, e.name));
   /** The results of a search shown instead of the folder: {query, entries, cut}, or null. */
   let results = null;
-  const preview = !atRoot && !pick && !inBin && prefs.preview ? previewPane({ share, pathOf, fileIconOf: (e, size = 20) => fileIcon(e.name, e.kind, size) }) : null;
+  const preview = !atRoot && !pick && !inBin && prefs.preview ? previewPane({ share, pathOf, fileIconOf: (e, size = 20) => fileIcon(e.name, e.kind, size), thumbOf: (e) => thumbOf(e) }) : null;
 
   /** Reads the place again and keeps the selection (after a change made here). */
   async function refresh(select = null) {
