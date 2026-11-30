@@ -180,14 +180,20 @@ let floatingCount = 0;
  * their title bar; the one clicked comes to the front. `tools` go in a bar under the title. Returns `{win, body, close,
  * setTitle}`.
  */
-export function openFloating({ title, body, tools = null, footer = null, width = 760, height = 520, onClose }) {
+/**
+ * A window that does not block the page: moved by its title, resized from its corner, made as big as the page by a
+ * double click on its title (or its button). `beforeClose` may refuse to close (return false, or a promise of false):
+ * an editor with changes not saved asks first.
+ */
+export function openFloating({ title, body, tools = null, footer = null, width = 760, height = 520, onClose, beforeClose }) {
   const titleEl = h("h2", {}, title);
   const closeButton = h("button", { type: "button", class: "win-close", "aria-label": t("app.close") }, icon("close"));
+  const bigButton = h("button", { type: "button", class: "win-close win-max", "aria-label": t("app.maximize"), title: t("app.maximize") }, icon("maximize"));
   const content = h("div", { class: "float-body" }, body);
   const win = h(
     "section",
     { class: "win floating", role: "dialog", "aria-modal": "false" },
-    h("header", {}, titleEl, closeButton),
+    h("header", {}, titleEl, bigButton, closeButton),
     tools ? h("div", { class: "float-tools" }, tools) : null,
     content,
     footer ? h("footer", {}, footer) : null,
@@ -201,13 +207,20 @@ export function openFloating({ title, body, tools = null, footer = null, width =
   const front = () => (win.style.zIndex = String((floatingTop += 1)));
   front();
   win.addEventListener("mousedown", front);
-  function close() {
+  async function close(force = false) {
+    if (!win.isConnected) return;
+    if (!force && beforeClose && (await beforeClose()) === false) return;
     win.remove();
     if (onClose) onClose();
   }
+  const toggleBig = () => win.classList.toggle("maximized");
   closeButton.addEventListener("click", () => close());
+  bigButton.addEventListener("click", toggleBig);
+  win.querySelector("header").addEventListener("dblclick", (e) => {
+    if (!e.target.closest("button")) toggleBig();
+  });
   win.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") close();
+    if (e.key === "Escape" && !e.defaultPrevented) close();
   });
   document.body.append(win);
   movable(win, win.querySelector("header"));

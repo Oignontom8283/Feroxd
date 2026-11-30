@@ -1217,6 +1217,7 @@ fn share_add(
         },
         guest,
         access,
+        recycle: true,
     };
     let done = format!("share {} created on {}", def.name, def.path);
     change_shares(cli, &done, confirm, move |list| {
@@ -2283,6 +2284,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            recycle: true,
         };
         let public = Share {
             name: "Public".to_owned(),

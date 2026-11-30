@@ -11,8 +11,10 @@ const LONG: Duration = Duration::from_secs(30 * 60);
 
 /// A service Feroxd knows.
 pub struct Service {
-    /// Its word in `shares.toml` (`smb`).
+    /// Its word in `shares.toml` (`smb`), or of a tool.
     pub id: &'static str,
+    /// A tool the explorer uses (installed or removed, never started or stopped), not a service of the shares.
+    pub tool: bool,
     /// Its name for people.
     pub label: &'static str,
     /// The program that shows it is installed.
@@ -24,13 +26,25 @@ pub struct Service {
 }
 
 /// The services Feroxd knows.
-pub const SERVICES: &[Service] = &[Service {
-    id: "smb",
-    label: "SMB (Samba)",
-    program: "smbd",
-    packages: &["samba"],
-    units: &["smbd"],
-}];
+pub const SERVICES: &[Service] = &[
+    Service {
+        id: "smb",
+        tool: false,
+        label: "SMB (Samba)",
+        program: "smbd",
+        // with its modules: the recycle bin of the shares is one
+        packages: &["samba", "samba-vfs-modules"],
+        units: &["smbd"],
+    },
+    Service {
+        id: "archives",
+        tool: true,
+        label: "Archives (libarchive: zip, tar, 7z, rar)",
+        program: "bsdtar",
+        packages: &["libarchive-tools"],
+        units: &[],
+    },
+];
 
 /// What is known about a service on this machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -39,6 +53,8 @@ pub struct State {
     pub id: &'static str,
     /// Its name.
     pub label: &'static str,
+    /// A tool (installed or removed only).
+    pub tool: bool,
     /// Is it installed?
     pub installed: bool,
     /// Is it running?
@@ -83,6 +99,7 @@ pub fn states(runner: &dyn Runner) -> Vec<State> {
             State {
                 id: s.id,
                 label: s.label,
+                tool: s.tool,
                 installed,
                 active,
                 enabled,
@@ -201,7 +218,9 @@ mod tests {
         act(&runner, find("smb").unwrap(), Action::Install, &|_| {}).unwrap();
         let calls = runner.calls();
         assert!(
-            calls.contains(&"apt-get install -y --no-install-recommends samba".to_owned()),
+            calls.contains(
+                &"apt-get install -y --no-install-recommends samba samba-vfs-modules".to_owned()
+            ),
             "{calls:?}"
         );
         assert!(calls.contains(&"systemctl enable --now smbd".to_owned()));
@@ -215,7 +234,7 @@ mod tests {
         assert!(
             runner
                 .calls()
-                .contains(&"apt-get remove -y samba".to_owned()),
+                .contains(&"apt-get remove -y samba samba-vfs-modules".to_owned()),
             "not purge: the configuration stays"
         );
     }

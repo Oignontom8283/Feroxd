@@ -89,7 +89,8 @@ fn files_are_written_read_renamed_copied_and_deleted() {
         ),
         "nothing is replaced"
     );
-    s.copy_to("photos", &s, "photos-copy", NOBODY).unwrap();
+    s.copy_replacing("photos", &s, "photos-copy", NOBODY, false)
+        .unwrap();
     assert!(
         d.path().join("photos-copy/a.txt").exists() && d.path().join("photos-copy/2024").is_dir()
     );
@@ -136,4 +137,210 @@ fn big_files_and_dates_after_2038_are_listed_as_they_are() {
     let big = listed.iter().find(|e| e.name == "big.bin").unwrap();
     assert_eq!(big.size, 5 << 30);
     assert_eq!(big.modified, 4_300_000_000);
+}
+
+#[test]
+fn a_conflict_replaces_a_file_merges_a_folder_and_never_mixes_them() {
+    let (dir, share) = share();
+    let root = dir.path();
+    let owner = Owner { uid: None };
+    std::fs::create_dir_all(root.join("a/sub")).unwrap();
+    std::fs::write(root.join("a/sub/x.txt"), "new x").unwrap();
+    std::fs::write(root.join("a/y.txt"), "y").unwrap();
+    std::fs::create_dir_all(root.join("b/a/sub")).unwrap();
+    std::fs::write(root.join("b/a/sub/x.txt"), "old x").unwrap();
+    std::fs::write(root.join("b/a/keep.txt"), "kept").unwrap();
+    // without replace: refused, nothing touched
+    assert!(matches!(
+        share.copy_replacing("a", &share, "b/a", owner, false),
+        Err(FileError::Exists(_))
+    ));
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/a/sub/x.txt")).unwrap(),
+        "old x"
+    );
+    // merge by copying: the file inside is replaced, what was only there stays
+    share
+        .copy_replacing("a", &share, "b/a", owner, true)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/a/sub/x.txt")).unwrap(),
+        "new x"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/a/keep.txt")).unwrap(),
+        "kept"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/a/y.txt")).unwrap(),
+        "y"
+    );
+    assert!(root.join("a/y.txt").exists(), "a copy leaves the source");
+    assert!(
+        std::fs::read_dir(root.join("b/a/sub")).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("feroxd")),
+        "no temporary file left"
+    );
+    // merge by moving: the source folder is gone at the end
+    std::fs::write(root.join("a/sub/x.txt"), "newer x").unwrap();
+    share.move_to("a", "b/a", true).unwrap();
+    assert!(!root.join("a").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("b/a/sub/x.txt")).unwrap(),
+        "newer x"
+    );
+    // a file and a folder never replace each other
+    std::fs::write(root.join("f"), "file").unwrap();
+    std::fs::create_dir(root.join("d")).unwrap();
+    std::fs::create_dir(root.join("d/f")).unwrap();
+    assert!(share.move_to("f", "d/f", true).is_err());
+    assert!(
+        share
+            .copy_replacing("f", &share, "d/f", owner, true)
+            .is_err()
+    );
+    assert!(root.join("d/f").is_dir() && root.join("f").is_file());
+    // a folder is not merged into itself
+    assert!(share.move_to("b", "b/a", true).is_err());
+    // a move without conflict is a plain rename
+    share.move_to("f", "d/g", false).unwrap();
+    assert_eq!(std::fs::read_to_string(root.join("d/g")).unwrap(), "file");
+}
+
+#[test]
+fn the_recycle_bin_keeps_the_tree_gives_back_and_keeps_its_owner_out_of_the_others() {
+    let (dir, _) = share();
+    let root = dir.path();
+    let anna = Share::open_as(root.to_str().unwrap(), "anna").unwrap();
+    // put in the bin where it was, a second one of the same name kept apart
+    let went = anna.to_bin("photos/a.txt", "anna", NOBODY).unwrap();
+    assert_eq!(went, ".recycle/anna/photos/a.txt");
+    std::fs::write(root.join("photos/a.txt"), "again").unwrap();
+    assert_eq!(
+        anna.to_bin("photos/a.txt", "anna", NOBODY).unwrap(),
+        ".recycle/anna/photos/Copy #1 of a.txt"
+    );
+    assert!(!root.join("photos/a.txt").exists());
+    // a folder goes whole
+    assert_eq!(
+        anna.to_bin("photos/2024", "anna", NOBODY).unwrap(),
+        ".recycle/anna/photos/2024"
+    );
+    // put back where it was; its place taken: under a free name
+    std::fs::write(root.join("photos/a.txt"), "new").unwrap();
+    assert_eq!(
+        anna.restore(".recycle/anna/photos/a.txt", "anna", NOBODY)
+            .unwrap(),
+        "photos/a (2).txt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("photos/a (2).txt")).unwrap(),
+        "hello"
+    );
+    // its folder gone meanwhile: made again
+    std::fs::remove_dir_all(root.join("photos")).unwrap();
+    assert_eq!(
+        anna.restore(".recycle/anna/photos/2024", "anna", NOBODY)
+            .unwrap(),
+        "photos/2024"
+    );
+    assert!(root.join("photos/2024").is_dir());
+    // the bin of another account cannot be reached, by any way
+    std::fs::create_dir_all(root.join(".recycle/bob")).unwrap();
+    std::fs::write(root.join(".recycle/bob/secret.txt"), "bob's").unwrap();
+    assert!(anna.list(".recycle/bob").is_err());
+    assert!(anna.list(".recycle").is_err());
+    assert!(anna.open_file(".recycle/bob/secret.txt").is_err());
+    assert!(anna.delete(".recycle/bob/secret.txt").is_err());
+    assert!(anna.rename(".recycle/bob/secret.txt", "mine.txt").is_err());
+    assert!(
+        anna.restore(".recycle/bob/secret.txt", "anna", NOBODY)
+            .is_err()
+    );
+    assert!(anna.list(".recycle/anna").is_ok());
+    // the purge: nothing is old enough, then everything is (the moment of deletion is when the entry changed)
+    let all = Share::open(root.to_str().unwrap()).unwrap();
+    assert_eq!(all.purge_bins(0).unwrap().0, 0);
+    let (files, _) = all.purge_bins(i64::MAX).unwrap();
+    assert_eq!(files, 2, "anna's copy and bob's file");
+    assert!(
+        root.join(".recycle").is_dir()
+            && std::fs::read_dir(root.join(".recycle")).unwrap().count() == 0,
+        "empty folders go"
+    );
+    assert!(
+        root.join("photos/2024").is_dir() && root.join("readme.md").exists(),
+        "nothing outside the bins is touched"
+    );
+}
+
+#[test]
+fn what_feroxd_makes_the_group_may_write_whatever_the_umask() {
+    let (dir, share) = share();
+    let root = dir.path();
+    share.make_dir("made", NOBODY).unwrap();
+    drop(share.create_file("made/new.txt", false, NOBODY).unwrap());
+    let mode = |p: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(root.join(p))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    assert_eq!(mode("made"), 0o2775);
+    assert_eq!(mode("made/new.txt"), 0o664);
+    // what a program made with umask 022 is opened up, the execution bits kept
+    std::fs::create_dir_all(root.join("x/y")).unwrap();
+    std::fs::write(root.join("x/y/run.sh"), "#!/bin/sh").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join("x/y"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(
+            root.join("x/y/run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+    share.open_to_group("x");
+    assert_eq!(mode("x/y"), 0o2775);
+    assert_eq!(mode("x/y/run.sh"), 0o775);
+}
+
+#[test]
+fn search_by_words_or_wildcards_and_walk_the_tree() {
+    assert!(matches("Facture Janvier 2025.pdf", "janvier 2025"));
+    assert!(matches("Facture Janvier 2025.pdf", "*.PDF"));
+    assert!(matches("a1.txt", "a?.txt"));
+    assert!(!matches("a12.txt", "a?.txt"));
+    assert!(!matches("notes.txt", "facture"));
+    assert!(!matches("x", "  "));
+    let (dir, share) = share();
+    std::fs::write(dir.path().join("photos/2024/b.txt"), "x").unwrap();
+    let mut seen = Vec::new();
+    let whole = share.walk(
+        "",
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        &mut |d, e| {
+            seen.push(format!("{d}|{}", e.name));
+            true
+        },
+    );
+    assert!(whole);
+    assert!(seen.contains(&"photos/2024|b.txt".to_owned()), "{seen:?}");
+    let mut n = 0;
+    assert!(
+        !share.walk(
+            "",
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &mut |_, _| {
+                n += 1;
+                n < 2
+            }
+        ),
+        "stops when asked"
+    );
 }

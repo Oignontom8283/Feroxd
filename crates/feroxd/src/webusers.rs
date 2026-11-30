@@ -9,11 +9,11 @@
 //! permission.
 
 use crate::permissions;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, value};
 
 /// The name of the administrator, which is not an account of Linux or Samba.
 pub const ADMIN: &str = "admin";
@@ -36,6 +36,75 @@ pub struct Record {
 pub struct Prefs {
     /// The widgets of the home page, in order. Empty means the person never chose: the default set is shown.
     pub home: Vec<String>,
+    /// How the person left the file explorer.
+    pub explorer: Option<ExplorerPrefs>,
+}
+
+/// How a person left the file explorer: the view, the columns and their widths, the order, what is shown.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplorerPrefs {
+    pub view: String,
+    pub columns: Vec<ExplorerColumn>,
+    pub sort: String,
+    pub desc: bool,
+    pub hidden: bool,
+    pub extensions: bool,
+    pub compact: bool,
+    /// The preview pane is open.
+    #[serde(default)]
+    pub preview: bool,
+}
+
+/// A column of the details view of the explorer, and its width in pixels.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplorerColumn {
+    pub id: String,
+    pub width: u32,
+}
+
+/// The views and the columns the explorer knows (see ui/explorer/model.js).
+pub const EXPLORER_VIEWS: [&str; 5] = [
+    "details",
+    "list",
+    "icons-small",
+    "icons-medium",
+    "icons-large",
+];
+pub const EXPLORER_COLUMNS: [&str; 5] = ["name", "modified", "type", "size", "extension"];
+
+impl ExplorerPrefs {
+    /// Refuses what the explorer would not know what to do with.
+    ///
+    /// # Errors
+    /// A view, a column or a sort that does not exist, a column twice, a width out of 40–2000 pixels.
+    pub fn check(&self) -> Result<(), String> {
+        if !EXPLORER_VIEWS.contains(&self.view.as_str()) {
+            return Err(format!("{:?} is not a view of the explorer", self.view));
+        }
+        if !EXPLORER_COLUMNS.contains(&self.sort.as_str()) {
+            return Err(format!("{:?} is not a column of the explorer", self.sort));
+        }
+        if self.columns.is_empty() || self.columns.len() > EXPLORER_COLUMNS.len() {
+            return Err("the explorer needs between one column and all of them".to_owned());
+        }
+        for (i, c) in self.columns.iter().enumerate() {
+            if !EXPLORER_COLUMNS.contains(&c.id.as_str()) {
+                return Err(format!("{:?} is not a column of the explorer", c.id));
+            }
+            if self.columns[..i].iter().any(|o| o.id == c.id) {
+                return Err(format!("the column {:?} is given twice", c.id));
+            }
+            if !(40..=2000).contains(&c.width) {
+                return Err(format!(
+                    "the column {:?} must be 40 to 2000 pixels wide",
+                    c.id
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -310,6 +379,55 @@ impl WebUsers {
         Ok(file.prefs.get(name).map(|p| p.home.clone()))
     }
 
+    /// How a person left the file explorer, if they changed anything.
+    ///
+    /// # Errors
+    /// If the file cannot be read.
+    pub fn explorer_prefs(&self, name: &str) -> Result<Option<ExplorerPrefs>, String> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read {}: {e}", self.path.display())),
+        };
+        let file: FileContent = toml::from_str(&text)
+            .map_err(|e| format!("{} cannot be read: {e}", self.path.display()))?;
+        Ok(file.prefs.get(name).and_then(|p| p.explorer.clone()))
+    }
+
+    /// Keeps how a person left the file explorer (a table `[prefs.NAME.explorer]` of the file).
+    ///
+    /// # Errors
+    /// If the settings are not ones the explorer knows (see [`ExplorerPrefs::check`]), or the file cannot be written.
+    pub fn set_explorer_prefs(&self, name: &str, p: &ExplorerPrefs) -> Result<(), String> {
+        p.check()?;
+        self.edit_doc(|doc| {
+            let prefs = implicit_table(doc, "prefs")?;
+            let person = prefs
+                .entry(name)
+                .or_insert_with(|| Item::Table(Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| format!("prefs.{name} is not a table in the file"))?;
+            let mut t = Table::new();
+            t["view"] = value(p.view.as_str());
+            t["sort"] = value(p.sort.as_str());
+            t["desc"] = value(p.desc);
+            t["hidden"] = value(p.hidden);
+            t["extensions"] = value(p.extensions);
+            t["compact"] = value(p.compact);
+            t["preview"] = value(p.preview);
+            let mut columns = Array::new();
+            for c in &p.columns {
+                let mut column = InlineTable::new();
+                column.insert("id", c.id.as_str().into());
+                column.insert("width", i64::from(c.width).into());
+                columns.push(column);
+            }
+            t["columns"] = value(columns);
+            person["explorer"] = Item::Table(t);
+            Ok(())
+        })
+    }
+
     /// Sets what a person sees on the home page (an empty list means nothing at all).
     ///
     /// # Errors
@@ -540,5 +658,56 @@ mod tests {
             WebUsers::beside(Path::new("/etc/feroxd/config.toml")),
             PathBuf::from("/etc/feroxd/users.toml")
         );
+    }
+
+    #[test]
+    fn how_a_person_left_the_explorer_is_kept_and_checked() {
+        let (_d, s) = store();
+        assert_eq!(s.explorer_prefs("anna").unwrap(), None);
+        let p = ExplorerPrefs {
+            view: "details".to_owned(),
+            columns: vec![
+                ExplorerColumn {
+                    id: "name".to_owned(),
+                    width: 320,
+                },
+                ExplorerColumn {
+                    id: "size".to_owned(),
+                    width: 90,
+                },
+            ],
+            sort: "size".to_owned(),
+            desc: true,
+            hidden: false,
+            extensions: true,
+            compact: false,
+            preview: true,
+        };
+        s.set_home_widgets("anna", &["uptime".to_owned()]).unwrap();
+        s.set_explorer_prefs("anna", &p).unwrap();
+        assert_eq!(s.explorer_prefs("anna").unwrap(), Some(p.clone()));
+        assert_eq!(
+            s.home_widgets("anna").unwrap(),
+            Some(vec!["uptime".to_owned()]),
+            "the home page is kept"
+        );
+        let text = std::fs::read_to_string(dir_file(&s)).unwrap();
+        assert!(text.contains("[prefs.anna.explorer]"), "{text}");
+        let mut bad = p.clone();
+        bad.columns[1].id = "name".to_owned();
+        assert!(
+            s.set_explorer_prefs("anna", &bad).is_err(),
+            "a column twice"
+        );
+        let mut bad = p.clone();
+        bad.columns[0].width = 5;
+        assert!(s.set_explorer_prefs("anna", &bad).is_err());
+        let mut bad = p;
+        bad.view = "<script>".to_owned();
+        assert!(s.set_explorer_prefs("anna", &bad).is_err());
+    }
+
+    fn dir_file(s: &WebUsers) -> PathBuf {
+        s.path.clone()
     }
 }

@@ -3,6 +3,7 @@
 
 mod accounts;
 mod api;
+mod archives;
 mod auth;
 mod cli;
 mod config;
@@ -24,6 +25,7 @@ mod storage;
 mod tar;
 mod ui;
 mod updates;
+mod uploads;
 mod webusers;
 
 use std::process::ExitCode;

@@ -8,6 +8,8 @@ struct Asset {
     path: &'static str,
     mime: &'static str,
     body: &'static [u8],
+    /// `gzip` when the file is kept compressed (the browser undoes it).
+    encoding: Option<&'static str>,
 }
 
 macro_rules! asset {
@@ -16,6 +18,15 @@ macro_rules! asset {
             path: $path,
             mime: $mime,
             body: include_bytes!(concat!("../ui/", $file)),
+            encoding: None,
+        }
+    };
+    ($path:literal, $mime:expr, $file:literal, gzip) => {
+        Asset {
+            path: $path,
+            mime: $mime,
+            body: include_bytes!(concat!("../ui/", $file)),
+            encoding: Some("gzip"),
         }
     };
 }
@@ -39,6 +50,23 @@ const ASSETS: &[Asset] = &[
     asset!("/disk-model.js", JS, "disk-model.js"),
     asset!("/widgets.js", JS, "widgets.js"),
     asset!("/i18n.js", JS, "i18n.js"),
+    asset!("/icons.js", JS, "icons.js"),
+    asset!("/explorer/model.js", JS, "explorer/model.js"),
+    asset!("/explorer/view.js", JS, "explorer/view.js"),
+    asset!("/explorer/viewers.js", JS, "explorer/viewers.js"),
+    asset!("/explorer/transfers.js", JS, "explorer/transfers.js"),
+    // the file and folder icons of the explorer (Material Icon Theme, see tools/icons/update.py), kept compressed
+    asset!(
+        "/icons/material.json.gz",
+        "application/json",
+        "icons/material.json.gz",
+        gzip
+    ),
+    asset!(
+        "/icons/LICENSE-material.txt",
+        "text/plain; charset=utf-8",
+        "icons/LICENSE-material.txt"
+    ),
     asset!("/pages/account.js", JS, "pages/account.js"),
     asset!("/pages/disks.js", JS, "pages/disks.js"),
     asset!("/pages/files.js", JS, "pages/files.js"),
@@ -75,6 +103,12 @@ pub async fn serve(method: Method, uri: Uri) -> Response {
             let mut response = Response::new(body);
             if let Ok(value) = header::HeaderValue::from_str(asset.mime) {
                 response.headers_mut().insert(header::CONTENT_TYPE, value);
+            }
+            if let Some(encoding) = asset.encoding {
+                response.headers_mut().insert(
+                    header::CONTENT_ENCODING,
+                    header::HeaderValue::from_static(encoding),
+                );
             }
             response
         }

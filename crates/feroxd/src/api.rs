@@ -279,6 +279,12 @@ pub fn router(state: Shared) -> Router {
                 .put(home_put)
                 .layer(DefaultBodyLimit::max(limit)),
         )
+        .route(
+            "/api/me/explorer",
+            get(explorer_get)
+                .put(explorer_put)
+                .layer(DefaultBodyLimit::max(limit)),
+        )
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
         .route("/api/journal/info", get(journal_info))
@@ -333,6 +339,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/me/shares", get(my_shares))
         .route("/api/services/{id}/{action}", post(service_act))
         .route("/api/tasks", get(tasks))
+        .route("/api/me/tasks/{id}", get(my_task))
+        .route("/api/me/tasks/{id}/cancel", post(my_task_cancel))
         .route(
             "/api/settings",
             get(settings)
@@ -395,15 +403,16 @@ async fn security_headers(mut response: Response) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    // Only the program's own scripts and styles run; nothing is loaded from elsewhere or embedded in a page.
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
+    // a file of a share sets its own, stricter rules (see api/files.rs): they are kept
+    h.entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
+    // Only the program's own scripts and styles run; nothing is loaded from elsewhere. The windows of the explorer
+    // show files of the shares (PDF, video…) from the same site.
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(
             "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; \
-             base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-        ),
-    );
+             media-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ));
     h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -753,6 +762,34 @@ async fn home_put(
     }))
 }
 
+/// How the person left the file explorer (`null` when they never changed anything).
+async fn explorer_get(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<Option<crate::webusers::ExplorerPrefs>>, ApiError> {
+    state
+        .webusers
+        .explorer_prefs(&who.user)
+        .map(Json)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+/// Keeps how the person left the file explorer.
+async fn explorer_put(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<crate::webusers::ExplorerPrefs>,
+) -> Result<Json<Changed>, ApiError> {
+    state
+        .webusers
+        .set_explorer_prefs(&who.user, &body)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(Changed {
+        ok: true,
+        warning: None,
+    }))
+}
+
 #[derive(Serialize)]
 struct PermissionView {
     #[serde(flatten)]
@@ -855,6 +892,11 @@ struct MyShare {
     total_bytes: Option<u64>,
     used_bytes: Option<u64>,
     available_bytes: Option<u64>,
+    /// The name of the machine on the network, to write the path of the share for Windows (`\\NAS\Share`) or
+    /// macOS and Linux (`smb://NAS/Share`) when Samba serves it.
+    host: Option<String>,
+    /// What is deleted goes to a recycle bin (`.recycle/NAME` in the share, NAME the account).
+    recycle: bool,
 }
 
 /// The shares the person logged in may open, with what they may do there, as `shares.toml` says. Whoever holds every
@@ -884,12 +926,24 @@ async fn my_shares(
 ) -> Result<Json<Vec<MyShare>>, ApiError> {
     who.require_any(&state, &["shares.stats", "files.browse"])?;
     blocking(move || {
+        let host = state
+            .source
+            .read("/proc/sys/kernel/hostname")
+            .ok()
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty());
         Ok(Json(
             shares_of_user(&state, &who.user)
                 .into_iter()
                 .map(|(s, right)| {
                     let usage = state.source.usage(&s.path).ok();
                     MyShare {
+                        host: if s.services.iter().any(|x| x == "smb") {
+                            host.clone()
+                        } else {
+                            None
+                        },
+                        recycle: s.recycle,
                         total_bytes: usage.as_ref().map(|u| u.total_bytes),
                         used_bytes: usage.as_ref().map(|u| u.used_bytes),
                         available_bytes: usage.as_ref().map(|u| u.available_bytes),
@@ -1202,6 +1256,55 @@ struct TaskRow {
     state: &'static str,
     detail: Option<String>,
     lines: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct MyTask {
+    state: &'static str,
+    progress: Option<u8>,
+    detail: Option<String>,
+}
+
+fn own_task(state: &AppState, who: &Authed, id: u32) -> Result<feroxd_core::tasks::Task, ApiError> {
+    state
+        .tasks
+        .get(feroxd_core::tasks::TaskId(id))
+        .filter(|t| t.owner.as_deref() == Some(who.user.as_str()))
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such task of yours"))
+}
+
+/// A task the person started (an archive being made…): where it stands.
+async fn my_task(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(id): Path<u32>,
+) -> Result<Json<MyTask>, ApiError> {
+    let t = own_task(&state, &who, id)?;
+    let (name, detail) = match t.state {
+        TaskState::Running => ("running", None),
+        TaskState::Succeeded => ("succeeded", None),
+        TaskState::Failed(m) => ("failed", Some(m)),
+        TaskState::Stopped(m) => ("stopped", Some(m)),
+    };
+    Ok(Json(MyTask {
+        state: name,
+        progress: t.progress,
+        detail,
+    }))
+}
+
+/// Asks a task the person started to stop.
+async fn my_task_cancel(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(id): Path<u32>,
+) -> Result<Json<Changed>, ApiError> {
+    let t = own_task(&state, &who, id)?;
+    state.tasks.cancel(t.id);
+    Ok(Json(Changed {
+        ok: true,
+        warning: None,
+    }))
 }
 
 async fn tasks(State(state): State<Shared>, who: Authed) -> Result<Json<Vec<TaskRow>>, ApiError> {
@@ -1982,6 +2085,9 @@ struct ShareBody {
     guest: bool,
     #[serde(default)]
     access: std::collections::BTreeMap<String, crate::shares::Right>,
+    /// What is deleted goes to the recycle bin.
+    #[serde(default = "yes")]
+    recycle: bool,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
@@ -1989,6 +2095,10 @@ struct ShareBody {
 
 fn smb_only() -> Vec<String> {
     vec!["smb".to_owned()]
+}
+
+const fn yes() -> bool {
+    true
 }
 
 impl ShareBody {
@@ -2001,6 +2111,7 @@ impl ShareBody {
                 services: self.services,
                 guest: self.guest,
                 access: self.access,
+                recycle: self.recycle,
             },
             self.confirm,
         )
@@ -2526,7 +2637,7 @@ async fn member_remove(
     .await
 }
 
-mod files;
+pub(crate) mod files;
 
 #[cfg(test)]
 mod tests;

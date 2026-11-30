@@ -29,6 +29,7 @@ const FIELDS = [
   ["log_dir", "text", "settings.log_dir", ""],
   ["log_retention_days", "number", "settings.log_days", "settings.h.zero"],
   ["log_max_megabytes", "number", "settings.log_mb", "settings.h.zero"],
+  ["recycle_days", "number", "settings.recycle_days", "settings.h.recycle"],
   ["state_dir", "text", "settings.state_dir", ""],
   ["updates.enabled", "bool", "updates.enabled", ""],
   ["updates.interval_days", "number", "settings.upd_days", ""],
@@ -146,9 +147,11 @@ function servicesPanel(services, reload) {
       ],
     });
   const rows = services.map((svc) => {
-    const tag = !svc.installed ? ["off", t("services.not_installed")] : svc.active ? ["on", t("services.active")] : ["stopped", t("services.stopped")];
+    const tag = !svc.installed ? ["off", t("services.not_installed")] : svc.tool ? ["on", t("services.installed")] : svc.active ? ["on", t("services.active")] : ["stopped", t("services.stopped")];
     const buttons = [];
-    if (!svc.installed) {
+    if (svc.tool && svc.installed) {
+      // a tool is installed or removed, never started or stopped
+    } else if (!svc.installed) {
       buttons.push(button(t("services.install"), { iconName: "plus", kind: "primary", disabled: !manage || !svc.can_install, onClick: () => act(svc, "install", t("services.install_title", { name: svc.label }), t("services.install_text"), false) }));
     } else if (svc.active) {
       buttons.push(button(t("services.stop"), { iconName: "power", disabled: !manage, onClick: () => act(svc, "stop", t("services.stop_title", { name: svc.label }), t("services.stop_text"), true) }));

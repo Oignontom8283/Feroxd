@@ -116,10 +116,14 @@ pub struct Entry {
     pub size: u64,
     /// When it was last changed, in seconds since 1970.
     pub modified: i64,
+    /// When its entry last changed (renamed, moved: in a recycle bin, when it was deleted), in seconds since 1970.
+    pub changed: i64,
 }
 
 /// The folder of a share, opened once; every path is taken from it.
 pub struct Share {
+    /// Opened for one account: of the recycle bins (`.recycle/NAME`), only its own may be reached.
+    bin_of: Option<String>,
     root: OwnedFd,
 }
 
@@ -135,7 +139,31 @@ impl Share {
             Mode::empty(),
         )
         .map_err(|e| from_errno(folder, e))?;
-        Ok(Self { root })
+        Ok(Self { root, bin_of: None })
+    }
+
+    /// The share for one account: the recycle bins of the others cannot be reached through it.
+    ///
+    /// # Errors
+    /// As [`Share::open`].
+    pub fn open_as(folder: &str, account: &str) -> Result<Self, FileError> {
+        let mut share = Self::open(folder)?;
+        share.bin_of = Some(account.to_owned());
+        Ok(share)
+    }
+
+    /// The names of a path, checked; a path into the recycle bin of another account is refused.
+    fn names<'p>(&self, path: &'p str) -> Result<Vec<&'p str>, FileError> {
+        let names = split(path)?;
+        if let (Some(me), Some(first)) = (&self.bin_of, names.first())
+            && *first == crate::shares::RECYCLE_DIR
+            && names.get(1) != Some(&me.as_str())
+        {
+            return Err(FileError::NotFound(format!(
+                "{path}: only your own recycle bin can be opened"
+            )));
+        }
+        Ok(names)
     }
 
     /// Opens a folder inside the share (`[]` is the share itself).
@@ -157,7 +185,7 @@ impl Share {
 
     /// The folder that holds the last name of `path`, and that name.
     fn parent<'p>(&self, path: &'p str) -> Result<(OwnedFd, &'p str), FileError> {
-        let names = split(path)?;
+        let names = self.names(path)?;
         let Some((last, parents)) = names.split_last() else {
             return Err(FileError::Invalid(
                 "the folder of the share itself cannot be changed".to_owned(),
@@ -171,13 +199,14 @@ impl Share {
     /// # Errors
     /// If the folder cannot be opened or read.
     pub fn list(&self, path: &str) -> Result<Vec<Entry>, FileError> {
-        let dir = self.dir(&split(path)?)?;
+        let dir = self.dir(&self.names(path)?)?;
         // reading through the descriptor keeps the folder that was opened, wherever its path leads now
         let read = std::fs::read_dir(format!("/proc/self/fd/{}", rustix_fd_number(&dir)))
             .map_err(|e| from_io(path, &e))?;
         let mut out = Vec::new();
         for entry in read.flatten() {
             let Ok(meta) = entry.metadata() else { continue };
+            let times = times_at(&dir, &entry.file_name());
             let ft = meta.file_type();
             let kind = if ft.is_dir() {
                 "dir"
@@ -192,7 +221,8 @@ impl Share {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 kind,
                 size: if ft.is_file() { meta.len() } else { 0 },
-                modified: modified_at(&dir, &entry.file_name()),
+                modified: times.0,
+                changed: times.1,
             });
         }
         out.sort_by(|a, b| {
@@ -208,7 +238,7 @@ impl Share {
     /// # Errors
     /// If it is not a file, or cannot be opened.
     pub fn open_file(&self, path: &str) -> Result<File, FileError> {
-        let names = split(path)?;
+        let names = self.names(path)?;
         if names.is_empty() {
             return Err(FileError::Invalid(
                 "the share itself is a folder".to_owned(),
@@ -247,8 +277,35 @@ impl Share {
             BENEATH,
         )
         .map_err(|e| from_errno(path, e))?;
-        give(&fd, owner);
+        if !replace {
+            // as Samba makes them in a share (create mask 0664), whatever the umask of the service
+            let _ = rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o664));
+        }
+        give(&fd, &dir, owner);
         Ok(File::from(fd))
+    }
+
+    /// Opens a file that is there to write into it, without emptying it (an upload goes on where it stopped).
+    ///
+    /// # Errors
+    /// If it is not a file, or cannot be opened.
+    pub fn open_write(&self, path: &str) -> Result<File, FileError> {
+        let names = self.names(path)?;
+        let fd = rustix::fs::openat2(
+            self.root.as_fd(),
+            names.join("/").as_str(),
+            OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            BENEATH,
+        )
+        .map_err(|e| from_errno(path, e))?;
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|e| from_io(path, &e))?;
+        if meta.is_file() {
+            Ok(file)
+        } else {
+            Err(FileError::Invalid(format!("{path} is not a file")))
+        }
     }
 
     /// Makes a folder.
@@ -266,7 +323,9 @@ impl Share {
             Mode::empty(),
             BENEATH,
         ) {
-            give(&made, owner);
+            // as Samba makes them in a share (directory mask 2775), whatever the umask of the service
+            let _ = rustix::fs::fchmod(&made, Mode::from_raw_mode(0o2775));
+            give(&made, &dir, owner);
         }
         Ok(())
     }
@@ -296,19 +355,96 @@ impl Share {
         delete_in(&dir, OsStr::new(name)).map_err(|e| from_errno(path, e))
     }
 
-    /// Copies a file or a folder (with what it holds) to `to` in `target` (this share or another). Links are copied
-    /// as nothing: they are skipped. What is made is given to `owner`.
+    /// What kind of thing is at a path (a link is not followed), or None when nothing is there.
+    fn kind_at(&self, path: &str) -> Result<Option<rustix::fs::FileType>, FileError> {
+        let names = self.names(path)?;
+        let joined = names.join("/");
+        match rustix::fs::statat(
+            self.root.as_fd(),
+            if joined.is_empty() {
+                "."
+            } else {
+                joined.as_str()
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(st) => Ok(Some(rustix::fs::FileType::from_raw_mode(st.st_mode))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(e) => Err(from_errno(path, e)),
+        }
+    }
+
+    /// Moves something inside the share to `to`. With `replace`, what is there is replaced: a file by a file (at
+    /// once, nothing in between is ever seen), a folder by a folder is merged (each thing moved in, the same rule
+    /// inside). Without it, nothing is replaced.
     ///
     /// # Errors
-    /// If a path is not acceptable, something is already at `to`, or something cannot be read or written.
-    pub fn copy_to(
+    /// If a path is not acceptable, something is at `to` and `replace` is false, a folder and a file would replace
+    /// each other, or something cannot be moved.
+    pub fn move_to(&self, from: &str, to: &str, replace: bool) -> Result<(), FileError> {
+        let there = self.kind_at(to)?;
+        if there.is_none() {
+            return self.rename(from, to);
+        }
+        if !replace {
+            return Err(FileError::Exists(format!(
+                "{to}: something with this name is already there"
+            )));
+        }
+        let here = self
+            .kind_at(from)?
+            .ok_or_else(|| FileError::NotFound(format!("{from}: nothing is there")))?;
+        let dir = rustix::fs::FileType::Directory;
+        match (here == dir, there == Some(dir)) {
+            (false, false) => {
+                let (from_dir, from_name) = self.parent(from)?;
+                let (to_dir, to_name) = self.parent(to)?;
+                rustix::fs::renameat(from_dir.as_fd(), from_name, to_dir.as_fd(), to_name)
+                    .map_err(|e| from_errno(from, e))
+            }
+            (true, true) => {
+                if to
+                    .trim_matches('/')
+                    .starts_with(&format!("{}/", from.trim_matches('/')))
+                {
+                    return Err(FileError::Invalid(
+                        "a folder cannot be moved into itself".to_owned(),
+                    ));
+                }
+                for entry in self.list(from)? {
+                    self.move_to(
+                        &format!("{from}/{}", entry.name),
+                        &format!("{to}/{}", entry.name),
+                        true,
+                    )?;
+                }
+                let (dir_fd, name) = self.parent(from)?;
+                rustix::fs::unlinkat(dir_fd.as_fd(), name, AtFlags::REMOVEDIR)
+                    .map_err(|e| from_errno(from, e))
+            }
+            _ => Err(FileError::Exists(format!(
+                "{to}: a folder and a file cannot replace each other"
+            ))),
+        }
+    }
+
+    /// Copies a file or a folder (with what it holds) to `to` in `target` (this share or another). Links are copied
+    /// as nothing: they are skipped. What is made is given to `owner`. Without `replace`, nothing is replaced; with
+    /// it, a file replaces a file (written beside it, then put in its place at once) and a folder is merged into a
+    /// folder (the same rule inside).
+    ///
+    /// # Errors
+    /// If a path is not acceptable, something is in the way and `replace` is false, a folder and a file would replace
+    /// each other, or something cannot be read or written.
+    pub fn copy_replacing(
         &self,
         from: &str,
         target: &Share,
         to: &str,
         owner: Owner,
+        replace: bool,
     ) -> Result<(), FileError> {
-        let names = split(from)?;
+        let names = self.names(from)?;
         let joined = names.join("/");
         let meta = rustix::fs::statat(
             self.root.as_fd(),
@@ -322,7 +458,7 @@ impl Share {
         .map_err(|e| from_errno(from, e))?;
         let kind = rustix::fs::FileType::from_raw_mode(meta.st_mode);
         if kind == rustix::fs::FileType::Directory {
-            if !split(to)?.is_empty()
+            if !self.names(to)?.is_empty()
                 && to
                     .trim_matches('/')
                     .starts_with(&format!("{}/", from.trim_matches('/')))
@@ -332,26 +468,273 @@ impl Share {
                     "a folder cannot be copied into itself".to_owned(),
                 ));
             }
-            target.make_dir(to, owner)?;
+            match target.kind_at(to)? {
+                None => target.make_dir(to, owner)?,
+                Some(rustix::fs::FileType::Directory) if replace => {}
+                Some(rustix::fs::FileType::Directory) => {
+                    return Err(FileError::Exists(format!(
+                        "{to}: something with this name is already there"
+                    )));
+                }
+                Some(_) => {
+                    return Err(FileError::Exists(format!(
+                        "{to}: a folder and a file cannot replace each other"
+                    )));
+                }
+            }
             for entry in self.list(from)? {
                 if entry.kind == "dir" || entry.kind == "file" {
-                    self.copy_to(
+                    self.copy_replacing(
                         &format!("{from}/{}", entry.name),
                         target,
                         &format!("{to}/{}", entry.name),
                         owner,
+                        replace,
                     )?;
                 }
             }
             Ok(())
         } else if kind == rustix::fs::FileType::RegularFile {
             let mut src = self.open_file(from)?;
-            let mut dst = target.create_file(to, false, owner)?;
-            io::copy(&mut src, &mut dst).map_err(|e| from_io(to, &e))?;
-            Ok(())
+            match target.kind_at(to)? {
+                None => {
+                    let mut dst = target.create_file(to, false, owner)?;
+                    io::copy(&mut src, &mut dst).map_err(|e| from_io(to, &e))?;
+                    Ok(())
+                }
+                Some(rustix::fs::FileType::RegularFile) if replace => {
+                    // written under a hidden name beside it, then put in its place: the old file stays whole until then
+                    let (dir, name) = target.parent(to)?;
+                    let temp = format!(".{name}.feroxd-{}", std::process::id());
+                    let temp_path = match to.trim_matches('/').rsplit_once('/') {
+                        Some((d, _)) => format!("{d}/{temp}"),
+                        None => temp.clone(),
+                    };
+                    let written = (|| {
+                        let mut dst = target.create_file(&temp_path, true, owner)?;
+                        io::copy(&mut src, &mut dst).map_err(|e| from_io(to, &e))?;
+                        rustix::fs::renameat(dir.as_fd(), temp.as_str(), dir.as_fd(), name)
+                            .map_err(|e| from_errno(to, e))
+                    })();
+                    if written.is_err() {
+                        let _ = rustix::fs::unlinkat(dir.as_fd(), temp.as_str(), AtFlags::empty());
+                    }
+                    written
+                }
+                Some(rustix::fs::FileType::RegularFile) => Err(FileError::Exists(format!(
+                    "{to}: something with this name is already there"
+                ))),
+                Some(_) => Err(FileError::Exists(format!(
+                    "{to}: a folder and a file cannot replace each other"
+                ))),
+            }
         } else {
             Ok(())
         }
+    }
+
+    /// Makes the folders of `path` that are missing (each given to `owner`).
+    ///
+    /// # Errors
+    /// If the path is not acceptable, a part of it is a file, or a folder cannot be made.
+    pub fn make_dirs(&self, path: &str, owner: Owner) -> Result<(), FileError> {
+        let names = self.names(path)?;
+        // the path as a whole was checked; its first steps (`.recycle` alone) are made without the check
+        let open = Self {
+            root: self.root.try_clone().map_err(|e| from_io(path, &e))?,
+            bin_of: None,
+        };
+        for i in 1..=names.len() {
+            let part = names[..i].join("/");
+            match open.kind_at(&part)? {
+                None => open.make_dir(&part, owner)?,
+                Some(rustix::fs::FileType::Directory) => {}
+                Some(_) => return Err(FileError::Exists(format!("{part} is not a folder"))),
+            }
+        }
+        Ok(())
+    }
+
+    /// Puts something in the recycle bin of `account`, where it was in the share (`.recycle/NAME/its/path`), as
+    /// Samba's `vfs_recycle` does with `keeptree`: a second thing of the same name becomes "Copy #1 of …". Returns
+    /// where it went.
+    ///
+    /// # Errors
+    /// If the path is not acceptable, nothing is there, or it cannot be moved (another file system: nothing moves).
+    pub fn to_bin(&self, path: &str, account: &str, owner: Owner) -> Result<String, FileError> {
+        let rel = self.names(path)?.join("/");
+        let bin = format!("{}/{account}", crate::shares::RECYCLE_DIR);
+        let (dir, leaf) = match rel.rsplit_once('/') {
+            Some((d, l)) => (format!("{bin}/{d}"), l.to_owned()),
+            None => (bin, rel.clone()),
+        };
+        self.make_dirs(&dir, owner)?;
+        let mut target = format!("{dir}/{leaf}");
+        let mut n = 1;
+        while self.exists_at(&target) {
+            target = format!("{dir}/Copy #{n} of {leaf}");
+            n += 1;
+        }
+        self.rename(&rel, &target)?;
+        Ok(target)
+    }
+
+    /// Puts back something of the recycle bin of `account` where it was; if something is there now, under a free
+    /// name ("name (2)"). Returns where it went.
+    ///
+    /// # Errors
+    /// If the path is not in that bin, or it cannot be moved.
+    pub fn restore(&self, path: &str, account: &str, owner: Owner) -> Result<String, FileError> {
+        let names = self.names(path)?;
+        if names.len() < 3 || names[0] != crate::shares::RECYCLE_DIR || names[1] != account {
+            return Err(FileError::Invalid(format!(
+                "{path} is not in your recycle bin"
+            )));
+        }
+        let original = names[2..].join("/");
+        let (dir, leaf) = match original.rsplit_once('/') {
+            Some((d, l)) => (d.to_owned(), l.to_owned()),
+            None => (String::new(), original.clone()),
+        };
+        if !dir.is_empty() {
+            self.make_dirs(&dir, owner)?;
+        }
+        let at = |name: &str| {
+            if dir.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{dir}/{name}")
+            }
+        };
+        let mut target = at(&leaf);
+        let (stem, ext) = match leaf.rfind('.') {
+            Some(i) if i > 0 => (&leaf[..i], &leaf[i..]),
+            _ => (leaf.as_str(), ""),
+        };
+        let mut n = 2;
+        while self.exists_at(&target) {
+            target = at(&format!("{stem} ({n}){ext}"));
+            n += 1;
+        }
+        self.rename(&names.join("/"), &target)?;
+        Ok(target)
+    }
+
+    /// Deletes what has been in the recycle bins (all accounts) since before `before` (seconds since 1970: the moment
+    /// a thing went to the bin is when its entry last changed), then the folders left empty. Returns how many files
+    /// went and how many bytes.
+    ///
+    /// # Errors
+    /// If the bins cannot be read.
+    pub fn purge_bins(&self, before: i64) -> Result<(u64, u64), FileError> {
+        if self.kind_at(crate::shares::RECYCLE_DIR)? != Some(rustix::fs::FileType::Directory) {
+            return Ok((0, 0));
+        }
+        let mut done = (0, 0);
+        self.purge_in(crate::shares::RECYCLE_DIR, before, &mut done)?;
+        Ok(done)
+    }
+
+    fn purge_in(
+        &self,
+        folder: &str,
+        before: i64,
+        done: &mut (u64, u64),
+    ) -> Result<bool, FileError> {
+        let mut left = false;
+        for e in self.list(folder)? {
+            let path = format!("{folder}/{}", e.name);
+            if e.kind == "dir" {
+                if self.purge_in(&path, before, done)? {
+                    left = true;
+                } else if e.changed < before || folder != crate::shares::RECYCLE_DIR {
+                    // an empty folder goes (the bin of an account too: Samba makes it again)
+                    let (d, n) = self.parent(&path)?;
+                    let _ = rustix::fs::unlinkat(d.as_fd(), n, AtFlags::REMOVEDIR);
+                }
+            } else if e.changed < before {
+                self.delete(&path)?;
+                done.0 += 1;
+                done.1 += e.size;
+            } else {
+                left = true;
+            }
+        }
+        Ok(left)
+    }
+
+    /// Lets the group write what is at `path` and inside it, as Samba makes things in a share (folders 2775, files
+    /// 0664 plus the execution bits they had): what a program made with its own umask is opened to the others who may
+    /// write. Links are left alone.
+    pub fn open_to_group(&self, path: &str) {
+        let Ok(names) = self.names(path) else { return };
+        let joined = names.join("/");
+        let Ok(fd) = rustix::fs::openat2(
+            self.root.as_fd(),
+            if joined.is_empty() {
+                "."
+            } else {
+                joined.as_str()
+            },
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+            BENEATH,
+        ) else {
+            return;
+        };
+        let Ok(st) = rustix::fs::fstat(&fd) else {
+            return;
+        };
+        match rustix::fs::FileType::from_raw_mode(st.st_mode) {
+            rustix::fs::FileType::Directory => {
+                let _ = rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o2775));
+                for e in self.list(path).unwrap_or_default() {
+                    if e.kind == "dir" || e.kind == "file" {
+                        self.open_to_group(&format!("{}/{}", joined, e.name));
+                    }
+                }
+            }
+            rustix::fs::FileType::RegularFile => {
+                let exec = st.st_mode & 0o111;
+                let _ = rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o664 | exec));
+            }
+            _ => {}
+        }
+    }
+
+    /// Walks the tree under `path` (links are not followed), calling `seen(path, entry)` for each thing, until it
+    /// returns false or `deadline` passes. Returns false when it stopped before the end.
+    pub fn walk(
+        &self,
+        path: &str,
+        deadline: std::time::Instant,
+        seen: &mut dyn FnMut(&str, &Entry) -> bool,
+    ) -> bool {
+        let Ok(list) = self.list(path) else {
+            return true;
+        };
+        for e in &list {
+            if std::time::Instant::now() > deadline || !seen(path, e) {
+                return false;
+            }
+            if e.kind == "dir" {
+                let inner = if path.trim_matches('/').is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{}/{}", path.trim_matches('/'), e.name)
+                };
+                if !self.walk(&inner, deadline, seen) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Is something at this path (a link counts, and is not followed)? A path that is not acceptable is nothing.
+    #[must_use]
+    pub fn exists_at(&self, path: &str) -> bool {
+        matches!(self.kind_at(path), Ok(Some(_)))
     }
 
     /// Is something at this path (a link counts, and is not followed)?
@@ -373,16 +756,22 @@ fn rustix_fd_number(fd: &OwnedFd) -> i32 {
     fd.as_raw_fd()
 }
 
-/// When a thing of a folder was last changed, in seconds since 1970. Read with rustix (`statx`), because the standard
-/// library of Rust reads it as a 32-bit `time_t` on 32-bit musl targets, wrong after January 2038.
-fn modified_at(dir: &OwnedFd, name: &std::ffi::OsStr) -> i64 {
-    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_or(0, |s| s.st_mtime)
+/// When a thing of a folder was last changed, and when its entry was, in seconds since 1970. Read with rustix
+/// (`statx`), because the standard library of Rust reads them as a 32-bit `time_t` on 32-bit musl targets, wrong after
+/// January 2038.
+fn times_at(dir: &OwnedFd, name: &std::ffi::OsStr) -> (i64, i64) {
+    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_or((0, 0), |s| (s.st_mtime, s.st_ctime))
 }
 
-/// Gives what was made to the account of the person (the group is the one of its folder).
-fn give(fd: &OwnedFd, owner: Owner) {
+/// Gives what was made to the account of the person, in the group of the folder it was made in (as the shares
+/// prepared by Feroxd do with their setgid folders, and as Samba does with `force group`).
+fn give(fd: &OwnedFd, parent: &OwnedFd, owner: Owner) {
     if let Some(uid) = owner.uid {
-        let _ = rustix::fs::fchown(fd, Some(rustix::fs::Uid::from_raw(uid)), None);
+        let gid = rustix::fs::fstat(parent)
+            .ok()
+            .map(|st| rustix::fs::Gid::from_raw(st.st_gid));
+        let _ = rustix::fs::fchown(fd, Some(rustix::fs::Uid::from_raw(uid)), gid);
     }
 }
 
@@ -417,6 +806,16 @@ fn delete_in(dir: &OwnedFd, name: &OsStr) -> Result<(), rustix::io::Errno> {
     rustix::fs::unlinkat(dir.as_fd(), name, AtFlags::REMOVEDIR)
 }
 
+/// The number of the main group of an account, from the text of `/etc/passwd`.
+#[must_use]
+pub fn gid_of(passwd: &str, user: &str) -> Option<u32> {
+    passwd.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next()? == user).then_some(())?;
+        f.nth(2)?.parse().ok()
+    })
+}
+
 /// The number of an account, from the text of `/etc/passwd`.
 #[must_use]
 pub fn uid_of(passwd: &str, user: &str) -> Option<u32> {
@@ -430,3 +829,48 @@ pub fn uid_of(passwd: &str, user: &str) -> Option<u32> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests;
+
+/// Gives a file the date it was last changed (seconds since 1970; rustix, right after 2038 on 32-bit too).
+///
+/// # Errors
+/// If the date cannot be set.
+pub fn set_modified(file: &File, seconds: i64) -> io::Result<()> {
+    let when = rustix::fs::Timespec {
+        tv_sec: seconds,
+        tv_nsec: 0,
+    };
+    rustix::fs::futimens(
+        file,
+        &rustix::fs::Timestamps {
+            last_access: when,
+            last_modification: when,
+        },
+    )
+    .map_err(io::Error::from)
+}
+
+/// Does a name match what was typed to search: the words of it anywhere in the name, ignoring case; `*` and `?` are
+/// the usual wildcards (then the whole name must match).
+#[must_use]
+pub fn matches(name: &str, query: &str) -> bool {
+    let name = name.to_lowercase();
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return false;
+    }
+    if !query.contains(['*', '?']) {
+        return query.split_whitespace().all(|w| name.contains(w));
+    }
+    fn glob(n: &[char], q: &[char]) -> bool {
+        match (q.first(), n.first()) {
+            (None, None) => true,
+            (Some('*'), _) => glob(n, &q[1..]) || (!n.is_empty() && glob(&n[1..], q)),
+            (Some('?'), Some(_)) => glob(&n[1..], &q[1..]),
+            (Some(a), Some(b)) if a == b => glob(&n[1..], &q[1..]),
+            _ => false,
+        }
+    }
+    let n: Vec<char> = name.chars().collect();
+    let q: Vec<char> = query.chars().collect();
+    glob(&n, &q)
+}

@@ -13,6 +13,7 @@ path = "/srv/volumes/data/photos"
 description = "Photos of the family"
 services = ["smb"]          # the services that serve it (smb for now)
 guest = false               # true: no password needed (Samba)
+recycle = true              # what is deleted goes to the recycle bin (the default)
 
 [share.Photos.access]       # r = read only, rw = read and write
 anna = "rw"
@@ -28,6 +29,26 @@ anna = "rw"
 The file can be written by hand. Run `feroxd reload` afterwards (or restart Feroxd). The running service reads it
 again, checks it, and makes Samba serve exactly what it says. If the file is not acceptable, the service says why in the
 journal and keeps what was in force. `feroxd reload` checks the file first and says what is wrong there and then.
+
+## The recycle bin
+
+What is deleted from a share goes to its recycle bin, whether it is deleted from Windows, macOS or Linux over the
+network (Samba) or from the [file explorer](files.md) of the interface. Each account has its own bin, the folder
+`.recycle/NAME` at the root of the share, where things keep the folders they were in. Deleting a second thing of the
+same name keeps both (`Copy #1 of …`). Temporary files of Office and LibreOffice (`~$…`, `.~lock.…#`) and `*.tmp`
+files are not kept.
+
+- The explorer shows your bin with the **Recycle bin** button of a share: put things back where they were, delete them
+  for good, or empty the bin. Shift+Delete deletes for good without the bin.
+- Over the network the bin is a hidden folder, `.recycle`, at the root of the share: Windows does not show it as its
+  own Recycle Bin. Show hidden items to reach it.
+- What has been in a bin for longer than `recycle_days` (7 by default, see [configuration.md](configuration.md)) is
+  deleted for good, once an hour. `0` keeps everything until the bin is emptied.
+- What is in a bin still takes room on the disk.
+- `recycle = false` in a share deletes at once, without a bin.
+
+The bin of Samba is the module `vfs_recycle`, in the Debian package `samba-vfs-modules`, which Feroxd installs with
+Samba (Settings, Services). Without it, Feroxd says so and the shares are served without a bin.
 
 When `shares.toml` does not exist yet, Feroxd writes it once from the shares it had created before (in
 `/etc/samba/feroxd.conf`).

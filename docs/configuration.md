@@ -44,6 +44,7 @@ does not start on a file it only half understands.
 | `log_dir` | `"/var/log/feroxd"` | Where the journal is kept. |
 | `log_retention_days` | `7` | Journal files older than this are deleted. `0` keeps them by size only. |
 | `log_max_megabytes` | `20` | Size limit of the journal. `0` keeps it by age only. |
+| `recycle_days` | `7` | Days things stay in the recycle bins of the shares before they are deleted for good. `0` keeps them until a bin is emptied. See [shares.md](shares.md). |
 | `state_dir` | `"/var/lib/feroxd"` | Where Feroxd keeps what it must remember (the record of the last update). |
 
 ### Updates

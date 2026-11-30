@@ -51,6 +51,12 @@ pub struct Task {
     pub state: TaskState,
     /// The task's own log, one line per entry.
     pub lines: Vec<String>,
+    /// How far it is, in percent, when it can tell.
+    pub progress: Option<u8>,
+    /// The account that started it (it may follow it and cancel it).
+    pub owner: Option<String>,
+    /// Somebody asked it to stop; the task stops at its next step.
+    pub cancel_asked: bool,
 }
 
 struct Inner {
@@ -114,6 +120,9 @@ impl TaskRegistry {
                 finished: None,
                 state: TaskState::Running,
                 lines: Vec::new(),
+                progress: None,
+                owner: None,
+                cancel_asked: false,
             });
             id
         };
@@ -123,6 +132,26 @@ impl TaskRegistry {
             id,
             registry: self.clone(),
         }
+    }
+
+    /// Starts a task for an account: it may follow it and cancel it.
+    #[must_use]
+    pub fn start_for(&self, title: &str, owner: &str) -> TaskHandle {
+        let handle = self.start(title);
+        self.update(handle.id, |t| t.owner = Some(owner.to_owned()));
+        handle
+    }
+
+    /// Asks a running task to stop. Returns false when there is no such task running.
+    pub fn cancel(&self, id: TaskId) -> bool {
+        let mut done = false;
+        self.update(id, |t| {
+            if !t.state.is_finished() {
+                t.cancel_asked = true;
+                done = true;
+            }
+        });
+        done
     }
 
     /// All remembered tasks, oldest first.
@@ -162,6 +191,18 @@ impl TaskHandle {
         self.registry
             .journal
             .info("task", &format!("#{}: {line}", self.id.0));
+    }
+
+    /// Says how far the task is (percent, 0 to 100).
+    pub fn progress(&self, percent: u8) {
+        self.registry
+            .update(self.id, |t| t.progress = Some(percent.min(100)));
+    }
+
+    /// Was the task asked to stop?
+    #[must_use]
+    pub fn cancel_asked(&self) -> bool {
+        self.registry.get(self.id).is_some_and(|t| t.cancel_asked)
     }
 
     /// Ends the task successfully.
