@@ -31,7 +31,7 @@ image = { version = "0.25", default-features = false, features = ["png", "gif", 
 blake2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "termios", "process", "fs"] }
+rustix = { version = "1", default-features = false, features = ["std", "termios", "process", "fs", "pty"] }
 
 [dev-dependencies]
 feroxd-sys = { path = "../feroxd-sys", features = ["testing"] }

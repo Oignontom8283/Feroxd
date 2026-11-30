@@ -1170,6 +1170,21 @@ struct CompressBody {
     /// The name of the archive without its end (default: the one thing, or "Archive").
     #[serde(default)]
     name: Option<String>,
+    /// Another share to make it in (the things are then only read).
+    #[serde(default)]
+    to_share: Option<String>,
+    /// Another folder to make it in (made if missing); beside the things by default.
+    #[serde(default)]
+    to_dir: Option<String>,
+    #[serde(default)]
+    level: crate::archives::Level,
+    #[serde(default)]
+    method: Option<crate::archives::Method>,
+    /// A ZIP locked with a password: how, and the password.
+    #[serde(default)]
+    encryption: Option<crate::archives::Encryption>,
+    #[serde(default)]
+    password: Option<String>,
 }
 
 fn free_name(share: &Share, dir: &str, wanted: &str, ext: &str) -> String {
@@ -1189,7 +1204,7 @@ fn free_name(share: &Share, dir: &str, wanted: &str, ext: &str) -> String {
     at(&candidate)
 }
 
-/// Makes an archive of things of a folder, beside them, as a task the person follows.
+/// Makes an archive of things of a folder, beside them or in a folder chosen, as a task the person follows.
 async fn compress(
     State(state): State<Shared>,
     who: Authed,
@@ -1198,9 +1213,49 @@ async fn compress(
 ) -> Result<Json<Started2>, ApiError> {
     who.require(&state, "files.browse")?;
     blocking(move || {
-        let (share, _, _) = open_share(&state, &who.user, &name, Right::Write)?;
+        let to_name = b.to_share.clone().unwrap_or_else(|| name.clone());
+        // the things are only read; where the archive goes must be writable
+        let right = if to_name == name {
+            Right::Write
+        } else {
+            Right::Read
+        };
+        let (share, _, _) = open_share(&state, &who.user, &name, right)?;
+        let (dest, _, owner) = open_share(&state, &who.user, &to_name, Right::Write)?;
         let def = def_of(&state, &who.user, &name)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such share"))?;
+        let dest_def = def_of(&state, &who.user, &to_name)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such share"))?;
+        let settings = crate::archives::Settings {
+            format: b.format,
+            level: b.level,
+            method: b.method,
+            encryption: b.encryption,
+        };
+        crate::archives::options(settings)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        let password = match (&b.encryption, &b.password) {
+            (None, None) => None,
+            (Some(_), Some(p))
+                if !p.is_empty()
+                    && p.chars().count() <= 256
+                    && !p.chars().any(char::is_control) =>
+            {
+                Some(p.clone())
+            }
+            (Some(_), _) => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "a password of 1 to 256 characters, without line breaks",
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "a password needs a way to lock the archive",
+                ));
+            }
+        };
         if b.names.is_empty() {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -1232,49 +1287,58 @@ async fn compress(
             _ => "Archive".to_owned(),
         };
         crate::files::check_name(&stem).map_err(file_error)?;
-        let target = free_name(&share, &dir, &stem, b.format.extension());
+        let out_dir = b
+            .to_dir
+            .as_deref()
+            .map_or_else(|| dir.clone(), |d| d.trim_matches('/').to_owned());
+        if !out_dir.is_empty() {
+            dest.make_dirs(&out_dir, owner).map_err(file_error)?;
+        }
+        let target = free_name(&dest, &out_dir, &stem, b.format.extension());
         let id = crate::uploads::Uploads::new_id()
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let temp = crate::uploads::temp_path(&target, &id);
         let ident = identity_of(&state, &who.user);
         let task = state
             .tasks
-            .start_for(&format!("Archive {name}/{target}"), &who.user);
+            .start_for(&format!("Archive {to_name}/{target}"), &who.user);
         let task_id = task.id().0;
         let st = state.clone();
         let user = who.user.clone();
         let target2 = target.clone();
         std::thread::spawn(move || {
             let report = TaskReport(task);
-            let args = crate::archives::create_args(
-                b.format,
-                &crate::archives::real(&def.path, &temp),
+            let result = crate::archives::create_args(
+                settings,
+                &crate::archives::real(&dest_def.path, &temp),
                 &crate::archives::real(&def.path, &dir),
                 &b.names,
-            );
-            let result = crate::archives::run(
-                &ident,
-                &args,
-                None,
-                expected,
-                std::path::Path::new(&def.path),
-                &report,
             )
-            .map_err(|e| e.to_string())
+            .and_then(|args| {
+                crate::archives::run(
+                    &ident,
+                    &args,
+                    password.as_deref(),
+                    None,
+                    expected,
+                    std::path::Path::new(&dest_def.path),
+                    &report,
+                )
+                .map_err(|e| e.to_string())
+            })
             .and_then(|()| {
-                share
-                    .move_to(&temp, &target2, false)
+                dest.move_to(&temp, &target2, false)
                     .map_err(|e| e.to_string())
             });
-            share.open_to_group(&target2);
+            dest.open_to_group(&target2);
             match result {
                 Ok(()) => {
                     st.journal
-                        .info("files", &format!("{user} made {name}/{target2}"));
+                        .info("files", &format!("{user} made {to_name}/{target2}"));
                     report.0.succeed();
                 }
                 Err(e) => {
-                    let _ = share.delete(&temp);
+                    let _ = dest.delete(&temp);
                     report.0.fail(&e);
                 }
             }
@@ -1380,6 +1444,7 @@ async fn extract(
             match crate::archives::run(
                 &ident,
                 &args,
+                None,
                 Some((&canonical, size)),
                 0,
                 std::path::Path::new(&dest_def.path),

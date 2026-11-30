@@ -30,12 +30,30 @@ let prefs = null;
 /** Where each folder was left (scroll and selection), to find it again with the back button. */
 const memory = new Map();
 
-/** The kinds of archive the explorer makes, in the order of the menu. */
+/** The kinds of archive of the "Compress to" menu, in its order. */
 const ARCHIVE_FORMATS = [
   ["zip", "files.fmt_zip"],
   ["7z", "files.fmt_7z"],
   ["tar", "files.fmt_tar"],
   ["tar.gz", "files.fmt_targz"],
+];
+/** All the kinds of archive that can be made (the window of more options): [format, label, end of the name]. */
+const ALL_FORMATS = [
+  ["zip", "ZIP", ".zip"],
+  ["7z", "7z", ".7z"],
+  ["tar", "TAR", ".tar"],
+  ["tar.gz", "TAR.GZ", ".tar.gz"],
+  ["tar.xz", "TAR.XZ", ".tar.xz"],
+  ["tar.zst", "TAR.ZST", ".tar.zst"],
+  ["tar.bz2", "TAR.BZ2", ".tar.bz2"],
+];
+const LEVELS = ["store", "fastest", "fast", "normal", "maximum"];
+const METHODS = [
+  ["lzma2", "LZMA2"],
+  ["lzma", "LZMA"],
+  ["ppmd", "PPMd"],
+  ["bzip2", "BZip2"],
+  ["deflate", "Deflate"],
 ];
 
 /** The views, in the order of the menus. */
@@ -507,6 +525,21 @@ export function explorerView(data, ctx) {
         toast(err.message, "error");
       }
     },
+    /** The window of every setting of an archive: where it goes, its format, how hard it is squeezed, a password. */
+    compressMore(clicked = null) {
+      const list = selected();
+      if (!list.length) return;
+      const first = clicked && list.includes(clicked) ? clicked : list[0];
+      compressWindow({
+        share,
+        dir: path,
+        names: list.map((e) => e.name),
+        base: archiveBase(first),
+        title: list.length === 1 ? t("files.compress_title", { name: first.name }) : t("files.compress_title_n", { n: list.length }),
+        shares: data.shares,
+        onDone: (target) => (target.share === share && parentOf(target.path) === path && view.el.isConnected ? refresh([target.path.split("/").pop()]) : null),
+      });
+    },
     /** Opens an archive into a folder: by default one of its name beside it, made if missing; another one is
      * chosen with the folder picker. */
     extract(e) {
@@ -788,7 +821,11 @@ export function explorerView(data, ctx) {
       iconName: "archive",
       disabled: !canWrite,
       reason: readOnly,
-      items: ARCHIVE_FORMATS.map(([format, label]) => ({ label: t(label), onClick: () => actions.compress(format, e) })),
+      items: [
+        ...ARCHIVE_FORMATS.map(([format, label]) => ({ label: t(label), onClick: () => actions.compress(format, e) })),
+        { separator: true },
+        { label: t("files.compress_more"), onClick: () => actions.compressMore(e) },
+      ],
     });
     items.push({ separator: true });
     items.push({ label: t("files.cut"), iconName: "cut", disabled: !canWrite, reason: readOnly, onClick: actions.cut });
@@ -1433,6 +1470,124 @@ export function pickFolder({ title, start = { share: null, path: "" }, label = t
  * as the archive, beside it, made if missing; if it exists, the content goes inside it), Browse… to choose another
  * one with the picker, and whether to open that folder when it is done.
  */
+/** The window of more options of "Compress to": the file made (any folder, any share), its format and settings. */
+function compressWindow({ share, dir, names, base, title, shares, onDone }) {
+  const select = (id, options) => h("select", { id }, options.map(([v, l]) => h("option", { value: v }, l)));
+  const row = (id, label, control) => h("div", { class: "frow" }, h("label", { for: id }, label), h("div", { class: "fcontrol" }, control));
+  const format = select("fx-cformat", ALL_FORMATS.map(([v, l]) => [v, l]));
+  const level = select("fx-clevel", LEVELS.map((l) => [l, t(`files.level.${l}`)]));
+  level.value = "normal";
+  const method = select("fx-cmethod", METHODS);
+  const encryption = select("fx-ccrypt", [
+    ["aes256", "AES-256"],
+    ["zipcrypto", t("files.zipcrypto")],
+  ]);
+  const password = h("input", { id: "fx-cpass", type: "password", autocomplete: "new-password" });
+  const again = h("input", { id: "fx-cpass2", type: "password", autocomplete: "new-password" });
+  const lock = checkbox("fx-clock", t("files.compress_lock"), false);
+  const file = h("input", { id: "fx-cfile", type: "text", class: "fx-dest", autocomplete: "off", spellcheck: "false" });
+  const browse = h("button", { type: "button", class: "btn" }, t("files.browse"));
+  const go = h("button", { type: "button", class: "btn primary" }, t("files.compress"));
+  const cancel = h("button", { type: "button", class: "btn" }, t("app.cancel"));
+  const error = h("p", { class: "win-error", role: "alert" });
+  error.hidden = true;
+  const endOf = (f) => ALL_FORMATS.find((x) => x[0] === f)[2];
+  file.value = displayPath(share, joinPath(dir, base + endOf("zip")));
+
+  const levelRow = row("fx-clevel", t("files.compress_level"), level);
+  const methodRow = row("fx-cmethod", t("files.compress_method"), method);
+  const lockRows = [lock.row, row("fx-ccrypt", t("files.compress_encryption"), encryption), row("fx-cpass", t("files.password"), password), row("fx-cpass2", t("files.password_again"), again)];
+  // only what the format has
+  const fit = () => {
+    const f = format.value;
+    const tar = f.startsWith("tar");
+    levelRow.hidden = f === "tar";
+    level.querySelector('option[value="store"]').hidden = tar;
+    if (tar && level.value === "store") level.value = "normal";
+    methodRow.hidden = f !== "7z" || level.value === "store";
+    lockRows[0].hidden = f !== "zip";
+    for (const r of lockRows.slice(1)) r.hidden = f !== "zip" || !lock.input.checked;
+  };
+  let was = "zip";
+  format.addEventListener("change", () => {
+    // the end of the name follows the format
+    const value = file.value.trim();
+    const leaf = value.split("/").pop();
+    const old = endOf(was);
+    const stem = leaf.toLowerCase().endsWith(old) ? leaf.slice(0, -old.length) : archiveStem(leaf) || leaf;
+    file.value = value.slice(0, value.length - leaf.length) + stem + endOf(format.value);
+    was = format.value;
+    fit();
+  });
+  level.addEventListener("change", fit);
+  lock.input.addEventListener("change", () => {
+    fit();
+    if (lock.input.checked) password.focus();
+  });
+  fit();
+
+  let picker = null;
+  const win = openFloating({
+    onClose: () => picker && picker.close(),
+    title,
+    width: 620,
+    height: 420,
+    body: h(
+      "div",
+      { class: "fx-extract" },
+      h("label", { for: "fx-cfile" }, t("files.compress_file")),
+      h("div", { class: "fx-dest-row" }, file, browse),
+      h("div", { class: "fx-form" }, row("fx-cformat", t("files.compress_format"), format), levelRow, methodRow, ...lockRows),
+      error,
+    ),
+    footer: h("div", { class: "float-actions" }, go, cancel),
+  });
+  cancel.addEventListener("click", () => win.close());
+  browse.addEventListener("click", async () => {
+    const leaf = file.value.trim().split("/").pop();
+    const place = resolvePlace(file.value, shares);
+    const startAt = place && place.share ? { share: place.share, path: parentOf(place.path) } : { share, path: dir };
+    if (picker) picker.close();
+    const chosen = await pickFolder({ title: t("files.compress_choose"), start: startAt, onOpen: (w) => (picker = w) });
+    picker = null;
+    if (chosen) file.value = displayPath(chosen.share, joinPath(chosen.path, leaf));
+    file.focus();
+  });
+  const fail = (text) => {
+    error.textContent = text;
+    error.hidden = false;
+  };
+  const run = async () => {
+    error.hidden = true;
+    const place = resolvePlace(file.value, shares);
+    const leaf = place && place.path ? place.path.split("/").pop() : "";
+    if (!place || !place.share || !leaf) return fail(t("files.no_such_place", { path: file.value.trim() }));
+    const end = endOf(format.value);
+    const stem = leaf.toLowerCase().endsWith(end) && leaf.length > end.length ? leaf.slice(0, -end.length) : leaf;
+    const locked = format.value === "zip" && lock.input.checked;
+    if (locked && !password.value) return fail(t("files.password_missing"));
+    if (locked && password.value !== again.value) return fail(t("files.password_mismatch"));
+    const body = { dir, names, format: format.value, name: stem, to_share: place.share, to_dir: parentOf(place.path) };
+    if (format.value !== "tar") body.level = level.value;
+    if (format.value === "7z" && level.value !== "store") body.method = method.value;
+    if (locked) Object.assign(body, { encryption: encryption.value, password: password.value });
+    go.disabled = true;
+    try {
+      const started = await api.compress(share, body);
+      win.close();
+      track({ task: started.task, title: `${place.share}/${started.target}`, done: (ok) => ok && onDone({ share: place.share, path: started.target }) });
+    } catch (err) {
+      fail(err.message);
+      go.disabled = false;
+    }
+  };
+  go.addEventListener("click", run);
+  file.addEventListener("keydown", (e) => e.key === "Enter" && run());
+  file.focus();
+  const leafAt = file.value.length - file.value.split("/").pop().length;
+  file.setSelectionRange(leafAt, leafAt + base.length);
+}
+
 function extractWindow({ share, archivePath, name, dir, shares, onDone, go }) {
   const stem = archiveStem(name) || name;
   const input = h("input", { id: "fx-dest", type: "text", class: "fx-dest", autocomplete: "off", spellcheck: "false" });

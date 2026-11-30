@@ -21,8 +21,71 @@ pub enum Format {
     Tar,
     #[serde(rename = "tar.gz")]
     TarGz,
+    #[serde(rename = "tar.xz")]
+    TarXz,
+    #[serde(rename = "tar.zst")]
+    TarZst,
+    #[serde(rename = "tar.bz2")]
+    TarBz2,
     #[serde(rename = "7z")]
     SevenZip,
+}
+
+/// How hard an archive is squeezed: from not at all (`store`, ZIP and 7z only) to the most this NAS can afford.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Store,
+    Fastest,
+    Fast,
+    #[default]
+    Normal,
+    Maximum,
+}
+
+/// The way a 7z archive is squeezed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Method {
+    Lzma2,
+    Lzma,
+    Ppmd,
+    Bzip2,
+    Deflate,
+}
+
+/// How a ZIP is locked with a password: AES-256 (strong, opened by 7-Zip, WinRAR, macOS…) or the old ZipCrypto
+/// (weak, but the explorer of Windows opens it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Encryption {
+    Aes256,
+    ZipCrypto,
+}
+
+/// What an archive is made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub format: Format,
+    pub level: Level,
+    /// 7z only (LZMA2 when none).
+    pub method: Option<Method>,
+    /// ZIP only: the password itself is given to `bsdtar` apart (see [`run`]), never in its arguments.
+    pub encryption: Option<Encryption>,
+}
+
+#[cfg(test)]
+impl Settings {
+    /// The usual archive of a format: normal compression, no password.
+    #[must_use]
+    pub fn of(format: Format) -> Self {
+        Self {
+            format,
+            level: Level::Normal,
+            method: None,
+            encryption: None,
+        }
+    }
 }
 
 impl Format {
@@ -33,36 +96,113 @@ impl Format {
             Self::Zip => ".zip",
             Self::Tar => ".tar",
             Self::TarGz => ".tar.gz",
+            Self::TarXz => ".tar.xz",
+            Self::TarZst => ".tar.zst",
+            Self::TarBz2 => ".tar.bz2",
             Self::SevenZip => ".7z",
         }
     }
+}
 
-    /// The options of `bsdtar` that make it. Moderate compression: the NAS may be a slow processor with little
-    /// memory (LZMA at its highest needs hundreds of megabytes).
-    fn options(self) -> Vec<&'static str> {
-        match self {
-            Self::Zip => vec![
-                "--format",
-                "zip",
-                "--options",
-                "zip:compression=deflate,zip:compression-level=6",
-            ],
-            Self::Tar => vec!["--format", "pax"],
-            Self::TarGz => vec![
-                "--format",
-                "pax",
-                "--gzip",
-                "--options",
-                "gzip:compression-level=6",
-            ],
-            Self::SevenZip => vec![
-                "--format",
-                "7zip",
-                "--options",
-                "7zip:compression=lzma2,7zip:compression-level=3",
-            ],
-        }
+/// The options of `bsdtar` that make an archive with these settings. The highest levels stay within what a NAS with
+/// little memory can do: LZMA (7z, xz) stops at preset 6 (about 100 MB to compress; 9 would need 700 MB).
+///
+/// # Errors
+/// A setting the format does not have (a method outside 7z, a password outside ZIP, no compression for a tar that
+/// is compressed, any level for a plain tar).
+pub fn options(s: Settings) -> Result<Vec<String>, String> {
+    let level = |fastest: u8, fast: u8, normal: u8, maximum: u8| match s.level {
+        Level::Store => 0,
+        Level::Fastest => fastest,
+        Level::Fast => fast,
+        Level::Normal => normal,
+        Level::Maximum => maximum,
+    };
+    if s.method.is_some() && s.format != Format::SevenZip {
+        return Err("only a 7z archive has a choice of method".to_owned());
     }
+    if s.encryption.is_some() && s.format != Format::Zip {
+        return Err("only a ZIP archive can be locked with a password here".to_owned());
+    }
+    let compressed_tar = matches!(
+        s.format,
+        Format::TarGz | Format::TarXz | Format::TarZst | Format::TarBz2
+    );
+    if s.level == Level::Store && compressed_tar {
+        return Err("a compressed tar is always compressed: choose a plain tar".to_owned());
+    }
+    if s.format == Format::Tar && s.level != Level::Normal {
+        return Err("a plain tar is not compressed".to_owned());
+    }
+    let o = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    Ok(match s.format {
+        Format::Zip => {
+            let mut opts = if s.level == Level::Store {
+                "zip:compression=store".to_owned()
+            } else {
+                format!(
+                    "zip:compression=deflate,zip:compression-level={}",
+                    level(1, 3, 6, 9)
+                )
+            };
+            match s.encryption {
+                Some(Encryption::Aes256) => opts.push_str(",zip:encryption=aes256"),
+                Some(Encryption::ZipCrypto) => opts.push_str(",zip:encryption=zipcrypt"),
+                None => {}
+            }
+            vec!["--format".into(), "zip".into(), "--options".into(), opts]
+        }
+        Format::Tar => o(&["--format", "pax"]),
+        Format::TarGz => vec![
+            "--format".into(),
+            "pax".into(),
+            "--gzip".into(),
+            "--options".into(),
+            format!("gzip:compression-level={}", level(1, 3, 6, 9)),
+        ],
+        Format::TarXz => vec![
+            "--format".into(),
+            "pax".into(),
+            "--xz".into(),
+            "--options".into(),
+            format!("xz:compression-level={}", level(0, 1, 3, 6)),
+        ],
+        Format::TarZst => vec![
+            "--format".into(),
+            "pax".into(),
+            "--zstd".into(),
+            "--options".into(),
+            format!("zstd:compression-level={}", level(1, 3, 9, 19)),
+        ],
+        Format::TarBz2 => vec![
+            "--format".into(),
+            "pax".into(),
+            "--bzip2".into(),
+            "--options".into(),
+            format!("bzip2:compression-level={}", level(1, 3, 6, 9)),
+        ],
+        Format::SevenZip => {
+            let opts = if s.level == Level::Store {
+                "7zip:compression=store".to_owned()
+            } else {
+                let method = match s.method.unwrap_or(Method::Lzma2) {
+                    Method::Lzma2 => "lzma2",
+                    Method::Lzma => "lzma1",
+                    Method::Ppmd => "ppmd",
+                    Method::Bzip2 => "bzip2",
+                    Method::Deflate => "deflate",
+                };
+                let lzma = matches!(s.method, None | Some(Method::Lzma2 | Method::Lzma));
+                let n = if lzma {
+                    level(1, 2, 3, 6)
+                } else {
+                    level(1, 3, 6, 9)
+                };
+                format!("7zip:compression={method},7zip:compression-level={n}")
+            };
+            vec!["--format".into(), "7zip".into(), "--options".into(), opts]
+        }
+    })
 }
 
 /// The ends of names of the archives that can be opened, longest first.
@@ -111,10 +251,17 @@ fn command(id: &Identity, args: &[String]) -> Command {
 }
 
 /// The arguments to make `output` with `names` of the folder `dir`.
-#[must_use]
-pub fn create_args(format: Format, output: &Path, dir: &Path, names: &[String]) -> Vec<String> {
+///
+/// # Errors
+/// Settings the format does not have (see [`options`]).
+pub fn create_args(
+    settings: Settings,
+    output: &Path,
+    dir: &Path,
+    names: &[String],
+) -> Result<Vec<String>, String> {
     let mut a = vec!["-c".to_owned(), "-v".to_owned()];
-    a.extend(format.options().into_iter().map(str::to_owned));
+    a.extend(options(settings)?);
     a.extend([
         "-f".to_owned(),
         output.display().to_string(),
@@ -124,7 +271,7 @@ pub fn create_args(format: Format, output: &Path, dir: &Path, names: &[String]) 
     ]);
     // a name that starts with "-" is not taken for an option, after "--"
     a.extend(names.iter().cloned());
-    a
+    Ok(a)
 }
 
 /// The arguments to take what `archive` holds out into `dest` (`replace`: files already there are replaced; without
@@ -206,39 +353,114 @@ impl std::fmt::Display for JobError {
     }
 }
 
+/// The same command in a session of its own whose terminal is `tty` (`setsid --ctty`): `bsdtar` asks for a password
+/// only on its terminal, and a password never goes in the arguments, which every account of the machine can read.
+fn on_terminal(c: &Command) -> Command {
+    let mut t = Command::new("setsid");
+    t.arg("--ctty")
+        .arg("--")
+        .arg(c.get_program())
+        .args(c.get_args());
+    t.env_clear()
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("LC_ALL", "C.UTF-8");
+    t
+}
+
+/// A new pseudo-terminal: its master side (to read what is asked and to answer) and its other side (given to the
+/// command), which belongs to `uid` so that the account the command runs as can use it.
+fn terminal(uid: Option<u32>) -> std::io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
+    grantpt(&master)?;
+    unlockpt(&master)?;
+    let name = ptsname(&master, Vec::new())?;
+    let other = rustix::fs::open(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    if let Some(uid) = uid {
+        rustix::fs::fchown(&other, Some(rustix::fs::Uid::from_raw(uid)), None)?;
+    }
+    Ok((std::fs::File::from(master), other))
+}
+
+/// Gives the password each time the terminal asks for it ("Enter passphrase:"), a few times at most; ends when the
+/// command is gone.
+fn answer(mut master: std::fs::File, password: String) {
+    use std::io::{Read, Write};
+    std::thread::spawn(move || {
+        let mut seen = String::new();
+        let mut answered = 0;
+        let mut buf = [0u8; 256];
+        while answered < 3 {
+            match master.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    seen.push_str(&String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                    while answered < seen.matches("passphrase").count() {
+                        if master
+                            .write_all(format!("{password}\n").as_bytes())
+                            .is_err()
+                        {
+                            return;
+                        }
+                        answered += 1;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Runs `bsdtar` with `args` as `id`, following it: progress from `reading` (the archive it reads, with its size) or
-/// from the lines it writes out of `expected`, the room left where `room` is, a request to stop.
+/// from the lines it writes out of `expected`, the room left where `room` is, a request to stop. A `password` is
+/// typed on a terminal of its own when `bsdtar` asks for it.
 ///
 /// # Errors
 /// See [`JobError`].
 pub fn run(
     id: &Identity,
     args: &[String],
+    password: Option<&str>,
     reading: Option<(&Path, u64)>,
     expected: u64,
     room: &Path,
     report: &dyn Report,
 ) -> Result<(), JobError> {
-    let mut child: Child = command(id, args)
-        .stdin(Stdio::null())
+    let (mut cmd, stdin) = match password {
+        Some(p) => {
+            let (master, other) =
+                terminal(id.uid).map_err(|e| JobError::Failed(format!("no terminal: {e}")))?;
+            answer(master, p.to_owned());
+            (on_terminal(&command(id, args)), Stdio::from(other))
+        }
+        None => (command(id, args), Stdio::null()),
+    };
+    let spawned = cmd
+        .stdin(stdin)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            JobError::Missing(format!(
-                "{}: {e} (install libarchive-tools{})",
-                if id.uid.is_some() {
-                    "setpriv or bsdtar"
-                } else {
-                    "bsdtar"
-                },
-                if id.uid.is_some() {
-                    " and util-linux"
-                } else {
-                    ""
-                }
-            ))
-        })?;
+        .spawn();
+    // the command keeps the other side of the terminal: once only the child has it, the answers end with the child
+    drop(cmd);
+    let mut child: Child = spawned.map_err(|e| {
+        JobError::Missing(format!(
+            "{}: {e} (install libarchive-tools{})",
+            if id.uid.is_some() {
+                "setpriv or bsdtar"
+            } else {
+                "bsdtar"
+            },
+            if id.uid.is_some() {
+                " and util-linux"
+            } else {
+                ""
+            }
+        ))
+    })?;
     let pid = child.id();
     // the lines of bsdtar: one per thing written ("a name" or "x name"), and its messages
     let stderr = child.stderr.take();
@@ -399,20 +621,22 @@ mod tests {
     #[test]
     fn the_commands_keep_names_apart_from_options_and_never_keep_owners() {
         let c = create_args(
-            Format::Zip,
+            Settings::of(Format::Zip),
             Path::new("/s/.out.part"),
             Path::new("/s/dir"),
             &["-rf".to_owned(), "a b".to_owned()],
-        );
+        )
+        .unwrap();
         let dash = c.iter().position(|a| a == "--").unwrap();
         assert_eq!(&c[dash + 1..], ["-rf", "a b"]);
         assert!(c.contains(&"zip".to_owned()));
         let tar = create_args(
-            Format::Tar,
+            Settings::of(Format::Tar),
             Path::new("/s/.o"),
             Path::new("/s"),
             &["a".to_owned()],
-        );
+        )
+        .unwrap();
         assert!(tar.contains(&"pax".to_owned()) && !tar.iter().any(|a| a.contains("gzip")));
         assert_eq!(Format::Tar.extension(), ".tar");
         let x = extract_args(Path::new("/s/a.zip"), Path::new("/s/a"), false);
@@ -441,6 +665,62 @@ mod tests {
                 "bsdtar"
             ]
         );
+    }
+
+    #[test]
+    fn each_format_takes_only_the_settings_it_has() {
+        let with = |format, level, method, encryption| {
+            options(Settings {
+                format,
+                level,
+                method,
+                encryption,
+            })
+            .map(|v| v.join(" "))
+        };
+        assert_eq!(
+            with(Format::Zip, Level::Store, None, Some(Encryption::Aes256)).unwrap(),
+            "--format zip --options zip:compression=store,zip:encryption=aes256"
+        );
+        assert!(
+            with(
+                Format::Zip,
+                Level::Maximum,
+                None,
+                Some(Encryption::ZipCrypto)
+            )
+            .unwrap()
+            .ends_with("zip:compression-level=9,zip:encryption=zipcrypt")
+        );
+        assert!(
+            with(Format::SevenZip, Level::Maximum, None, None)
+                .unwrap()
+                .ends_with("7zip:compression=lzma2,7zip:compression-level=6"),
+            "LZMA kept within the memory of a small NAS"
+        );
+        assert!(
+            with(Format::SevenZip, Level::Maximum, Some(Method::Ppmd), None)
+                .unwrap()
+                .ends_with("7zip:compression=ppmd,7zip:compression-level=9")
+        );
+        assert!(
+            with(Format::TarZst, Level::Maximum, None, None)
+                .unwrap()
+                .contains("--zstd --options zstd:compression-level=19")
+        );
+        assert!(with(Format::TarXz, Level::Store, None, None).is_err());
+        assert!(with(Format::Tar, Level::Maximum, None, None).is_err());
+        assert!(with(Format::Zip, Level::Normal, Some(Method::Lzma), None).is_err());
+        assert!(
+            with(
+                Format::SevenZip,
+                Level::Normal,
+                None,
+                Some(Encryption::Aes256)
+            )
+            .is_err()
+        );
+        assert_eq!(Format::TarBz2.extension(), ".tar.bz2");
     }
 
     #[test]
