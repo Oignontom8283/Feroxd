@@ -386,6 +386,10 @@ form > .form-h:first-child { margin-top: 0; }
 .win-close { display: grid; place-items: center; width: 22px; height: 22px; color: var(--ink-soft); background: none; border: 1px solid transparent; cursor: pointer; }
 .win-close:hover { border-color: var(--line); background: var(--hover); }
 .win-body { padding: 12px; }
+.win.floating { position: fixed; display: flex; flex-direction: column; margin: 0; resize: both; overflow: hidden; min-width: 280px; min-height: 160px; }
+.float-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 8px; background: var(--bar); border-bottom: 1px solid var(--line); }
+.float-body { flex: 1; min-height: 0; overflow: auto; }
+.win.floating > footer { flex: none; }
 .win > footer { display: flex; justify-content: flex-end; gap: 6px; padding: 8px 12px; background: var(--bar); border-top: 1px solid var(--line); }
 
 .panel-text { margin: 0; padding: 6px 10px; }
@@ -445,3 +449,63 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* ------------------------------------------------------------------ file explorer (after the one of Windows 11) */
+.page.explorer { height: 100%; gap: 0; background: var(--panel); border: 1px solid var(--line); }
+.fx-address { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--line-soft); background: var(--bar); }
+.fx-navbtns { display: flex; gap: 2px; }
+.fx-btn { background: transparent; border-color: transparent; }
+.fx-btn:hover:not(:disabled) { background: var(--hover); border-color: var(--line); }
+.fx-btn:disabled { opacity: 0.4; }
+.fx-crumbs { flex: 1; display: flex; align-items: center; min-width: 0; overflow: hidden; height: 28px; padding: 0 4px; background: var(--panel); border: 1px solid var(--field-line); }
+.crumb { background: none; border: 0; padding: 2px 6px; color: var(--ink); font: inherit; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+.crumb:hover { background: var(--hover); }
+.crumb-sep { color: var(--ink-soft); }
+.fx-search-box { display: flex; align-items: center; gap: 4px; height: 28px; padding: 0 6px; width: 240px; background: var(--panel); border: 1px solid var(--field-line); color: var(--ink-soft); }
+.fx-search { border: 0; outline: 0; background: transparent; color: var(--ink); font: inherit; flex: 1; min-width: 0; }
+.fx-commands { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+.fx-commands > .menu > .btn { background: transparent; border-color: transparent; }
+.fx-commands > .menu > .btn:hover { background: var(--hover); border-color: var(--line); }
+.fx-sep { width: 1px; height: 22px; margin: 0 4px; background: var(--line); }
+.fx-content, .fx-listbox { flex: 1; min-height: 0; overflow: auto; outline: 0; }
+.fx-folder { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.fx-listbox.dropping { box-shadow: inset 0 0 0 2px var(--accent); background: var(--hover); }
+.fx-list { width: 100%; border-collapse: collapse; }
+.fx-list th { position: sticky; top: 0; z-index: 1; text-align: left; font-weight: 400; color: var(--ink-soft); padding: 4px 10px; background: var(--panel); border-bottom: 1px solid var(--line-soft); border-right: 1px solid var(--line-soft); white-space: nowrap; cursor: default; user-select: none; }
+.fx-list th:hover { background: var(--hover); }
+.fx-list th:first-child { width: 45%; }
+.fx-list td { padding: 3px 10px; white-space: nowrap; color: var(--ink-soft); user-select: none; }
+.fx-list td:first-child { color: var(--ink); }
+.fx-list .num { text-align: right; }
+.fx-list tbody tr[data-name]:hover { background: var(--hover); }
+.fx-list tbody tr.selected, .fx-list tbody tr.selected:hover { background: var(--select); }
+.fx-list tbody tr.cutting td { opacity: 0.5; }
+.fx-list td.empty { padding: 16px 10px; white-space: normal; }
+.fx-name { display: inline-flex; align-items: center; gap: 8px; }
+.fx-name .icon { width: 16px; height: 16px; flex: none; }
+.fx-name.k-dir .icon { color: #d9a40b; }
+.fx-name.k-image .icon { color: #2f8f5b; }
+.fx-name.k-text .icon { color: var(--accent-dark); }
+.fx-name.k-file .icon, .fx-name.k-other .icon { color: var(--ink-soft); }
+.fx-status { display: flex; gap: 16px; padding: 3px 10px; border-top: 1px solid var(--line-soft); color: var(--ink-soft); font-size: 12px; min-height: 22px; }
+.fx-progress { margin-left: auto; color: var(--ink); }
+.fx-group { padding: 8px 12px; }
+.fx-group > summary { padding: 4px 0; font-weight: 600; cursor: default; border-bottom: 1px solid var(--line-soft); margin-bottom: 8px; }
+.drives { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 4px; }
+.drive { display: flex; align-items: center; gap: 10px; padding: 6px 8px; background: transparent; border: 1px solid transparent; color: var(--ink); font: inherit; text-align: left; cursor: default; }
+.drive:hover { background: var(--hover); border-color: var(--line-soft); }
+.drive:focus { background: var(--select); border-color: var(--accent); outline: 0; }
+.drive-icon .icon { width: 40px; height: 40px; color: var(--ink-soft); }
+.drive-text { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; }
+.drive-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.drive-bar { display: block; height: 14px; background: var(--line-soft); border: 1px solid var(--line); }
+.drive-bar i { display: block; height: 100%; background: #26a0da; }
+.drive-bar i.full { background: #da2626; }
+.editor { width: 100%; height: 100%; display: block; border: 0; resize: none; padding: 8px; font: 13px/1.45 "DejaVu Sans Mono", Consolas, monospace; background: var(--panel); color: var(--ink); white-space: pre-wrap; outline: 0; }
+.editor.nowrap { white-space: pre; overflow-x: auto; }
+.viewer { display: flex; align-items: center; justify-content: center; min-height: 100%; background: #202020; }
+.viewer-img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.props { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
+.props dd { margin: 0; }
+.fx-commands .menu ul { left: 0; right: auto; }
+.fx-btn.icon-only { padding: 0 5px; }

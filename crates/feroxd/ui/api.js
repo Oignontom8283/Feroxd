@@ -39,6 +39,32 @@ async function request(method, url, body) {
   return data;
 }
 
+/** Sends a file as the body of a PUT, streamed by the browser, telling how far it got (0 to 1). */
+function upload(url, data, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("content-type", "application/octet-stream");
+    if (onProgress) xhr.upload.addEventListener("progress", (e) => e.lengthComputable && onProgress(e.loaded / e.total));
+    xhr.addEventListener("error", () => reject(new ApiError(0, t("err.network"))));
+    xhr.addEventListener("load", () => {
+      let body = null;
+      try {
+        body = JSON.parse(xhr.responseText);
+      } catch {
+        // no JSON: the status says enough
+      }
+      if (xhr.status >= 200 && xhr.status < 300) resolve(body);
+      else {
+        if (xhr.status === 401) document.dispatchEvent(new CustomEvent("feroxd:unauthorized"));
+        reject(new ApiError(xhr.status, (body && body.error) || t("err.generic")));
+      }
+    });
+    xhr.send(data);
+  });
+}
+
 export const api = {
   health: () => request("GET", "/api/health"),
   login: (username, password) => request("POST", "/api/login", { username, password }),
@@ -61,6 +87,12 @@ export const api = {
   removeAdmin: (confirmations) => request("DELETE", "/api/admin", { confirmations }),
   names: () => request("GET", "/api/names"),
   setName: (id, name) => request("PUT", "/api/names", { id, name }),
+  files: (share, path) => request("GET", `/api/files/${encodeURIComponent(share)}?path=${encodeURIComponent(path)}`),
+  makeDir: (share, path) => request("POST", `/api/files/${encodeURIComponent(share)}/mkdir`, { path }),
+  renameFile: (share, from, to) => request("POST", `/api/files/${encodeURIComponent(share)}/rename`, { from, to }),
+  deleteFiles: (share, paths) => request("POST", `/api/files/${encodeURIComponent(share)}/delete`, { paths }),
+  pasteFiles: (share, body) => request("POST", `/api/files/${encodeURIComponent(share)}/paste`, body),
+  uploadFile: (share, path, data, replace = false, onProgress = null) => upload(`/api/files/${encodeURIComponent(share)}/upload?path=${encodeURIComponent(path)}&replace=${replace}`, data, onProgress),
   myShares: () => request("GET", "/api/me/shares"),
   services: () => request("GET", "/api/services"),
   serviceAct: (id, action) => request("POST", `/api/services/${encodeURIComponent(id)}/${action}`),
