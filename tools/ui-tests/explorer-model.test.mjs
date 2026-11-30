@@ -1,0 +1,75 @@
+// The explorer: addresses, order, selection, columns.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { parseRoute, routeOf, sortEntries, rowsBetween, marqueeSelection, clickSelection, typeAhead, freeName, normalizePrefs } from "../../crates/feroxd/ui/explorer/model.js";
+import { iconName } from "../../crates/feroxd/ui/icons.js";
+
+test("an address leads to a share and a folder, and back", () => {
+  assert.deepEqual(parseRoute("#/files"), { share: null, path: "" });
+  assert.deepEqual(parseRoute("#/files/Docs"), { share: "Docs", path: "" });
+  const hash = routeOf("Docs", "Factures 2025/été #1/100%");
+  assert.equal(hash, "#/files/Docs/Factures%202025/%C3%A9t%C3%A9%20%231/100%25");
+  assert.deepEqual(parseRoute(hash), { share: "Docs", path: "Factures 2025/été #1/100%" });
+  assert.deepEqual(parseRoute("#/files/Docs/../etc"), { share: null, path: "" }, "no way up out of a share");
+  assert.deepEqual(parseRoute("#/files/Docs/%E0%A4"), { share: null, path: "" }, "broken encoding");
+  assert.equal(parseRoute("#/disks"), null);
+});
+
+test("folders come first, numbers are in their order", () => {
+  const e = (name, kind = "file", size = 0, modified = 0) => ({ name, kind, size, modified });
+  const list = [e("file 10"), e("b", "dir"), e("file 2"), e("A", "dir")];
+  assert.deepEqual(sortEntries(list, "name", false).map((x) => x.name), ["A", "b", "file 2", "file 10"]);
+  assert.deepEqual(sortEntries(list, "name", true).map((x) => x.name), ["b", "A", "file 10", "file 2"]);
+  assert.deepEqual(sortEntries([e("a", "file", 5), e("b", "file", 1)], "size", false).map((x) => x.name), ["b", "a"]);
+});
+
+test("the rectangle covers the rows between two heights", () => {
+  assert.deepEqual(rowsBetween(10, 75, 30, 100), [0, 2]);
+  assert.deepEqual(rowsBetween(75, 10, 30, 100), [0, 2], "drawn upwards");
+  assert.deepEqual(rowsBetween(0, 10000, 30, 5), [0, 4], "stops at the last row");
+  assert.equal(rowsBetween(200, 300, 30, 5), null, "below the rows");
+  assert.deepEqual(rowsBetween(30, 60, 30, 10), [1, 1], "a border touched is not a row covered");
+  const names = ["a", "b", "c", "d"];
+  assert.deepEqual([...marqueeSelection(new Set(["a"]), names, [1, 2], false)], ["b", "c"]);
+  assert.deepEqual([...marqueeSelection(new Set(["a", "b"]), names, [1, 2], true)].sort(), ["a", "c"], "Ctrl switches");
+});
+
+test("clicks select as in Windows", () => {
+  const names = ["a", "b", "c", "d", "e"];
+  let s = clickSelection(new Set(), names, 1, null);
+  assert.deepEqual([...s.selection], ["b"]);
+  s = clickSelection(s.selection, names, 3, s.anchor, { shift: true });
+  assert.deepEqual([...s.selection], ["b", "c", "d"]);
+  s = clickSelection(s.selection, names, 2, s.anchor, { ctrl: true });
+  assert.deepEqual([...s.selection].sort(), ["b", "d"]);
+  assert.equal(typeAhead(["alpha", "beta", "bravo"], "b", 2), 2);
+  assert.equal(typeAhead(["alpha", "beta", "bravo"], "br", 0), 2);
+  assert.equal(typeAhead(["alpha"], "z", 0), -1);
+});
+
+test("a new name does not take an existing one", () => {
+  assert.equal(freeName("Nouveau dossier", new Set()), "Nouveau dossier");
+  assert.equal(freeName("Nouveau dossier", new Set(["Nouveau dossier", "Nouveau dossier (2)"])), "Nouveau dossier (3)");
+  assert.equal(freeName("note.txt", new Set(["note.txt"])), "note (2).txt");
+});
+
+test("stored settings are made safe", () => {
+  const p = normalizePrefs({ columns: [{ id: "size", width: 5 }, { id: "nonsense" }, { id: "size", width: 300 }], sort: "evil", view: "x" });
+  assert.deepEqual(p.columns.map((c) => c.id), ["name", "size"], "the name first, unknown and repeated columns dropped");
+  assert.equal(p.columns[1].width, 50, "not narrower than its smallest");
+  assert.equal(p.sort, "name");
+  assert.equal(p.view, "details");
+  assert.equal(normalizePrefs(null).columns.length, 4);
+});
+
+test("icons by name, by the longest extension, folders by name", () => {
+  const table = { file: "file", folder: "folder", folderOpen: "folder-open", names: { "readme.md": "readme" }, extensions: { gz: "zip", "tar.gz": "tar", pdf: "pdf" }, folders: { photos: "folder-images" }, foldersOpen: {} };
+  assert.equal(iconName(table, "README.md", "file"), "readme");
+  assert.equal(iconName(table, "site.tar.gz", "file"), "tar");
+  assert.equal(iconName(table, "a.gz", "file"), "zip");
+  assert.equal(iconName(table, "doc.PDF", "file"), "pdf");
+  assert.equal(iconName(table, "noext", "file"), "file");
+  assert.equal(iconName(table, ".bashrc", "file"), "file", "a dot at the start is not an extension");
+  assert.equal(iconName(table, "Photos", "dir"), "folder-images");
+  assert.equal(iconName(table, "Autre", "dir", true), "folder-open");
+});

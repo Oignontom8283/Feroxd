@@ -93,6 +93,8 @@ export const api = {
   deleteFiles: (share, paths) => request("POST", `/api/files/${encodeURIComponent(share)}/delete`, { paths }),
   pasteFiles: (share, body) => request("POST", `/api/files/${encodeURIComponent(share)}/paste`, body),
   uploadFile: (share, path, data, replace = false, onProgress = null) => upload(`/api/files/${encodeURIComponent(share)}/upload?path=${encodeURIComponent(path)}&replace=${replace}`, data, onProgress),
+  explorerPrefs: () => request("GET", "/api/me/explorer"),
+  setExplorerPrefs: (prefs) => request("PUT", "/api/me/explorer", prefs),
   myShares: () => request("GET", "/api/me/shares"),
   services: () => request("GET", "/api/services"),
   serviceAct: (id, action) => request("POST", `/api/services/${encodeURIComponent(id)}/${action}`),

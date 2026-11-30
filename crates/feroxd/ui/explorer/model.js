@@ -1,0 +1,164 @@
+// What the explorer computes without the page: where an address leads, how things are sorted, which rows a selection
+// rectangle covers, how the columns are set. No DOM here, so that it is tested with Node.
+
+/** The columns of the details view: id, the side the text keeps to, the width it starts with, the smallest one. */
+export const COLUMNS = [
+  { id: "name", align: "left", width: 300, min: 120 },
+  { id: "modified", align: "left", width: 150, min: 70 },
+  { id: "type", align: "left", width: 150, min: 60 },
+  { id: "size", align: "right", width: 90, min: 50 },
+  { id: "extension", align: "left", width: 80, min: 50 },
+];
+export const DEFAULT_COLUMNS = ["name", "modified", "type", "size"];
+export const VIEWS = ["details", "list", "icons-small", "icons-medium", "icons-large"];
+
+/** The settings of the explorer as the person left them, made safe whatever was stored. */
+export function normalizePrefs(raw) {
+  const p = raw && typeof raw === "object" ? raw : {};
+  const known = new Map(COLUMNS.map((c) => [c.id, c]));
+  const seen = new Set();
+  let columns = Array.isArray(p.columns) ? p.columns : [];
+  columns = columns
+    .filter((c) => c && known.has(c.id) && !seen.has(c.id) && seen.add(c.id))
+    .map((c) => ({ id: c.id, width: clamp(Math.round(Number(c.width) || known.get(c.id).width), known.get(c.id).min, 2000) }));
+  if (!columns.length) columns = DEFAULT_COLUMNS.map((id) => ({ id, width: known.get(id).width }));
+  // the name always comes first and is always there
+  const name = columns.find((c) => c.id === "name") || { id: "name", width: known.get("name").width };
+  columns = [name, ...columns.filter((c) => c.id !== "name")];
+  return {
+    view: VIEWS.includes(p.view) ? p.view : "details",
+    columns,
+    sort: known.has(p.sort) ? p.sort : "name",
+    desc: p.desc === true,
+    hidden: p.hidden === true,
+    extensions: p.extensions !== false,
+    compact: p.compact === true,
+  };
+}
+
+function clamp(v, lo, hi) {
+  return Math.min(hi, Math.max(lo, v));
+}
+
+// --------------------------------------------------------------------------------------------------- addresses
+
+/** `#/files/Docs/Factures/2025` → {share: "Docs", path: "Factures/2025"}; `#/files` → {share: null, path: ""}. */
+export function parseRoute(hash) {
+  const raw = (hash || "").replace(/^#/, "");
+  if (raw !== "/files" && !raw.startsWith("/files/")) return null;
+  const parts = raw.slice("/files".length).split("/").filter(Boolean).map(safeDecode);
+  if (parts.some((p) => p === null || p === "." || p === "..")) return { share: null, path: "" };
+  if (!parts.length) return { share: null, path: "" };
+  return { share: parts[0], path: parts.slice(1).join("/") };
+}
+
+function safeDecode(part) {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return null;
+  }
+}
+
+/** The address of a folder (each part encoded: a name may hold "#", "?", "%" or "/"-free anything). */
+export function routeOf(share, path = "") {
+  if (!share) return "#/files";
+  const parts = [share, ...(path ? path.split("/") : [])];
+  return `#/files/${parts.map((p) => encodeURIComponent(p)).join("/")}`;
+}
+
+export function joinPath(dir, name) {
+  return dir ? `${dir}/${name}` : name;
+}
+
+export function parentOf(path) {
+  const i = path.lastIndexOf("/");
+  return i < 0 ? "" : path.slice(0, i);
+}
+
+// ------------------------------------------------------------------------------------------------------- order
+
+export function extensionOf(name) {
+  const i = name.lastIndexOf(".");
+  return i > 0 ? name.slice(i + 1).toLowerCase() : "";
+}
+
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+/** Folders first, then by the chosen column; equal values keep the order of names ("file 2" before "file 10"). */
+export function sortEntries(entries, key, desc, typeText = (e) => extensionOf(e.name)) {
+  const byName = (a, b) => collator.compare(a.name, b.name);
+  const compare = {
+    name: byName,
+    modified: (a, b) => a.modified - b.modified || byName(a, b),
+    size: (a, b) => a.size - b.size || byName(a, b),
+    type: (a, b) => collator.compare(typeText(a), typeText(b)) || byName(a, b),
+    extension: (a, b) => collator.compare(extensionOf(a.name), extensionOf(b.name)) || byName(a, b),
+  }[key] || byName;
+  return [...entries].sort((a, b) => (b.kind === "dir") - (a.kind === "dir") || (desc ? -compare(a, b) : compare(a, b)));
+}
+
+// --------------------------------------------------------------------------------------------------- selection
+
+/** The rows a rectangle covers between two heights (in pixels from the top of the list), or null for none. */
+export function rowsBetween(y0, y1, rowHeight, count) {
+  const top = Math.min(y0, y1);
+  const bottom = Math.max(y0, y1);
+  if (bottom < 0 || count === 0) return null;
+  const first = Math.max(0, Math.floor(top / rowHeight));
+  const last = Math.min(count - 1, Math.floor((bottom - 0.001) / rowHeight));
+  return first > last ? null : [first, last];
+}
+
+/** The selection after a rectangle: the rows it covers, added to (or, with Ctrl, switched in) what was selected. */
+export function marqueeSelection(base, names, range, toggle) {
+  const out = new Set(toggle ? base : []);
+  if (!range) return out;
+  for (let i = range[0]; i <= range[1]; i += 1) {
+    const n = names[i];
+    if (toggle && base.has(n)) out.delete(n);
+    else out.add(n);
+  }
+  return out;
+}
+
+/** The selection after a click: alone, with Ctrl (switch one), with Shift (from the anchor), with both. */
+export function clickSelection(selection, names, index, anchor, { ctrl = false, shift = false } = {}) {
+  if (shift && anchor !== null && anchor !== undefined) {
+    const from = Math.min(anchor, index);
+    const to = Math.max(anchor, index);
+    const out = new Set(ctrl ? selection : []);
+    for (let i = from; i <= to; i += 1) out.add(names[i]);
+    return { selection: out, anchor };
+  }
+  if (ctrl) {
+    const out = new Set(selection);
+    if (out.has(names[index])) out.delete(names[index]);
+    else out.add(names[index]);
+    return { selection: out, anchor: index };
+  }
+  return { selection: new Set([names[index]]), anchor: index };
+}
+
+/** The first name after `from` that starts with what was typed (the jump to a name by its first letters). */
+export function typeAhead(names, typed, from) {
+  const t = typed.toLowerCase();
+  const n = names.length;
+  for (let step = 0; step < n; step += 1) {
+    const i = (from + step) % n;
+    if (names[i].toLowerCase().startsWith(t)) return i;
+  }
+  return -1;
+}
+
+/** A name not used yet in a folder: "Nouveau dossier", then "Nouveau dossier (2)"… (the extension stays at the end). */
+export function freeName(wanted, taken) {
+  if (!taken.has(wanted)) return wanted;
+  const dot = wanted.lastIndexOf(".");
+  const stem = dot > 0 ? wanted.slice(0, dot) : wanted;
+  const ext = dot > 0 ? wanted.slice(dot) : "";
+  for (let i = 2; ; i += 1) {
+    const name = `${stem} (${i})${ext}`;
+    if (!taken.has(name)) return name;
+  }
+}

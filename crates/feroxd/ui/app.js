@@ -25,7 +25,8 @@ const root = document.getElementById("app");
  */
 const ROUTES = {
   "/": { label: "nav.home", icon: "home", need: ["home.view", "shares.stats"], load: home.load, render: home.render, refresh: 5000 },
-  "/files": { label: "nav.files", icon: "pc", need: ["files.browse"], load: files.load, render: files.render, refresh: 0 },
+  // the explorer keeps where it is after its name: #/files/Share/Folder/…
+  "/files": { label: "nav.files", icon: "pc", need: ["files.browse"], load: files.load, render: files.render, refresh: 0, prefix: true },
   "/disks": { label: "nav.disks", icon: "disk", need: ["disks.view"], load: disks.load, render: disks.render, refresh: 5000 },
   "/shares": { label: "nav.shares", icon: "folder", need: ["shares.view"], load: shares.load, render: shares.render, refresh: 0 },
   "/users": { label: "nav.users", icon: "users", need: ["users.view"], load: users.load, render: users.render, refresh: 0 },
@@ -276,10 +277,16 @@ async function logout() {
   showLogin();
 }
 
+/** The page the address asks for: its exact name, or a page that keeps more after its name (the explorer). */
+function routeKey(path) {
+  if (ROUTES[path]) return path;
+  return Object.keys(ROUTES).find((key) => ROUTES[key].prefix && path.startsWith(`${key}/`)) || null;
+}
+
 function currentRoute() {
   const path = (location.hash || "#/").slice(1) || "/";
-  const route = ROUTES[path];
-  return route && allowed(route) ? path : firstAllowedPath();
+  const key = routeKey(path);
+  return key && allowed(ROUTES[key]) ? key : firstAllowedPath();
 }
 
 function showApp() {
@@ -350,7 +357,8 @@ async function openRoute() {
   const route = ROUTES[path];
   const page = document.getElementById("page");
   if (!page) return;
-  if ((location.hash || "#/").slice(1) !== path && !((location.hash || "") === "" && path === "/")) {
+  const asked = (location.hash || "#/").slice(1) || "/";
+  if (routeKey(asked) !== path) {
     // the page asked for is not for this person: go to the first one that is
     history.replaceState(null, "", `#${path}`);
   }

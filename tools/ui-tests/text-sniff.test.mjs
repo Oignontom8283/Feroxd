@@ -1,7 +1,7 @@
 // The explorer decides how to open a file from its first bytes.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sniff } from "../../crates/feroxd/ui/pages/files.js";
+import { sniff } from "../../crates/feroxd/ui/explorer/viewers.js";
 
 const bytes = (...b) => Uint8Array.from(b);
 const text = (s) => new TextEncoder().encode(s);
