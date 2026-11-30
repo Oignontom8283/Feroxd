@@ -702,6 +702,35 @@ impl Share {
         }
     }
 
+    /// Walks the tree under `path` (links are not followed), calling `seen(path, entry)` for each thing, until it
+    /// returns false or `deadline` passes. Returns false when it stopped before the end.
+    pub fn walk(
+        &self,
+        path: &str,
+        deadline: std::time::Instant,
+        seen: &mut dyn FnMut(&str, &Entry) -> bool,
+    ) -> bool {
+        let Ok(list) = self.list(path) else {
+            return true;
+        };
+        for e in &list {
+            if std::time::Instant::now() > deadline || !seen(path, e) {
+                return false;
+            }
+            if e.kind == "dir" {
+                let inner = if path.trim_matches('/').is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{}/{}", path.trim_matches('/'), e.name)
+                };
+                if !self.walk(&inner, deadline, seen) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Is something at this path (a link counts, and is not followed)? A path that is not acceptable is nothing.
     #[must_use]
     pub fn exists_at(&self, path: &str) -> bool {
@@ -818,4 +847,30 @@ pub fn set_modified(file: &File, seconds: i64) -> io::Result<()> {
         },
     )
     .map_err(io::Error::from)
+}
+
+/// Does a name match what was typed to search: the words of it anywhere in the name, ignoring case; `*` and `?` are
+/// the usual wildcards (then the whole name must match).
+#[must_use]
+pub fn matches(name: &str, query: &str) -> bool {
+    let name = name.to_lowercase();
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return false;
+    }
+    if !query.contains(['*', '?']) {
+        return query.split_whitespace().all(|w| name.contains(w));
+    }
+    fn glob(n: &[char], q: &[char]) -> bool {
+        match (q.first(), n.first()) {
+            (None, None) => true,
+            (Some('*'), _) => glob(n, &q[1..]) || (!n.is_empty() && glob(&n[1..], q)),
+            (Some('?'), Some(_)) => glob(&n[1..], &q[1..]),
+            (Some(a), Some(b)) if a == b => glob(&n[1..], &q[1..]),
+            _ => false,
+        }
+    }
+    let n: Vec<char> = name.chars().collect();
+    let q: Vec<char> = query.chars().collect();
+    glob(&n, &q)
 }

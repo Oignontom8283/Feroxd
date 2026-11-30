@@ -44,6 +44,8 @@ pub fn routes() -> Router<Shared> {
         .route("/api/files/{share}/rename", post(rename))
         .route("/api/files/{share}/delete", post(delete))
         .route("/api/files/{share}/restore", post(restore))
+        .route("/api/files/{share}/search", get(search))
+        .route("/api/files/{share}/size", get(size_of))
         .route("/api/files/{share}/compress", post(compress))
         .route("/api/files/{share}/extract", post(extract))
         .route("/api/files/{share}/bin", get(bin_info).delete(empty_bin))
@@ -1314,6 +1316,146 @@ async fn extract(
             task: task_id,
             target: to,
         }))
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------------------- search and sizes
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(default)]
+    path: String,
+    q: String,
+}
+
+#[derive(Serialize)]
+struct Found {
+    /// Its folder in the share.
+    dir: String,
+    #[serde(flatten)]
+    entry: crate::files::Entry,
+}
+
+#[derive(Serialize)]
+struct SearchResult {
+    entries: Vec<Found>,
+    /// Stopped before the end (too many results, or too long).
+    cut: bool,
+}
+
+const SEARCH_LIMIT: usize = 2000;
+
+/// Things whose name matches, in a folder and all the folders under it (recycle bins left out), as many as
+/// [`SEARCH_LIMIT`] within twenty seconds.
+async fn search(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Query(q): Query<SearchQuery>,
+) -> Result<Json<SearchResult>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut entries = Vec::new();
+        let whole = share.walk(&q.path, deadline, &mut |dir, e| {
+            if dir.is_empty() && e.name == crate::shares::RECYCLE_DIR {
+                return true;
+            }
+            if crate::files::matches(&e.name, &q.q) {
+                entries.push(Found {
+                    dir: dir.trim_matches('/').to_owned(),
+                    entry: e.clone(),
+                });
+            }
+            entries.len() < SEARCH_LIMIT
+        });
+        Ok(Json(SearchResult {
+            entries,
+            cut: !whole,
+        }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct SizeQuery {
+    #[serde(default)]
+    path: String,
+    /// The names to count, as a JSON list (none: the folder itself).
+    #[serde(default)]
+    names: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SizeOf {
+    files: u64,
+    folders: u64,
+    bytes: u64,
+    /// Not everything was counted (too long).
+    cut: bool,
+}
+
+/// How much things hold, folders counted with all they contain (within twenty seconds).
+async fn size_of(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Query(q): Query<SizeQuery>,
+) -> Result<Json<SizeOf>, ApiError> {
+    who.require(&state, "files.browse")?;
+    let names: Vec<String> = match &q.names {
+        Some(text) => serde_json::from_str(text).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "names must be a JSON list of names",
+            )
+        })?,
+        None => Vec::new(),
+    };
+    blocking(move || {
+        let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut out = SizeOf {
+            files: 0,
+            folders: 0,
+            bytes: 0,
+            cut: false,
+        };
+        let mut count = |_: &str, e: &crate::files::Entry| {
+            if e.kind == "dir" {
+                out.folders += 1;
+            } else {
+                out.files += 1;
+                out.bytes += e.size;
+            }
+            true
+        };
+        let base = q.path.trim_matches('/').to_owned();
+        let mut whole = true;
+        if names.is_empty() {
+            whole = share.walk(&base, deadline, &mut count);
+        } else {
+            let here = share.list(&base).map_err(file_error)?;
+            for n in &names {
+                crate::files::check_name(n).map_err(file_error)?;
+                let Some(e) = here.iter().find(|e| &e.name == n) else {
+                    continue;
+                };
+                count(&base, e);
+                if e.kind == "dir" {
+                    let inner = if base.is_empty() {
+                        n.clone()
+                    } else {
+                        format!("{base}/{n}")
+                    };
+                    whole &= share.walk(&inner, deadline, &mut count);
+                }
+            }
+        }
+        out.cut = !whole;
+        Ok(Json(out))
     })
     .await
 }

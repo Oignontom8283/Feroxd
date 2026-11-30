@@ -51,6 +51,9 @@ pub struct ExplorerPrefs {
     pub hidden: bool,
     pub extensions: bool,
     pub compact: bool,
+    /// The preview pane is open.
+    #[serde(default)]
+    pub preview: bool,
 }
 
 /// A column of the details view of the explorer, and its width in pixels.
@@ -411,6 +414,7 @@ impl WebUsers {
             t["hidden"] = value(p.hidden);
             t["extensions"] = value(p.extensions);
             t["compact"] = value(p.compact);
+            t["preview"] = value(p.preview);
             let mut columns = Array::new();
             for c in &p.columns {
                 let mut column = InlineTable::new();
@@ -677,6 +681,7 @@ mod tests {
             hidden: false,
             extensions: true,
             compact: false,
+            preview: true,
         };
         s.set_home_widgets("anna", &["uptime".to_owned()]).unwrap();
         s.set_explorer_prefs("anna", &p).unwrap();

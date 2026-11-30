@@ -309,3 +309,38 @@ fn what_feroxd_makes_the_group_may_write_whatever_the_umask() {
     assert_eq!(mode("x/y"), 0o2775);
     assert_eq!(mode("x/y/run.sh"), 0o775);
 }
+
+#[test]
+fn search_by_words_or_wildcards_and_walk_the_tree() {
+    assert!(matches("Facture Janvier 2025.pdf", "janvier 2025"));
+    assert!(matches("Facture Janvier 2025.pdf", "*.PDF"));
+    assert!(matches("a1.txt", "a?.txt"));
+    assert!(!matches("a12.txt", "a?.txt"));
+    assert!(!matches("notes.txt", "facture"));
+    assert!(!matches("x", "  "));
+    let (dir, share) = share();
+    std::fs::write(dir.path().join("photos/2024/b.txt"), "x").unwrap();
+    let mut seen = Vec::new();
+    let whole = share.walk(
+        "",
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        &mut |d, e| {
+            seen.push(format!("{d}|{}", e.name));
+            true
+        },
+    );
+    assert!(whole);
+    assert!(seen.contains(&"photos/2024|b.txt".to_owned()), "{seen:?}");
+    let mut n = 0;
+    assert!(
+        !share.walk(
+            "",
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+            &mut |_, _| {
+                n += 1;
+                n < 2
+            }
+        ),
+        "stops when asked"
+    );
+}
