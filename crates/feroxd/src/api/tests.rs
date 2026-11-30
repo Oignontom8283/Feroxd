@@ -2525,20 +2525,31 @@ async fn the_explorer_opens_only_the_shares_open_to_the_person_with_their_rights
         tar.windows(12).any(|w| w == b"2024/new.txt"),
         "the folder is in the archive"
     );
-    assert_eq!(
-        send(
-            &app,
-            post_json(
-                "/api/files/Photos/delete",
-                &admin,
-                serde_json::json!({ "paths": ["docs", "2024/b.txt"] })
-            )
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
+    let (status, _, deleted) = send(
+        &app,
+        post_json(
+            "/api/files/Photos/delete",
+            &admin,
+            serde_json::json!({ "paths": ["docs", "2024/b.txt"] }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
     assert!(!folder.join("docs").exists());
+    // where they went in the bin: enough to put them back (Ctrl+Z)
+    let in_bin = deleted["in_bin"].as_array().unwrap().clone();
+    assert_eq!(in_bin.len(), 2, "{deleted}");
+    let (status, _, restored) = send(
+        &app,
+        post_json(
+            "/api/files/Photos/restore",
+            &admin,
+            serde_json::json!({ "paths": in_bin }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{restored}");
+    assert!(folder.join("docs").exists() && folder.join("2024/b.txt").exists());
     // anna without the permission sees nothing
     assert_eq!(give(&app, &admin, "anna", &[]).await, StatusCode::OK);
     assert_eq!(

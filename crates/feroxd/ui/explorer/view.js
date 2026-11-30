@@ -44,7 +44,9 @@ const TILES = {
 export function fileView(options) {
   const o = options;
   const grid = TILES[o.mode] || null;
-  const rowHeight = grid ? grid.h : o.compact ? 24 : 30;
+  // as in Windows 11: the compact rows are close together; the others breathe, with a slightly larger icon
+  const rowHeight = grid ? grid.h : o.compact ? 24 : 34;
+  const rowIcon = o.compact ? 16 : 20;
   let entries = o.entries;
   // an item is known by its key: its name, or its path for the results of a search (two can have one name)
   const keyOf = (e) => e.key ?? e.name;
@@ -64,6 +66,7 @@ export function fileView(options) {
   const root = h("div", { class: `fxd${grid ? ` grid ${o.mode}` : ""}`, tabindex: "0", role: grid ? "listbox" : "grid", "aria-multiselectable": "true", "aria-rowcount": String(entries.length) }, grid ? null : head, body, empty);
   body.append(band);
   root.style.setProperty("--fxd-row", `${rowHeight}px`);
+  root.style.setProperty("--fxd-row-icon", `${rowIcon}px`);
 
   // ---------------------------------------------------------------------------------------------- columns
   function layoutColumns() {
@@ -105,7 +108,7 @@ export function fileView(options) {
   const spare = [];
 
   function makeRow() {
-    const size = grid ? grid.icon : 16;
+    const size = grid ? grid.icon : rowIcon;
     const icon = h("img", { class: "ficon", width: String(size), height: String(size), alt: "", draggable: "false" });
     // a file without a picture (damaged, too big, no tool): its icon, and the picture is not asked again
     icon.addEventListener("error", () => {

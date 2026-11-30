@@ -1,7 +1,7 @@
 // The explorer: addresses, order, selection, columns.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseTypedPath, displayPath, archiveStem, archiveBase, parseRoute, routeOf, sortEntries, rowsBetween, rowsInRect, tilesInRect, selectionOf, clickSelection, typeAhead, freeName, normalizePrefs } from "../../crates/feroxd/ui/explorer/model.js";
+import { parseTypedPath, displayPath, archiveStem, archiveBase, parseRoute, routeOf, sortEntries, rowsBetween, rowsInRect, tilesInRect, selectionOf, clickSelection, typeAhead, freeName, normalizePrefs, placeOf, folderOwn, withFolder, mostlyPictures, FOLDER_LIMIT } from "../../crates/feroxd/ui/explorer/model.js";
 import { iconName } from "../../crates/feroxd/ui/icons.js";
 
 test("an address leads to a share and a folder, and back", () => {
@@ -107,4 +107,31 @@ test("archives are named as Windows names them", () => {
   assert.equal(archiveBase({ name: "rapport.pdf", kind: "file" }), "rapport");
   assert.equal(archiveBase({ name: "README", kind: "file" }), "README");
   assert.equal(archiveBase({ name: "old.tar.gz", kind: "file" }), "old");
+});
+
+test("a folder keeps a view and an order of its own, the oldest forgotten past the limit", () => {
+  assert.equal(placeOf("Docs"), "Docs");
+  assert.equal(placeOf("Docs", "Factures/2025"), "Docs/Factures/2025");
+  let folders = withFolder([], "Docs", { view: "list" });
+  folders = withFolder(folders, "Photos", { sort: "modified", desc: true });
+  folders = withFolder(folders, "Docs", { sort: "size" });
+  assert.deepEqual(folders.map((f) => f.place), ["Photos", "Docs"], "the one changed last goes to the end");
+  assert.deepEqual(folderOwn({ folders }, "Docs"), { view: "list", sort: "size" });
+  assert.deepEqual(folderOwn({ folders }, "Ailleurs"), {});
+  folders = withFolder(folders, "Docs", { view: null, sort: null });
+  assert.deepEqual(folders.map((f) => f.place), ["Photos"], "nothing of its own left: forgotten");
+  for (let i = 0; i < FOLDER_LIMIT + 5; i += 1) folders = withFolder(folders, `D/${i}`, { view: "list" });
+  assert.equal(folders.length, FOLDER_LIMIT);
+  assert.equal(folders[0].place, "D/5");
+  const p = normalizePrefs({ folders: [{ place: "A", view: "huge" }, { place: "B", sort: "size" }, { place: "B", desc: true }, { view: "list" }] });
+  assert.deepEqual(p.folders, [{ place: "B", desc: true }], "what is not known is dropped, the last copy wins");
+  assert.equal(normalizePrefs({}).compact, true, "compact by default");
+});
+
+test("a folder of pictures is two thirds pictures, three at least", () => {
+  const f = (name) => ({ name, kind: "file" });
+  const isPicture = (e) => e.name.endsWith(".jpg");
+  assert.equal(mostlyPictures([f("a.jpg"), f("b.jpg"), f("c.txt")], isPicture), false);
+  assert.equal(mostlyPictures([f("a.jpg"), f("b.jpg"), f("c.jpg"), f("d.txt")], isPicture), true);
+  assert.equal(mostlyPictures([f("a.jpg"), f("b.jpg"), f("c.jpg"), f("d.txt"), f("e.txt")], isPicture), false);
 });

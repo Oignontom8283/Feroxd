@@ -127,6 +127,20 @@ function confirmLoss(name) {
 /** The text editor: a floating window, the encoding and the line endings chosen above. */
 export async function openEditor({ share, path, entry, canWrite, onSaved, force = false }) {
   const name = path.split("/").pop();
+  if (!force && entry.size > 0) {
+    // the beginning says whether it is text: a big file that is not is not fetched whole for nothing
+    const head = await fetch(rawUrl(share, path), { credentials: "same-origin", headers: { range: "bytes=0-8191" } });
+    if (!head.ok) {
+      toast(t("err.generic"), "error");
+      return;
+    }
+    if (sniff(new Uint8Array(await head.arrayBuffer())).binary) {
+      const actions = [{ label: t("files.download"), run: () => download(rawUrl(share, path), name) }];
+      if (entry.size <= EDIT_LIMIT) actions.push({ label: t("files.read_anyway"), kind: "primary", run: () => openEditor({ share, path, entry, canWrite, onSaved, force: true }) });
+      openDialog({ title: name, body: notice("warn", t("files.binary_title"), h("p", {}, t("files.binary_text"))), actions });
+      return;
+    }
+  }
   if (entry.size > EDIT_LIMIT) {
     toast(t("files.too_big", { size: fmt.size(EDIT_LIMIT) }), "error");
     return;
@@ -138,14 +152,6 @@ export async function openEditor({ share, path, entry, canWrite, onSaved, force 
   }
   const bytes = new Uint8Array(await response.arrayBuffer());
   const found = sniff(bytes);
-  if (!force && found.binary) {
-    openDialog({
-      title: name,
-      body: notice("warn", t("files.binary_title"), h("p", {}, t("files.binary_text"))),
-      actions: [{ label: t("files.read_anyway"), kind: "primary", run: () => openEditor({ share, path, entry, canWrite, onSaved, force: true }) }],
-    });
-    return;
-  }
   const encoding = h("select", { "aria-label": t("files.encoding") }, [["utf-8", "UTF-8"], ["latin1", "Latin-1 (Windows-1252)"], ["utf-16le", "UTF-16 LE"]].map(([v, l]) => h("option", { value: v }, l)));
   const endings = h("select", { "aria-label": t("files.endings") }, [["lf", "LF (\\n, Linux)"], ["crlf", "CRLF (\\r\\n, Windows)"], ["cr", "CR (\\r)"]].map(([v, l]) => h("option", { value: v }, l)));
   const wrapId = `fx-wrap-${Math.random().toString(36).slice(2)}`;
@@ -330,7 +336,7 @@ export function openMedia({ share, path, video }) {
  * The preview pane: what the one thing selected looks like (an image, the beginning of a text, a PDF, a player), or
  * how many things are selected. `show(entry|null, count)` changes it; nothing is fetched until it is asked.
  */
-export function previewPane({ share, pathOf, fileIconOf }) {
+export function previewPane({ share, pathOf, fileIconOf, thumbOf = null }) {
   const body = h("div", { class: "fx-preview-body" });
   const pane = h("aside", { class: "fx-preview", "aria-label": t("files.preview") }, body);
   let token = 0;
@@ -371,7 +377,14 @@ export function previewPane({ share, pathOf, fileIconOf }) {
         if (mine === token) message(t("err.generic"));
       }
     } else {
-      body.replaceChildren(h("div", { class: "fx-preview-big" }, fileIconOf(entry, 96)), title, info);
+      // a document with a picture of its first page shows it
+      const big = fileIconOf(entry, 96);
+      const thumb = thumbOf ? thumbOf(entry) : null;
+      if (thumb) {
+        const img = h("img", { class: "fx-preview-img", src: thumb, alt: entry.name });
+        img.addEventListener("error", () => img.replaceWith(h("div", { class: "fx-preview-big" }, big)), { once: true });
+        body.replaceChildren(img, title, info);
+      } else body.replaceChildren(h("div", { class: "fx-preview-big" }, big), title, info);
     }
   }
   return { el: pane, show };

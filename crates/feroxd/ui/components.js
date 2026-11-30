@@ -13,10 +13,15 @@ import { openMenu } from "./contextmenu.js";
 export function dropdown(content, items, { label = "" } = {}) {
   const list = h("ul", { role: "menu" });
   for (const item of items) {
-    const inner = [item.iconName ? icon(item.iconName) : h("span", { class: "menu-noicon" }), item.label];
+    if (item.separator) {
+      list.append(h("li", { class: "menu-sep", role: "separator" }));
+      continue;
+    }
+    const mark = item.checked === undefined ? null : h("span", { class: "menu-noicon menu-check", "aria-hidden": "true" }, item.checked ? "✓" : "");
+    const inner = [mark || (item.iconName ? icon(item.iconName) : h("span", { class: "menu-noicon" })), item.label];
     const entry = item.href
       ? h("a", { class: "menu-link", href: item.href, role: "menuitem" }, ...inner)
-      : h("button", { type: "button", role: item.checked === undefined ? "menuitem" : "menuitemradio", "aria-checked": item.checked === undefined ? null : String(item.checked) }, ...inner);
+      : h("button", { type: "button", role: item.checked === undefined ? "menuitem" : "menuitemcheckbox", "aria-checked": item.checked === undefined ? null : String(item.checked), disabled: item.disabled ? "" : null, title: item.disabled && item.reason ? item.reason : null }, ...inner);
     entry.addEventListener("click", () => {
       close();
       if (item.onClick) item.onClick();
