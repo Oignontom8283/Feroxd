@@ -233,7 +233,12 @@ impl WebUsers {
                 .or_insert_with(|| {
                     let mut t = Table::new();
                     t["hashed_password"] = value("");
-                    t["permissions"] = value(Array::new());
+                    // a new login starts with the permissions ticked by default
+                    let mut defaults = Array::new();
+                    crate::permissions::DEFAULTS
+                        .iter()
+                        .for_each(|p| defaults.push(*p));
+                    t["permissions"] = value(defaults);
                     Item::Table(t)
                 })
                 .as_table_mut()
@@ -334,12 +339,16 @@ mod tests {
     }
 
     #[test]
-    fn a_new_login_has_no_permission() {
+    fn a_new_login_has_the_default_permissions() {
         let (_d, s) = store();
         s.set_password_hash("anna", "$argon2id$x").unwrap();
         let r = s.get("anna").unwrap().unwrap();
         assert_eq!(r.hashed_password, "$argon2id$x");
-        assert!(r.permissions.is_empty());
+        assert_eq!(r.permissions, crate::permissions::defaults());
+        // a new password does not give them back
+        s.set_permissions("anna", &[]).unwrap();
+        s.set_password_hash("anna", "$argon2id$y").unwrap();
+        assert!(s.get("anna").unwrap().unwrap().permissions.is_empty());
     }
 
     #[test]

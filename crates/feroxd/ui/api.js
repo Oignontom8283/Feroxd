@@ -57,6 +57,7 @@ export const api = {
   setHome: (widgets) => request("PUT", "/api/me/home", { widgets }),
   updates: () => request("GET", "/api/updates"),
   runUpdate: () => request("POST", "/api/updates/run"),
+  removeAdmin: (confirmations) => request("DELETE", "/api/admin", { confirmations }),
   powerAbilities: () => request("GET", "/api/power"),
   power: (action) => request("POST", "/api/power", { action }),
   volumes: () => request("GET", "/api/volumes"),

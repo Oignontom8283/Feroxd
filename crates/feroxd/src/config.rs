@@ -93,6 +93,9 @@ pub struct Config {
     pub web: bool,
     /// How people log in.
     pub auth: AuthMethod,
+    /// The account `admin` of this file can log in. Once it is turned off from the interface, only this file turns it
+    /// back on.
+    pub admin_enabled: bool,
     /// The administrator password, in clear. Feroxd only keeps its hash in memory.
     pub password: Option<Secret>,
     /// The administrator password as an Argon2id hash (`$argon2id$...`), written by `feroxd set-password`.
@@ -129,6 +132,7 @@ impl Default for Config {
             bind: "0.0.0.0:8080".to_owned(),
             web: true,
             auth: AuthMethod::Password,
+            admin_enabled: true,
             password: None,
             hashed_password: None,
             cert: None,
@@ -487,10 +491,57 @@ pub fn store_hashed_password(path: &Path, hash: &str) -> Result<(), ConfigError>
         .map_err(|e| ConfigError::Write(path.to_owned(), e))
 }
 
+/// Turns the administrator of the file off (`admin_enabled = false`), keeping the rest of the file and its comments.
+///
+/// # Errors
+/// If the file cannot be read, understood or written.
+pub fn store_admin_disabled(path: &Path) -> Result<(), ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))?;
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| ConfigError::Parse(e.to_string()))?;
+    doc["admin_enabled"] = value(false);
+    if let Some(item) = doc
+        .get_mut("admin_enabled")
+        .and_then(toml_edit::Item::as_value_mut)
+    {
+        item.decor_mut().set_suffix(
+            "   # turned off from the interface: set it to true (or remove the line) to log in as admin again",
+        );
+    }
+    crate::fsutil::write_private(path, &doc.to_string())
+        .map_err(|e| ConfigError::Write(path.to_owned(), e))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_administrator_can_be_turned_off_and_back_on_by_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# mine\nbind = \"0.0.0.0:8080\"\npassword = \"long enough\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(&path).unwrap().admin_enabled);
+        store_admin_disabled(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine") && text.contains("admin_enabled = false"),
+            "{text}"
+        );
+        assert!(!Config::load(&path).unwrap().admin_enabled);
+        std::fs::write(
+            &path,
+            text.replace("admin_enabled = false", "admin_enabled = true"),
+        )
+        .unwrap();
+        assert!(Config::load(&path).unwrap().admin_enabled);
+    }
 
     #[test]
     fn an_empty_file_gives_the_defaults() {

@@ -47,6 +47,8 @@ pub struct AppState {
     pub policy: auth::PasswordPolicy,
     /// How logins are checked (the password can be changed while running).
     credentials: RwLock<Credentials>,
+    /// The account `admin` of the configuration file can log in.
+    admin_enabled: RwLock<bool>,
     /// What the configuration says, and where the file is.
     pub settings: Settings,
     config_path: PathBuf,
@@ -100,6 +102,10 @@ impl AppState {
         match crate::config::Config::load(&self.config_path) {
             Ok(config) => match config.credentials() {
                 Ok(c) => {
+                    self.set_admin_enabled(config.admin_enabled);
+                    if !config.admin_enabled {
+                        self.sessions.revoke_user(ADMIN);
+                    }
                     *self
                         .credentials
                         .write()
@@ -142,6 +148,23 @@ impl AppState {
         said
     }
 
+    /// Can the account `admin` of the configuration file log in?
+    #[must_use]
+    pub fn admin_enabled(&self) -> bool {
+        *self
+            .admin_enabled
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lets the account `admin` log in or not (from the configuration file).
+    pub fn set_admin_enabled(&self, enabled: bool) {
+        *self
+            .admin_enabled
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = enabled;
+    }
+
     /// What a user may do: everything for the administrator, what the file of the users says for the others.
     #[must_use]
     pub fn permissions_of(&self, user: &str) -> Vec<String> {
@@ -180,6 +203,7 @@ impl AppState {
             ),
             policy: auth::PasswordPolicy::default(),
             credentials: RwLock::new(credentials),
+            admin_enabled: RwLock::new(true),
             settings,
             webusers: WebUsers::new(WebUsers::beside(&config_path)),
             shares: crate::shares::ShareFile::new(crate::shares::ShareFile::beside(&config_path)),
@@ -279,6 +303,10 @@ pub fn router(state: Shared) -> Router {
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
         .route("/api/shares/{name}/prepare", post(share_prepare))
+        .route(
+            "/api/admin",
+            delete(admin_remove).layer(DefaultBodyLimit::max(limit)),
+        )
         .route(
             "/api/shares",
             post(share_add).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -477,7 +505,10 @@ impl FromRequestParts<Shared> for Authed {
             cookie_value(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
         match state.sessions.user_of(&token) {
             // a user taken out of the file (by the command line, say) is logged out at their next request
-            Some(user) if user != ADMIN && !matches!(state.webusers.get(&user), Ok(Some(_))) => {
+            Some(user)
+                if (user == ADMIN && !state.admin_enabled())
+                    || (user != ADMIN && !matches!(state.webusers.get(&user), Ok(Some(_)))) =>
+            {
                 state.sessions.revoke(&token);
                 Err(ApiError::unauthorized())
             }
@@ -542,8 +573,8 @@ async fn login(
     };
     let hash: Option<String> = if username == ADMIN {
         match state.credentials() {
-            Credentials::Password(hash) => Some(hash),
-            Credentials::Open => None,
+            Credentials::Password(hash) if state.admin_enabled() => Some(hash),
+            _ => None,
         }
     } else {
         state
@@ -682,8 +713,24 @@ async fn home_put(
     }))
 }
 
-async fn permission_catalog(_who: Authed) -> Json<&'static [permissions::Permission]> {
-    Json(permissions::CATALOG)
+#[derive(Serialize)]
+struct PermissionView {
+    #[serde(flatten)]
+    permission: permissions::Permission,
+    /// Ticked for a new user.
+    default: bool,
+}
+
+async fn permission_catalog(_who: Authed) -> Json<Vec<PermissionView>> {
+    Json(
+        permissions::CATALOG
+            .iter()
+            .map(|p| PermissionView {
+                permission: *p,
+                default: permissions::DEFAULTS.contains(&p.id),
+            })
+            .collect(),
+    )
 }
 
 async fn summary(State(state): State<Shared>, who: Authed) -> Result<Json<Summary>, ApiError> {
@@ -1838,6 +1885,53 @@ async fn share_remove(
             }
             Ok(())
         })
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminRemoval {
+    /// How many times the removal was confirmed: three are needed.
+    confirmations: u8,
+}
+
+/// Turns the account `admin` of the configuration file off. Only the file turns it back on.
+async fn admin_remove(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<AdminRemoval>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "*")?;
+    if state.credentials() == Credentials::Open {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "login is disabled (auth = \"none\"): there is no administrator to remove",
+        ));
+    }
+    if body.confirmations < 3 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "removing the administrator needs three confirmations",
+        ));
+    }
+    blocking(move || {
+        crate::config::store_admin_disabled(&state.config_path)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        state.set_admin_enabled(false);
+        state.sessions.revoke_user(ADMIN);
+        state.journal.warn(
+            "accounts",
+            &format!(
+                "the administrator was turned off by {} (admin_enabled = false in {})",
+                who.user,
+                state.config_path.display()
+            ),
+        );
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
     })
     .await
 }
