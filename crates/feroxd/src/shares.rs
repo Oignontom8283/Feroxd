@@ -350,11 +350,16 @@ pub fn samba_section_in(share: &ShareDef, prepared: bool) -> Section {
         add("available", "no".to_owned());
         add("read only", "yes".to_owned());
     } else {
+        // a person in a group of the read list and named in the write list may write: Samba gives the write list
+        // the last word ("a user in both lists is given write access"), as shares.toml gives the strongest right
         match share.access.get(EVERYONE) {
             Some(Right::Write) => {
                 add("read only", "no".to_owned());
                 if !readers.is_empty() {
                     add("read list", readers.join(" "));
+                    if !writers.is_empty() {
+                        add("write list", writers.join(" "));
+                    }
                 }
             }
             Some(Right::Read) => {
@@ -372,6 +377,7 @@ pub fn samba_section_in(share: &ShareDef, prepared: bool) -> Section {
                     add("read only", "no".to_owned());
                     if !readers.is_empty() {
                         add("read list", readers.join(" "));
+                        add("write list", writers.join(" "));
                     }
                 }
             }

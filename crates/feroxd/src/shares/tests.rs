@@ -99,6 +99,8 @@ fn rights_become_samba_lists() {
             p("valid users", "@family anna"),
             p("read only", "no"),
             p("read list", "@family"),
+            // anna may be in the family: the write list has the last word, as she has rw
+            p("write list", "anna"),
             p("guest ok", "no")
         ]
     );
