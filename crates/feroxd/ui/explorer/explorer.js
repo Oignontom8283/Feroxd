@@ -19,6 +19,7 @@ import { loadIcons, fileIcon, setFileIcon } from "../icons.js";
 import { fileView } from "./view.js";
 import { COLUMNS, BIN_COLUMNS, SEARCH_COLUMNS, DRIVE_COLUMNS, normalizePrefs, placeOf, folderOwn, withFolder, mostlyPictures, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName, parseTypedPath, displayPath, archiveStem, archiveBase } from "./model.js";
 import { upload, onFinished, track } from "./transfers.js";
+import * as history from "./undo.js";
 import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, previewPane, IMAGE } from "./viewers.js";
 import { focusShare } from "../pages/shares.js";
 
@@ -397,11 +398,27 @@ export function explorerView(data, ctx) {
     if (!list.length) return;
     try {
       await api.pasteFiles(share, { from_share: fromShare, paths: list, to, cut, replace, names });
+      history.moved(fromShare, share, list.map((p) => ({ from: p, to: joinPath(to, names[p] || p.split("/").pop()) })), cut);
       if (cut && clip && clip.cut) clip = null;
       const landed = list.map((p) => names[p] || p.split("/").pop());
       await refresh(to === path ? landed : null);
     } catch (err) {
       toast(err.message, "error");
+      await refresh();
+    }
+  }
+
+  async function renameTo(from, to) {
+    await api.renameFile(share, from, to);
+    history.renamed(share, from, to);
+  }
+
+  /** Ctrl+Z and Ctrl+Y: the step undone or done again may be in another folder; this one is read again anyway. */
+  async function travel(step) {
+    try {
+      if (await step()) await refresh();
+    } catch (err) {
+      toast(t(step === history.undo ? "files.undo_failed" : "files.redo_failed", { error: err.message }), "error");
       await refresh();
     }
   }
@@ -464,7 +481,7 @@ export function explorerView(data, ctx) {
     rename() {
       const [e] = selected();
       if (!e) return;
-      nameInPlace(e.name, (name) => api.renameFile(share, pathOf(e), joinPath(path, name)));
+      nameInPlace(e.name, (name) => renameTo(pathOf(e), joinPath(path, name)));
     },
     /**
      * Makes an archive of the selection beside it, as Windows 11 does: named after the item clicked (a free name),
@@ -483,7 +500,7 @@ export function explorerView(data, ctx) {
           done: async (ok) => {
             if (!ok || !view.el.isConnected) return;
             await refresh([made]);
-            nameInPlace(made, (chosen) => api.renameFile(share, joinPath(path, made), joinPath(path, chosen)));
+            nameInPlace(made, (chosen) => renameTo(joinPath(path, made), joinPath(path, chosen)));
           },
         });
       } catch (err) {
@@ -507,7 +524,8 @@ export function explorerView(data, ctx) {
       if (!list.length) return;
       const final = forever || inBin || !shareInfo.recycle;
       const run = async () => {
-        await api.deleteFiles(share, list.map(pathOf), final);
+        const answer = await api.deleteFiles(share, list.map(pathOf), final);
+        if (answer.in_bin && answer.in_bin.length) history.binned(share, answer.in_bin);
         await refresh();
       };
       if (!final) {
@@ -530,6 +548,7 @@ export function explorerView(data, ctx) {
       if (!list.length) return;
       try {
         const answer = await api.restoreFiles(share, list.map(pathOf));
+        history.restored(share, answer.places);
         toast(t("files.restored", { n: answer.places.length }));
         await refresh();
       } catch (err) {
@@ -557,8 +576,9 @@ export function explorerView(data, ctx) {
       const name = freeName(t("files.new_folder_name"), new Set(all.map((e) => e.name)));
       try {
         await api.makeDir(share, joinPath(path, name));
+        history.madeFolder(share, joinPath(path, name), t("files.undo_not_empty"));
         await refresh([name]);
-        nameInPlace(name, (chosen) => api.renameFile(share, joinPath(path, name), joinPath(path, chosen)));
+        nameInPlace(name, (chosen) => renameTo(joinPath(path, name), joinPath(path, chosen)));
       } catch (err) {
         toast(err.message, "error");
       }
@@ -568,7 +588,7 @@ export function explorerView(data, ctx) {
       try {
         await api.uploadFile(share, joinPath(path, name), new Uint8Array(0), false);
         await refresh([name]);
-        nameInPlace(name, (chosen) => api.renameFile(share, joinPath(path, name), joinPath(path, chosen)));
+        nameInPlace(name, (chosen) => renameTo(joinPath(path, name), joinPath(path, chosen)));
       } catch (err) {
         toast(err.message, "error");
       }
@@ -788,6 +808,11 @@ export function explorerView(data, ctx) {
       ...(atRoot || inBin || results ? [] : [{ label: t("files.sort_by"), iconName: "sort", items: sortItems() }]),
       { label: t("app.reload"), iconName: "refresh", onClick: () => refresh() },
     ];
+    const travels = [
+      ...(history.nextUndo() ? [{ label: t("files.undo", { what: t(history.nextUndo()) }), iconName: "back", onClick: () => travel(history.undo) }] : []),
+      ...(history.nextRedo() ? [{ label: t("files.redo", { what: t(history.nextRedo()) }), iconName: "forward", onClick: () => travel(history.redo) }] : []),
+    ];
+    if (travels.length && !atRoot && !pick) viewAndSort.push({ separator: true }, ...travels);
     if (atRoot) {
       return [
         ...viewAndSort,
@@ -933,7 +958,9 @@ export function explorerView(data, ctx) {
           if (e.key === "F5") refresh();
           else if (e.altKey && e.key === "Enter" && view.selection.size === 1) actions.properties();
           else return false;
-        } else if (ctrl && k === "c" && view.selection.size) actions.copy();
+        } else if (ctrl && (k === "y" || (k === "z" && e.shiftKey))) travel(history.redo);
+        else if (ctrl && k === "z") travel(history.undo);
+        else if (ctrl && k === "c" && view.selection.size) actions.copy();
         else if (ctrl && k === "x" && view.selection.size && canWrite) actions.cut();
         else if (ctrl && k === "v" && clip && canWrite) actions.paste();
         else if (ctrl && e.shiftKey && k === "n" && canWrite) actions.newFolder();

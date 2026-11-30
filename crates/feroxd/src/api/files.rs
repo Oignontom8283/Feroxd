@@ -1077,12 +1077,19 @@ struct DeleteBody {
     forever: bool,
 }
 
+/// What a deletion did: where in the recycle bin each thing put there went (to put it back: Ctrl+Z).
+#[derive(Serialize)]
+struct Deleted {
+    ok: bool,
+    in_bin: Vec<String>,
+}
+
 async fn delete(
     State(state): State<Shared>,
     who: Authed,
     Path(name): Path<String>,
     Json(b): Json<DeleteBody>,
-) -> Result<Json<Changed>, ApiError> {
+) -> Result<Json<Deleted>, ApiError> {
     who.require(&state, "files.browse")?;
     blocking(move || {
         let (share, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
@@ -1091,9 +1098,10 @@ async fn delete(
             p.trim_matches('/')
                 .starts_with(&format!("{}/", crate::shares::RECYCLE_DIR))
         };
+        let mut in_bin_now = Vec::new();
         for p in &b.paths {
             if bin && !in_bin(p) {
-                share.to_bin(p, &who.user, owner).map_err(file_error)?;
+                in_bin_now.push(share.to_bin(p, &who.user, owner).map_err(file_error)?);
             } else {
                 share.delete(p).map_err(file_error)?;
             }
@@ -1111,9 +1119,9 @@ async fn delete(
                 b.paths.len()
             ),
         );
-        Ok(Json(Changed {
+        Ok(Json(Deleted {
             ok: true,
-            warning: None,
+            in_bin: in_bin_now,
         }))
     })
     .await

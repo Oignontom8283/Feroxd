@@ -55,6 +55,7 @@ const ASSETS: &[Asset] = &[
     asset!("/explorer/view.js", JS, "explorer/view.js"),
     asset!("/explorer/viewers.js", JS, "explorer/viewers.js"),
     asset!("/explorer/transfers.js", JS, "explorer/transfers.js"),
+    asset!("/explorer/undo.js", JS, "explorer/undo.js"),
     asset!("/explorer/explorer.js", JS, "explorer/explorer.js"),
     // the file and folder icons of the explorer (Material Icon Theme, see tools/icons/update.py), kept compressed
     asset!(
