@@ -48,7 +48,8 @@ struct FileContent {
 }
 
 /// The widgets the home page can show, in the order of the default layout.
-pub const HOME_WIDGETS: [&str; 13] = [
+pub const HOME_WIDGETS: [&str; 14] = [
+    "my_shares",
     "uptime",
     "load",
     "cpu_graph",
@@ -65,7 +66,8 @@ pub const HOME_WIDGETS: [&str; 13] = [
 ];
 
 /// The widgets shown to somebody who never chose.
-pub const DEFAULT_HOME: [&str; 8] = [
+pub const DEFAULT_HOME: [&str; 9] = [
+    "my_shares",
     "uptime",
     "cpu_graph",
     "memory_graph",

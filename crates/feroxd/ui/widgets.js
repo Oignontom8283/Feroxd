@@ -81,6 +81,29 @@ function volumeRow(v) {
   );
 }
 
+/** The shares the person may open, how full they are, and what they may do there. */
+export function mySharesWidget(shares) {
+  if (!shares.length) return panel(t("w.my_shares"), h("p", { class: "muted" }, t("home.no_shares")));
+  return panel(
+    t("w.my_shares"),
+    h(
+      "div",
+      { class: "volumes" },
+      shares.map((s) => {
+        const room = (s.used_bytes || 0) + (s.available_bytes || 0);
+        return h(
+          "div",
+          { class: "volume" },
+          h("div", { class: "volume-head" }, h("strong", {}, s.name), h("span", { class: "muted small" }, s.right === "rw" ? t("access.rw") : t("access.r"))),
+          s.total_bytes === null
+            ? h("p", { class: "muted small" }, t("home.share_room_unknown"))
+            : [progress(room ? s.used_bytes / room : 0, t("dash.used_of", { used: fmt.size(s.used_bytes), total: fmt.size(s.total_bytes) })), h("div", { class: "muted small" }, t("home.free", { n: fmt.size(s.available_bytes) }))],
+        );
+      }),
+    ),
+  );
+}
+
 export function storageWidget(summary) {
   return panel(t("w.storage_bars"), summary.volumes.length ? h("div", { class: "volumes" }, summary.volumes.map(volumeRow)) : h("p", { class: "muted" }, t("home.no_volumes")));
 }

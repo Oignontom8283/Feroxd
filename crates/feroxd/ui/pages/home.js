@@ -7,18 +7,28 @@ import { can } from "../perm.js";
 import { notice, pageBar, button, checkbox, openDialog, toast } from "../components.js";
 import * as w from "../widgets.js";
 
+const NO_METRICS = { interval_seconds: 5, cpu: [], memory: [], temperatures: [], fans: [], last_alert: null };
+
 export async function load() {
-  const [summary, metrics, home, updates] = await Promise.all([
-    api.summary(),
-    api.metrics().catch(() => ({ interval_seconds: 5, cpu: [], memory: [], temperatures: [], fans: [], last_alert: null })),
+  const machine = can("home.view");
+  const [summary, metrics, home, updates, myShares] = await Promise.all([
+    machine ? api.summary() : Promise.resolve(null),
+    machine ? api.metrics().catch(() => NO_METRICS) : Promise.resolve(NO_METRICS),
     api.home(),
     can("updates.view") ? api.updates().catch(() => null) : Promise.resolve(null),
+    can("shares.stats") ? api.myShares().catch(() => []) : Promise.resolve(null),
   ]);
-  return { summary, metrics, home, updates };
+  return { summary, metrics, home, updates, myShares };
+}
+
+/** Which widgets need the machine (home.view) and which only the shares of the person (shares.stats). */
+function allowedWidget(id) {
+  return id === "my_shares" ? can("shares.stats") : can("home.view");
 }
 
 /** What each widget needs and how it is drawn. */
 const WIDGETS = {
+  my_shares: (d) => w.mySharesWidget(d.myShares || []),
   uptime: (d) => w.uptimeWidget(d.summary),
   load: (d) => w.loadWidget(d.summary),
   cpu_graph: (d) => w.cpuGraphWidget(d.metrics),
@@ -36,7 +46,7 @@ const WIDGETS = {
 
 function customizeDialog(home, reload) {
   // the order starts with what is shown, then comes everything else
-  let order = [...home.widgets, ...home.catalog.filter((c) => !home.widgets.includes(c))];
+  let order = [...home.widgets, ...home.catalog.filter((c) => !home.widgets.includes(c))].filter(allowedWidget);
   const shown = new Set(home.widgets);
   const list = h("div", { class: "widget-list" });
 
@@ -79,10 +89,10 @@ function customizeDialog(home, reload) {
 
 export function render(data, { reload }) {
   const root = h("div", { class: "page" }, pageBar(t("nav.home"), button(t("home.customize"), { iconName: "gear", onClick: () => customizeDialog(data.home, reload) })));
-  if (data.summary.warnings.length) {
+  if (data.summary && data.summary.warnings.length) {
     root.append(notice("warn", t("dash.warnings"), h("ul", {}, data.summary.warnings.map((x) => h("li", {}, x)))));
   }
-  const shown = data.home.widgets.filter((id) => WIDGETS[id]);
+  const shown = data.home.widgets.filter((id) => WIDGETS[id] && allowedWidget(id));
   if (!shown.length) {
     root.append(h("p", { class: "muted pad" }, t("home.empty")));
     return root;

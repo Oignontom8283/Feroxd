@@ -325,6 +325,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/updates/run", post(updates_run))
         .route("/api/power", get(power_abilities).post(power_do))
         .route("/api/services", get(services_list))
+        .route("/api/me/shares", get(my_shares))
         .route("/api/services/{id}/{action}", post(service_act))
         .route("/api/tasks", get(tasks))
         .route(
@@ -831,6 +832,69 @@ async fn updates_status(
         Ok(Json(
             crate::updates::Updater::new(state.runner.as_ref(), &state.state_dir)
                 .status(&state.updates),
+        ))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct MyShare {
+    name: String,
+    path: String,
+    description: String,
+    /// `r` or `rw`.
+    right: crate::shares::Right,
+    services: Vec<String>,
+    /// How full the file system of the folder is (`null` when it cannot be read).
+    total_bytes: Option<u64>,
+    used_bytes: Option<u64>,
+    available_bytes: Option<u64>,
+}
+
+/// The shares the person logged in may open, with what they may do there, as `shares.toml` says. Whoever holds every
+/// permission sees every share.
+pub(crate) fn shares_of_user(
+    state: &AppState,
+    user: &str,
+) -> Vec<(crate::shares::ShareDef, crate::shares::Right)> {
+    let all = state.shares.all().unwrap_or_default();
+    if permissions::allows(&state.permissions_of(user), permissions::ALL) {
+        return all
+            .into_iter()
+            .map(|s| (s, crate::shares::Right::Write))
+            .collect();
+    }
+    let groups = std::fs::read_to_string(&state.account_files.1)
+        .map(|t| crate::shares::groups_of(&t, user))
+        .unwrap_or_default();
+    all.into_iter()
+        .filter_map(|s| s.right_of(user, &groups).map(|r| (s, r)))
+        .collect()
+}
+
+async fn my_shares(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<Vec<MyShare>>, ApiError> {
+    who.require_any(&state, &["shares.stats", "files.browse"])?;
+    blocking(move || {
+        Ok(Json(
+            shares_of_user(&state, &who.user)
+                .into_iter()
+                .map(|(s, right)| {
+                    let usage = state.source.usage(&s.path).ok();
+                    MyShare {
+                        total_bytes: usage.as_ref().map(|u| u.total_bytes),
+                        used_bytes: usage.as_ref().map(|u| u.used_bytes),
+                        available_bytes: usage.as_ref().map(|u| u.available_bytes),
+                        name: s.name,
+                        path: s.path,
+                        description: s.description,
+                        right,
+                        services: s.services,
+                    }
+                })
+                .collect(),
         ))
     })
     .await

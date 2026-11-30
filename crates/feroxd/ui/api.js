@@ -59,6 +59,7 @@ export const api = {
   updates: () => request("GET", "/api/updates"),
   runUpdate: () => request("POST", "/api/updates/run"),
   removeAdmin: (confirmations) => request("DELETE", "/api/admin", { confirmations }),
+  myShares: () => request("GET", "/api/me/shares"),
   services: () => request("GET", "/api/services"),
   serviceAct: (id, action) => request("POST", `/api/services/${encodeURIComponent(id)}/${action}`),
   powerAbilities: () => request("GET", "/api/power"),
