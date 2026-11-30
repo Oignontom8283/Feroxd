@@ -389,6 +389,10 @@ form > .form-h:first-child { margin-top: 0; }
 .ctx-text { display: flex; flex-direction: column; min-width: 0; }
 .ctx-reason { font-size: 11px; font-style: italic; white-space: normal; }
 .ctx-sep { height: 1px; margin: 3px 2px; background: var(--line); }
+.ctx-item[aria-expanded="true"] { background: var(--hover); }
+.ctx-more { margin-left: auto; padding-left: 16px; color: var(--ink-soft); }
+.ctx-check { text-align: center; line-height: 15px; }
+.ctx-text { flex: 1; }
 
 /* ---- the steps of an operation in a window */
 .wiz-h { margin: 12px 0 4px; }
