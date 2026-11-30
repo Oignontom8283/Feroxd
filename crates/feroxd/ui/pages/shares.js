@@ -1,12 +1,18 @@
-// Shares page: a toolbar (Add, Remove, Reload) above the grid of the shares Samba serves.
+// Shares page: the shares of Feroxd (shares.toml) in a grid, with a column of the services that serve each one, who
+// may do what, and whether its folder is prepared. The shares written by hand in smb.conf are shown below, and left
+// alone. A window adds or changes a share: the settings common to every service first, then those of each service.
 
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { notice, field, checkbox, openDialog, toast, button, grid, pageBar, accessPicker } from "../components.js";
+import { notice, field, checkbox, openDialog, toast, button, grid, pageBar, panel } from "../components.js";
+import { accessTags } from "../access-tags.js";
 import { can } from "../perm.js";
 
 let selectedName = null;
+
+/** The services a share can have, in the order they are shown. */
+const SERVICES = [{ id: "smb", label: "SMB", icon: "smb" }];
 
 export async function load() {
   // the folders worth suggesting come from the summary, which not everybody may see
@@ -14,7 +20,7 @@ export async function load() {
   return { samba, summary, accounts };
 }
 
-/** Folders worth suggesting: where something is mounted. */
+/** Folders worth suggesting: the volumes of Feroxd and what is mounted. */
 function suggestions(summary) {
   const found = new Set();
   if (!summary) return [];
@@ -25,104 +31,112 @@ function suggestions(summary) {
   return [...found].filter((m) => m !== "/").sort();
 }
 
-function pickerLabels() {
-  return {
-    help: t("shares.f.access_help"),
-    other: t("shares.f.other"),
-    otherHelp: t("shares.f.other_help"),
-    nobody: t("shares.f.mode_nobody"),
-    everyone: t("shares.f.mode_everyone"),
-    users: t("shares.f.mode_users"),
-  };
+/** Is this service there and ready on the machine? */
+function serviceReady(status, id) {
+  if (id === "smb") return status.installed && status.include_enabled && (status.support === "full" || status.support === "cautious");
+  return false;
 }
 
-function accessOf(share) {
-  const parts = [share.read_only ? t("shares.read_only") : t("shares.read_write")];
-  if (share.guest_ok) parts.push(t("shares.guest"));
-  return parts.join(", ");
+function serviceIcons(share, status) {
+  return h(
+    "span",
+    { class: "svc-icons" },
+    SERVICES.filter((s) => share.services.includes(s.id)).map((s) => {
+      const ready = serviceReady(status, s.id);
+      return h("span", { class: `svc ${ready ? "" : "off"}`, title: ready ? s.label : t("shares.svc_off", { service: s.label }) }, icon(s.icon), s.label);
+    }),
+  );
 }
 
-function addDialog(data, reload) {
-  const cautious = data.samba.status.support === "cautious";
+function accessCell(share) {
+  const entries = Object.entries(share.access);
+  if (!entries.length) return h("span", { class: "muted" }, t("shares.nobody"));
+  return h(
+    "span",
+    { class: "tags small" },
+    entries.map(([who, right]) =>
+      h("span", { class: `tag ${who === "*" ? "everyone" : who.startsWith("@") ? "group" : "user"}` }, h("span", { class: "tag-name" }, who === "*" ? t("access.everyone") : who), h("span", { class: `tag-right ${right}` }, t(`access.${right}.short`))),
+    ),
+  );
+}
+
+function folderCell(share, prepared) {
+  return h(
+    "span",
+    {},
+    h("code", {}, share.path),
+    " ",
+    prepared ? h("span", { class: "state free", title: t("shares.prepared_help") }, icon("check"), t("shares.folder_ready")) : h("span", { class: "state warn", title: t("shares.unprepared_help") }, icon("warn"), t("shares.folder_unprepared")),
+  );
+}
+
+/** The window to add or change a share. `share` is null for a new one. */
+function shareDialog(data, share, reload) {
+  const status = data.samba.status;
+  const cautious = status.support === "cautious";
+  const isNew = !share;
   const name = h("input", { id: "f-name", type: "text", maxlength: "80", autocomplete: "off", required: true, "aria-describedby": "f-name-help" });
-  const path = h("input", { id: "f-path", type: "text", list: "f-path-list", autocomplete: "off", required: true, placeholder: "/srv/photos", "aria-describedby": "f-path-help" });
+  const path = h("input", { id: "f-path", type: "text", list: "f-path-list", autocomplete: "off", required: true, placeholder: "/srv/volumes/data/photos", "aria-describedby": "f-path-help" });
   const list = h("datalist", { id: "f-path-list" }, suggestions(data.summary).map((m) => h("option", { value: m })));
-  const comment = h("input", { id: "f-comment", type: "text", maxlength: "200", autocomplete: "off" });
-  const access = accessPicker(data.accounts, { everyone: false, users: [] }, pickerLabels());
-  const readOnly = checkbox("f-readonly", t("shares.f.read_only"), false);
-  const guest = checkbox("f-guest", t("shares.f.guest"), false);
+  const description = h("input", { id: "f-description", type: "text", maxlength: "200", autocomplete: "off" });
+  if (share) {
+    name.value = share.name;
+    path.value = share.path;
+    description.value = share.description || "";
+  }
+  const access = accessTags(data.accounts, share ? share.access : {}, { id: "f-access" });
+  const services = SERVICES.map((s) => {
+    const box = checkbox(`f-svc-${s.id}`, s.label, share ? share.services.includes(s.id) : true);
+    const ready = serviceReady(status, s.id);
+    if (!ready) box.row.querySelector(".fcontrol").append(h("p", { class: "help" }, t("shares.svc_not_ready", { service: s.label })));
+    return { ...s, box };
+  });
+  const guest = checkbox("f-guest", t("shares.f.guest"), share ? share.guest : false);
+  const prepare = isNew ? checkbox("f-prepare", t("shares.f.prepare"), true) : null;
+  if (prepare) prepare.row.querySelector(".fcontrol").append(h("p", { class: "help" }, t("shares.f.prepare_help")));
   const confirm = cautious ? checkbox("f-confirm", t("shares.f.confirm"), false) : null;
 
   const body = h(
     "form",
     { onsubmit: (e) => e.preventDefault() },
+    h("h4", { class: "form-h" }, t("shares.f.common")),
     field("f-name", t("shares.f.name"), name, t("shares.f.name_help")),
     field("f-path", t("shares.f.path"), h("span", {}, path, list), t("shares.f.path_help")),
-    field("f-comment", t("shares.f.comment"), comment),
-    field("f-access", t("shares.f.access_mode"), access.node),
-    readOnly.row,
+    field("f-description", t("shares.f.description"), description),
+    field("f-access", t("shares.f.access"), access.node, t("shares.f.access_help")),
+    prepare ? prepare.row : null,
+    h("h4", { class: "form-h" }, t("shares.f.services")),
+    ...services.map((s) => s.box.row),
+    h("h4", { class: "form-h" }, "SMB"),
     guest.row,
     confirm ? confirm.row : null,
   );
 
   openDialog({
-    title: t("shares.add"),
+    title: isNew ? t("shares.add") : t("shares.edit_title", { name: share.name }),
     body,
     actions: [
       {
-        label: t("shares.create"),
+        label: isNew ? t("shares.create") : t("shares.save"),
         kind: "primary",
         run: async () => {
-          const shareName = name.value.trim();
-          await api.addShare({
-            name: shareName,
+          const value = {
+            name: name.value.trim(),
             path: path.value.trim(),
-            comment: comment.value.trim() || null,
-            read_only: readOnly.input.checked,
-            guest_ok: guest.input.checked,
-            ...access.value(),
+            description: description.value.trim(),
+            services: services.filter((s) => s.box.input.checked).map((s) => s.id),
+            guest: guest.input.checked,
+            access: access.value(),
             confirm: confirm ? confirm.input.checked : false,
-          });
-          selectedName = shareName;
-          toast(t("shares.created", { name: shareName }));
-          reload();
-        },
-      },
-    ],
-  });
-}
-
-function editDialog(share, data, cautious, reload) {
-  const comment = h("input", { id: "e-comment", type: "text", maxlength: "200", autocomplete: "off" });
-  comment.value = share.comment || "";
-  const access = accessPicker(data.accounts, { everyone: share.everyone, users: share.valid_users }, pickerLabels());
-  const readOnly = checkbox("e-readonly", t("shares.f.read_only"), share.read_only);
-  const guest = checkbox("e-guest", t("shares.f.guest"), share.guest_ok);
-  const confirm = cautious ? checkbox("e-confirm", t("shares.f.confirm"), false) : null;
-  openDialog({
-    title: t("shares.edit_title", { name: share.name }),
-    body: h(
-      "form",
-      { onsubmit: (e) => e.preventDefault() },
-      field("e-comment", t("shares.f.comment"), comment),
-      field("e-access", t("shares.f.access_mode"), access.node),
-      readOnly.row,
-      guest.row,
-      confirm ? confirm.row : null,
-    ),
-    actions: [
-      {
-        label: t("shares.save"),
-        kind: "primary",
-        run: async () => {
-          await api.updateShare(share.name, {
-            comment: comment.value.trim(),
-            read_only: readOnly.input.checked,
-            guest_ok: guest.input.checked,
-            ...access.value(),
-            confirm: confirm ? confirm.input.checked : false,
-          });
-          toast(t("shares.saved", { name: share.name }));
+          };
+          const answer = isNew ? await api.addShare(value) : await api.updateShare(share.name, value);
+          selectedName = value.name;
+          if (answer && answer.warning) toast(answer.warning, "error");
+          else toast(t(isNew ? "shares.created" : "shares.saved", { name: value.name }));
+          if (prepare && prepare.input.checked) {
+            await api.prepareShare(value.name);
+            toast(t("shares.preparing"));
+          }
           reload();
         },
       },
@@ -150,7 +164,28 @@ function removeDialog(share, cautious, reload) {
   });
 }
 
-function prepareNotice(status, reload) {
+function prepareFolderDialog(share, reload) {
+  openDialog({
+    title: t("shares.prepare_folder_title", { name: share.name }),
+    body: notice("warn", "", t("shares.prepare_folder_text", { path: share.path })),
+    actions: [
+      {
+        label: t("shares.prepare_folder"),
+        kind: "primary",
+        run: async () => {
+          await api.prepareShare(share.name);
+          toast(t("shares.preparing"));
+          setTimeout(reload, 1500);
+        },
+      },
+    ],
+  });
+}
+
+function sambaNotice(status, reload) {
+  if (!status.installed) return notice("warn", "", t("shares.not_installed"));
+  if (status.support !== "full" && status.support !== "cautious") return notice("error", "", t("shares.support", { explanation: status.explanation }));
+  if (status.include_enabled) return status.support === "cautious" ? notice("warn", "", t("shares.support", { explanation: status.explanation })) : null;
   const cautious = status.support === "cautious";
   const confirm = cautious ? checkbox("e-confirm", t("shares.f.confirm"), false) : null;
   const run = button(t("shares.prepare"), { kind: "primary" });
@@ -165,68 +200,37 @@ function prepareNotice(status, reload) {
       run.disabled = false;
     }
   });
-  return notice(
-    "warn",
-    t("shares.prepare_title"),
-    h("p", {}, t("shares.prepare_text", { file: status.include_file, config: status.config_file })),
-    confirm ? confirm.row : null,
-    h("p", {}, run),
-  );
+  return notice("warn", t("shares.prepare_title"), h("p", {}, t("shares.prepare_text", { file: status.include_file, config: status.config_file })), confirm ? confirm.row : null, h("p", {}, run));
 }
 
 export function render(data, { reload }) {
   const { samba } = data;
   const status = samba.status;
+  const prepared = new Set(samba.prepared || []);
   const root = h("div", { class: "page" });
-
-  const canChange = status.installed && (status.support === "full" || status.support === "cautious");
-  const ready = canChange && status.include_enabled && samba.shares !== null && can("shares.manage");
+  const manage = can("shares.manage");
   const shares = samba.shares || [];
   if (!shares.some((s) => s.name === selectedName)) selectedName = null;
   const selected = shares.find((s) => s.name === selectedName) || null;
   const cautious = status.support === "cautious";
 
-  const add = button(t("app.add"), { iconName: "plus", disabled: !ready, onClick: () => addDialog(data, reload) });
-  const canEdit = ready && selected && selected.managed;
-  const edit = button(t("shares.edit"), { iconName: "gear", disabled: !canEdit, onClick: () => editDialog(selected, data, cautious, reload) });
-  const remove = button(t("app.remove"), {
-    iconName: "trash",
-    disabled: !(ready && selected && selected.managed),
-    onClick: () => removeDialog(selected, cautious, reload),
-  });
-  root.append(pageBar(t("shares.title"), add, edit, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
+  const add = button(t("app.add"), { iconName: "plus", disabled: !manage, onClick: () => shareDialog(data, null, reload) });
+  const edit = button(t("shares.edit"), { iconName: "gear", disabled: !(manage && selected), onClick: () => shareDialog(data, selected, reload) });
+  const prep = button(t("shares.prepare_folder"), { iconName: "folder", disabled: !(manage && selected && !prepared.has(selected.name)), onClick: () => prepareFolderDialog(selected, reload) });
+  const remove = button(t("app.remove"), { iconName: "trash", disabled: !(manage && selected), onClick: () => removeDialog(selected, cautious, reload) });
+  root.append(pageBar(t("shares.title"), add, edit, prep, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
 
-  if (!status.installed) {
-    root.append(notice("warn", "", t("shares.not_installed")));
-    return root;
-  }
-  if (status.support !== "full") {
-    root.append(notice(status.support === "cautious" ? "warn" : "error", "", t("shares.support", { explanation: status.explanation })));
-  }
-  if (samba.shares === null) {
-    root.append(notice("error", "", t("shares.unreadable", { error: samba.error || t("err.generic") })));
-    return root;
-  }
-  if (canChange && !status.include_enabled) root.append(prepareNotice(status, reload));
+  const warning = sambaNotice(status, reload);
+  if (warning) root.append(warning);
 
-  const table = () =>
+  root.append(
     grid(
       [
-        {
-          title: t("shares.name"),
-          cell: (s) => h("span", { class: "strong" }, icon("folder"), s.name),
-        },
-        { title: t("shares.path"), cell: (s) => h("code", {}, s.path) },
-        { title: t("shares.access"), cell: (s) => accessOf(s) },
-        { title: t("shares.users"), cell: (s) => (s.everyone ? t("shares.everyone_all") : s.valid_users.length && s.available ? s.valid_users.join(", ") : h("span", { class: "muted" }, t("shares.nobody"))) },
-        { title: t("shares.comment"), cell: (s) => s.comment || "" },
-        {
-          title: t("shares.origin"),
-          cell: (s) =>
-            s.managed
-              ? h("span", {}, t("shares.origin.feroxd"))
-              : h("span", { class: "muted" }, icon("lock"), " ", t("shares.origin.smb")),
-        },
+        { title: t("shares.name"), cell: (s) => h("span", { class: "strong" }, icon("folder"), s.name) },
+        { title: t("shares.services"), cell: (s) => serviceIcons(s, status) },
+        { title: t("shares.folder"), cell: (s) => folderCell(s, prepared.has(s.name)) },
+        { title: t("shares.access"), cell: accessCell },
+        { title: t("shares.f.description"), cell: (s) => s.description || "" },
       ],
       shares,
       {
@@ -237,8 +241,28 @@ export function render(data, { reload }) {
         },
         isSelected: (s) => s.name === selectedName,
       },
+    ),
+  );
+  root.append(h("p", { class: "muted small pad" }, t("shares.file", { file: samba.file })));
+
+  if (samba.error) root.append(notice("error", "", t("shares.unreadable", { error: samba.error })));
+  const foreign = samba.foreign || [];
+  if (foreign.length) {
+    root.append(
+      panel(
+        t("shares.foreign"),
+        h("p", { class: "muted small panel-text" }, t("shares.foreign_help", { config: status.config_file })),
+        grid(
+          [
+            { title: t("shares.name"), cell: (s) => h("span", { class: "strong" }, icon("lock"), s.name) },
+            { title: t("shares.folder"), cell: (s) => h("code", {}, s.path) },
+            { title: t("shares.f.description"), cell: (s) => s.comment || "" },
+          ],
+          foreign,
+          {},
+        ),
+      ),
     );
-  root.append(table());
-  if (selected && !selected.managed) root.append(h("p", { class: "muted" }, t("shares.in_smb_conf")));
+  }
   return root;
 }

@@ -35,6 +35,7 @@ const ASSETS: &[Asset] = &[
     asset!("/perm.js", JS, "perm.js"),
     asset!("/splitter.js", JS, "splitter.js"),
     asset!("/contextmenu.js", JS, "contextmenu.js"),
+    asset!("/access-tags.js", JS, "access-tags.js"),
     asset!("/disk-model.js", JS, "disk-model.js"),
     asset!("/widgets.js", JS, "widgets.js"),
     asset!("/i18n.js", JS, "i18n.js"),
