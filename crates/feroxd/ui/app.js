@@ -126,6 +126,55 @@ function languageMenu() {
   );
 }
 
+// ------------------------------------------------------------------------------------------------- theme
+// Light, dark, or as the system says. Remembered by this browser only; nothing is sent to the NAS.
+
+const THEMES = [
+  ["auto", "contrast"],
+  ["light", "sun"],
+  ["dark", "moon"],
+];
+
+function readTheme() {
+  try {
+    const saved = localStorage.getItem("feroxd.theme");
+    return THEMES.some(([id]) => id === saved) ? saved : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+function applyTheme(theme) {
+  if (theme === "auto") document.documentElement.removeAttribute("data-theme");
+  else document.documentElement.setAttribute("data-theme", theme);
+}
+
+applyTheme(readTheme());
+
+function themeMenu() {
+  const current = readTheme();
+  const shown = THEMES.find(([id]) => id === current)[1];
+  return dropdown(
+    [icon(shown)],
+    THEMES.map(([id, iconName]) => ({
+      label: t(`theme.${id}`),
+      iconName,
+      checked: id === current,
+      onClick: () => {
+        try {
+          localStorage.setItem("feroxd.theme", id);
+        } catch {
+          // the choice still applies until the page is reloaded
+        }
+        applyTheme(id);
+        // the button shows the new choice
+        document.querySelector(".top .theme-slot")?.replaceChildren(themeMenu());
+      },
+    })),
+    { label: t("theme.menu") },
+  );
+}
+
 const POWER_ICON = { poweroff: "power", reboot: "refresh", suspend: "moon" };
 
 /** The power menu: turn off, restart, sleep. Only for who may; each asks to confirm. */
@@ -241,6 +290,7 @@ function showApp() {
     h("a", { class: "brand", href: `#${firstAllowedPath()}` }, h("img", { src: "/logo.svg", alt: "", width: "24", height: "24" }), "Feroxd"),
     h("span", { class: "spacer" }),
     languageMenu(),
+    h("span", { class: "theme-slot" }, themeMenu()),
     userMenu(),
     h("span", { id: "power-slot" }),
   );

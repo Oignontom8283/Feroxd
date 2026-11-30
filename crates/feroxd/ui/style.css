@@ -47,8 +47,9 @@
   line-height: 1.4;
 }
 
+/* The dark palette: by the system, unless light is chosen in the interface; always when dark is chosen. */
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --page: #1d1f21;
     --panel: #26292c;
     --bar: #2d3033;
@@ -80,6 +81,39 @@
     --msg-error-bg: #482423;
   }
 }
+:root[data-theme="dark"] {
+  --page: #1d1f21;
+  --panel: #26292c;
+  --bar: #2d3033;
+  --line: #424649;
+  --line-soft: #333639;
+  --ink: #e6e6e6;
+  --ink-soft: #a0a5aa;
+  --link: #77b8ec;
+  --select: #2b4e6b;
+  --hover: #30383f;
+  --header: #151718;
+  --field-line: #595e63;
+  --seg-protected: #6c737a;
+  --seg-mounted: #3d79aa;
+  --seg-free: #3f8a3f;
+  --seg-unalloc: #26292c;
+  --dm-bg: #1d1f21;
+  --dm-label: #2d3033;
+  --dm-edge: #5a5f64;
+  --dm-part: #3151a6;
+  --dm-system: #4467c4;
+  --dm-feroxd: #3e9e4b;
+  --dm-other: #7d8894;
+  --dm-raid: #d0463c;
+  --dm-member: #6c737a;
+  --dm-unalloc: #000000;
+  --msg-info-bg: #22343f;
+  --msg-warn-bg: #413817;
+  --msg-error-bg: #482423;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; }
 html, body { height: 100%; }

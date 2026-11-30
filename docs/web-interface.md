@@ -18,7 +18,7 @@ With `auth = "none"` there is no login screen. Only do that on a machine that no
 
 ## Layout
 
-A header bar with a language menu, the menu of the account (My account, log out) and, for who holds `system.power`, a
+A header bar with a language menu, a theme menu (as the system, light or dark; remembered by the browser), the menu of the account (My account, log out) and, for who holds `system.power`, a
 power menu (turn off, restart, and sleep when the machine can; each asks to confirm); a navigation column at the left;
 the page; and a panel of tasks and logs at the bottom. The panel folds away when its top edge is dragged to the bottom of
 the window (or with the arrow at its right), and comes back when it is dragged up again.
