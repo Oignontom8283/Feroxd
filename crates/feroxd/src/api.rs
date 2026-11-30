@@ -8,9 +8,7 @@ use crate::auth::{self, Credentials, LoginLimiter, Sessions, verify_password};
 use crate::config::{self, Settings};
 use crate::machine::{PlaceError, Summary, authorize_share_directory, collect_summary};
 use crate::permissions;
-use crate::samba::{
-    ErrorKind as SambaErrorKind, NewShare, Samba, SambaError, SambaStatus, Share, ShareChanges,
-};
+use crate::samba::{ErrorKind as SambaErrorKind, Samba, SambaError, SambaStatus, Share};
 use crate::webusers::{ADMIN, WebUsers};
 use axum::Json;
 use axum::Router;
@@ -54,6 +52,8 @@ pub struct AppState {
     config_path: PathBuf,
     /// The users of the interface and their permissions.
     pub webusers: WebUsers,
+    /// The shares (`shares.toml`).
+    pub shares: crate::shares::ShareFile,
     /// The history of the processor and the memory.
     pub metrics: crate::metrics::Metrics,
     /// The automatic updates: what the configuration says, and where the record is kept.
@@ -90,6 +90,56 @@ impl AppState {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Reads the files again, as `feroxd reload` (or `SIGHUP`) asks: the login of the administrator, the users of the
+    /// interface, the shares (and what Samba serves). A file that is not acceptable is said and the memory keeps the
+    /// last good one. Some settings (the address, the folders, the limits) take a restart: they are said too.
+    pub fn reload(&self) -> Vec<String> {
+        let mut said = Vec::new();
+        match crate::config::Config::load(&self.config_path) {
+            Ok(config) => match config.credentials() {
+                Ok(c) => {
+                    *self
+                        .credentials
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = c;
+                }
+                Err(e) => said.push(format!("{}: {e}", self.config_path.display())),
+            },
+            Err(e) => said.push(format!(
+                "{}: {e} (the settings in force are kept)",
+                self.config_path.display()
+            )),
+        }
+        if let Err(e) = self.webusers.reload() {
+            said.push(format!("{e} (the users in force are kept)"));
+        }
+        match self.shares.reload() {
+            Ok(_) => {
+                let samba = Samba::new(
+                    self.runner.as_ref(),
+                    self.samba_files.0.clone(),
+                    self.samba_files.1.clone(),
+                );
+                let check = |path: &str| {
+                    authorize_share_directory(self.source.as_ref(), &self.anchors, path)
+                        .map(|a| a.path().to_owned())
+                        .map_err(|e| e.to_string())
+                };
+                match crate::shares::Manager::new(&self.shares, &samba, &check).apply_file(false) {
+                    Ok(outcome) => said.extend(outcome.warnings),
+                    Err(e) => said.push(format!("the shares could not be applied: {e}")),
+                }
+            }
+            Err(e) => said.push(format!("{e} (the shares in force are kept)")),
+        }
+        for line in &said {
+            self.journal.warn("reload", line);
+        }
+        self.journal
+            .info("reload", "the configuration files were read again");
+        said
     }
 
     /// What a user may do: everything for the administrator, what the file of the users says for the others.
@@ -132,6 +182,7 @@ impl AppState {
             credentials: RwLock::new(credentials),
             settings,
             webusers: WebUsers::new(WebUsers::beside(&config_path)),
+            shares: crate::shares::ShareFile::new(crate::shares::ShareFile::beside(&config_path)),
             metrics: crate::metrics::Metrics::new(),
             updates: crate::config::UpdatesConfig::default(),
             state_dir: PathBuf::from("/var/lib/feroxd"),
@@ -225,6 +276,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/settings", get(settings))
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
+        .route("/api/shares/{name}/prepare", post(share_prepare))
         .route(
             "/api/shares",
             post(share_add).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -232,7 +284,7 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/api/shares/{name}",
             delete(share_remove)
-                .patch(share_update)
+                .put(share_update)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/accounts", get(accounts_overview))
@@ -973,7 +1025,8 @@ async fn change_own_password(
                 state.account_files.0.clone(),
                 state.account_files.1.clone(),
             )
-            .with_policy(state.policy);
+            .with_policy(state.policy)
+            .with_shares(&state.shares);
             accounts
                 .change_own_password(&who.user, &body.password, false)
                 .map_err(|e| {
@@ -1497,9 +1550,15 @@ fn samba_of(state: &AppState) -> Samba<'_> {
 #[derive(Serialize)]
 struct SambaOverview {
     status: SambaStatus,
-    /// `null` when Samba cannot be read: `error` says why.
-    shares: Option<Vec<Share>>,
+    /// The shares of `shares.toml`.
+    shares: Vec<crate::shares::ShareDef>,
+    /// The shares written in `smb.conf` by someone else (`null` when Samba cannot be read: `error` says why).
+    foreign: Option<Vec<Share>>,
     error: Option<String>,
+    /// Where the shares are written, for who prefers a text editor.
+    file: String,
+    /// The shares whose folder is prepared (see `shares::prepare_folder`).
+    prepared: Vec<String>,
 }
 
 async fn samba_overview(
@@ -1509,43 +1568,127 @@ async fn samba_overview(
     who.require(&state, "shares.view")?;
     blocking(move || {
         let samba = samba_of(&state);
-        let (shares, error) = match samba.shares() {
-            Ok(shares) => (Some(shares), None),
-            Err(e) => (None, Some(e.message)),
+        let shares = state
+            .shares
+            .all()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let status = samba.status();
+        let (foreign, error) = if status.installed {
+            match samba.foreign_shares() {
+                Ok(list) => (Some(list), None),
+                Err(e) => (None, Some(e.message)),
+            }
+        } else {
+            (Some(Vec::new()), None)
         };
+        let prepared = shares
+            .iter()
+            .filter(|s| crate::shares::folder_prepared(&s.path))
+            .map(|s| s.name.clone())
+            .collect();
         Ok(Json(SambaOverview {
-            status: samba.status(),
+            status,
             shares,
+            foreign,
             error,
+            file: state.shares.path().display().to_string(),
+            prepared,
         }))
     })
     .await
 }
 
+/// A share as the interface sends it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ShareBody {
     name: String,
     path: String,
-    comment: Option<String>,
     #[serde(default)]
-    read_only: bool,
+    description: String,
+    #[serde(default = "smb_only")]
+    services: Vec<String>,
     #[serde(default)]
-    guest_ok: bool,
+    guest: bool,
     #[serde(default)]
-    valid_users: Vec<String>,
-    /// Every user of Samba may use it. Without this and without users, nobody may.
-    #[serde(default)]
-    everyone: bool,
+    access: std::collections::BTreeMap<String, crate::shares::Right>,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
+}
+
+fn smb_only() -> Vec<String> {
+    vec!["smb".to_owned()]
+}
+
+impl ShareBody {
+    fn into_def(self) -> (crate::shares::ShareDef, bool) {
+        (
+            crate::shares::ShareDef {
+                name: self.name.trim().to_owned(),
+                path: self.path.trim().to_owned(),
+                description: self.description.trim().to_owned(),
+                services: self.services,
+                guest: self.guest,
+                access: self.access,
+            },
+            self.confirm,
+        )
+    }
 }
 
 #[derive(Serialize)]
 struct Changed {
     ok: bool,
     warning: Option<String>,
+}
+
+/// The guard's word on a folder to share: the system and Feroxd are never shared, and it must be a folder.
+fn folder_check(state: &AppState) -> impl Fn(&str) -> Result<String, String> + Sync + '_ {
+    move |path: &str| {
+        authorize_share_directory(state.source.as_ref(), &state.anchors, path)
+            .map(|a| a.path().to_owned())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Runs a change of the shares and says how it went, in the journal and to the interface.
+fn change_shares(
+    state: &AppState,
+    what: &str,
+    confirmed: bool,
+    change: impl FnOnce(&mut Vec<crate::shares::ShareDef>) -> Result<(), SambaError>,
+) -> Result<Json<Changed>, ApiError> {
+    let samba = samba_of(state);
+    let check = folder_check(state);
+    let manager = crate::shares::Manager::new(&state.shares, &samba, &check);
+    let outcome = manager.change(confirmed, change).map_err(|e| {
+        state
+            .journal
+            .warn("shares", &format!("{what}: not done: {e}"));
+        samba_error(e)
+    })?;
+    state.journal.info("shares", what);
+    for w in &outcome.warnings {
+        state.journal.warn("shares", w);
+    }
+    Ok(Json(Changed {
+        ok: true,
+        warning: (!outcome.warnings.is_empty()).then(|| outcome.warnings.join(" ")),
+    }))
+}
+
+/// Checks the folder of a new or moved share at once, so that the answer says why it is refused.
+fn checked_folder(state: &AppState, def: &mut crate::shares::ShareDef) -> Result<(), ApiError> {
+    let place = authorize_share_directory(state.source.as_ref(), &state.anchors, &def.path)
+        .map_err(|e| {
+            state
+                .journal
+                .warn("shares", &format!("share {:?} refused: {e}", def.name));
+            place_error(e)
+        })?;
+    def.path = place.path().to_owned();
+    Ok(())
 }
 
 async fn share_add(
@@ -1555,37 +1698,22 @@ async fn share_add(
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "shares.manage")?;
     blocking(move || {
-        let place = authorize_share_directory(state.source.as_ref(), &state.anchors, &body.path)
-            .map_err(|e| {
-                state
-                    .journal
-                    .warn("samba", &format!("share {:?} refused: {e}", body.name));
-                place_error(e)
-            })?;
-        let share = NewShare {
-            name: body.name.clone(),
-            comment: body.comment,
-            read_only: body.read_only,
-            guest_ok: body.guest_ok,
-            valid_users: body.valid_users,
-            everyone: body.everyone,
-        };
-        let applied = samba_of(&state)
-            .add_share(&place, &share, body.confirm)
-            .map_err(|e| {
-                state
-                    .journal
-                    .warn("samba", &format!("share {:?} not created: {e}", share.name));
-                samba_error(e)
-            })?;
-        state.journal.info(
-            "samba",
-            &format!("share {:?} created on {}", share.name, place.path()),
+        let (mut def, confirmed) = body.into_def();
+        checked_folder(&state, &mut def)?;
+        let what = format!(
+            "share {:?} created on {} by {}",
+            def.name, def.path, who.user
         );
-        Ok(Json(Changed {
-            ok: true,
-            warning: applied.warning,
-        }))
+        change_shares(&state, &what, confirmed, move |list| {
+            if list.iter().any(|s| s.name.eq_ignore_ascii_case(&def.name)) {
+                return Err(SambaError::new(
+                    SambaErrorKind::Conflict,
+                    format!("a share named {:?} already exists", def.name),
+                ));
+            }
+            list.push(def);
+            Ok(())
+        })
     })
     .await
 }
@@ -1607,9 +1735,19 @@ async fn samba_enable(
             "samba",
             "smb.conf now includes the shares managed by Feroxd",
         );
+        // what shares.toml says can be served now
+        let samba = samba_of(&state);
+        let check = folder_check(&state);
+        let outcome =
+            crate::shares::Manager::new(&state.shares, &samba, &check).apply_file(q.confirm);
+        let mut warnings: Vec<String> = applied.warning.into_iter().collect();
+        match outcome {
+            Ok(o) => warnings.extend(o.warnings),
+            Err(e) => warnings.push(e),
+        }
         Ok(Json(Changed {
             ok: true,
-            warning: applied.warning,
+            warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
         }))
     })
     .await
@@ -1629,68 +1767,124 @@ async fn share_remove(
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "shares.manage")?;
     blocking(move || {
-        let applied = samba_of(&state)
-            .remove_share(&name, q.confirm)
-            .map_err(|e| {
-                state
-                    .journal
-                    .warn("samba", &format!("share {name:?} not removed: {e}"));
-                samba_error(e)
-            })?;
-        state
-            .journal
-            .info("samba", &format!("share {name:?} removed"));
-        Ok(Json(Changed {
-            ok: true,
-            warning: applied.warning,
-        }))
+        let what = format!(
+            "share {name:?} removed by {} (the folder is not touched)",
+            who.user
+        );
+        change_shares(&state, &what, q.confirm, move |list| {
+            let before = list.len();
+            list.retain(|s| !s.name.eq_ignore_ascii_case(&name));
+            if list.len() == before {
+                return Err(SambaError::new(
+                    SambaErrorKind::NotFound,
+                    format!("there is no share named {name:?} in the shares of Feroxd"),
+                ));
+            }
+            Ok(())
+        })
     })
     .await
 }
 
-/// Changes (some of) the access, description and mode of a share that Feroxd created.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ShareUpdateBody {
-    comment: Option<String>,
-    read_only: Option<bool>,
-    guest_ok: Option<bool>,
-    valid_users: Option<Vec<String>>,
-    everyone: Option<bool>,
-    #[serde(default)]
-    confirm: bool,
+/// Prepares the folder of a share (see `shares::prepare_folder`), as a task, then serves it again with the group.
+async fn share_prepare(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "shares.manage")?;
+    blocking(move || {
+        let share = state
+            .shares
+            .all()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .into_iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!("there is no share named {name:?}"),
+                )
+            })?;
+        let place = authorize_share_directory(state.source.as_ref(), &state.anchors, &share.path)
+            .map_err(place_error)?;
+        let path = place.path().to_owned();
+        let task = state
+            .tasks
+            .start(&format!("Prepare the folder of {}", share.name));
+        let id = task.id().0;
+        state.journal.info(
+            "shares",
+            &format!("folder of {:?} prepared by {}", share.name, who.user),
+        );
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            match crate::shares::prepare_folder(shared.runner.as_ref(), &path, &|line| {
+                task.log(line)
+            }) {
+                Ok(()) => {
+                    let samba = samba_of(&shared);
+                    let check = folder_check(&shared);
+                    match crate::shares::Manager::new(&shared.shares, &samba, &check)
+                        .apply_file(false)
+                    {
+                        Ok(o) => o.warnings.iter().for_each(|w| task.log(w)),
+                        Err(e) => task.log(&e),
+                    }
+                    task.succeed();
+                }
+                Err(e) => {
+                    shared.journal.warn("shares", &e);
+                    task.fail(&e);
+                }
+            }
+        });
+        Ok(Json(Started { ok: true, task: id }))
+    })
+    .await
 }
 
+/// Replaces a share with what the interface sends (it may be renamed).
 async fn share_update(
     State(state): State<Shared>,
     who: Authed,
     Path(name): Path<String>,
-    Json(body): Json<ShareUpdateBody>,
+    Json(body): Json<ShareBody>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "shares.manage")?;
     blocking(move || {
-        let changes = ShareChanges {
-            comment: body.comment,
-            read_only: body.read_only,
-            guest_ok: body.guest_ok,
-            valid_users: body.valid_users,
-            everyone: body.everyone,
-        };
-        let applied = samba_of(&state)
-            .update_share(&name, &changes, body.confirm)
-            .map_err(|e| {
-                state
-                    .journal
-                    .warn("samba", &format!("share {name:?} not changed: {e}"));
-                samba_error(e)
-            })?;
-        state
-            .journal
-            .info("samba", &format!("share {name:?} changed"));
-        Ok(Json(Changed {
-            ok: true,
-            warning: applied.warning,
-        }))
+        let (mut def, confirmed) = body.into_def();
+        let moved = state
+            .shares
+            .all()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&name))
+            .is_none_or(|s| s.path != def.path);
+        if moved {
+            checked_folder(&state, &mut def)?;
+        }
+        let what = format!("share {name:?} changed by {}", who.user);
+        change_shares(&state, &what, confirmed, move |list| {
+            let Some(at) = list.iter().position(|s| s.name.eq_ignore_ascii_case(&name)) else {
+                return Err(SambaError::new(
+                    SambaErrorKind::NotFound,
+                    format!("there is no share named {name:?} in the shares of Feroxd"),
+                ));
+            };
+            if list
+                .iter()
+                .enumerate()
+                .any(|(i, s)| i != at && s.name.eq_ignore_ascii_case(&def.name))
+            {
+                return Err(SambaError::new(
+                    SambaErrorKind::Conflict,
+                    format!("a share named {:?} already exists", def.name),
+                ));
+            }
+            list[at] = def;
+            Ok(())
+        })
     })
     .await
 }
@@ -1712,7 +1906,8 @@ async fn account_change(
             state.account_files.0.clone(),
             state.account_files.1.clone(),
         )
-        .with_policy(state.policy);
+        .with_policy(state.policy)
+        .with_shares(&state.shares);
         change(&accounts).map_err(|e| {
             state
                 .journal

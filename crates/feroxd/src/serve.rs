@@ -113,9 +113,62 @@ pub fn run(config_path: &Path) -> ExitCode {
             Duration::from_secs(60),
         );
     }
+    // the shares: those Feroxd made before shares.toml existed are written into it once, then Samba is made to serve
+    // what the file says
+    {
+        let samba = crate::samba::Samba::new(
+            state.runner.as_ref(),
+            state.samba_files.0.clone(),
+            state.samba_files.1.clone(),
+        );
+        let check = |path: &str| {
+            crate::machine::authorize_share_directory(state.source.as_ref(), &state.anchors, path)
+                .map(|a| a.path().to_owned())
+                .map_err(|e| e.to_string())
+        };
+        let manager = crate::shares::Manager::new(&state.shares, &samba, &check);
+        match manager.import_if_new() {
+            Ok(0) => {}
+            Ok(n) => journal.info(
+                "shares",
+                &format!(
+                    "{n} shares made before were written into {}",
+                    state.shares.path().display()
+                ),
+            ),
+            Err(e) => journal.warn("shares", &e),
+        }
+        match manager.apply_file(false) {
+            Ok(outcome) => outcome
+                .warnings
+                .iter()
+                .for_each(|w| journal.warn("shares", w)),
+            Err(e) => journal.error("shares", &e),
+        }
+    }
+    if let Err(e) = crate::daemon::write_pid(&config.state_dir) {
+        journal.warn(
+            "feroxd",
+            &format!("cannot write the process number in {}: {e} (`feroxd reload` will not reach this service)", config.state_dir.display()),
+        );
+    }
     let sampled = state.clone();
     let updating = state.clone();
+    let reloading = state.clone();
+    let web = config.web;
     let result = runtime.block_on(async {
+        // `feroxd reload` (or `systemctl reload feroxd`) sends SIGHUP: the files are read again
+        #[cfg(unix)]
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut hangup) = signal(SignalKind::hangup()) else {
+                return;
+            };
+            while hangup.recv().await.is_some() {
+                let shared = reloading.clone();
+                let _ = tokio::task::spawn_blocking(move || shared.reload()).await;
+            }
+        });
         // every ten minutes: is an update due? It runs apart, in a thread, so the interface never waits for it
         tokio::spawn(async move {
             loop {
@@ -144,6 +197,14 @@ pub fn run(config_path: &Path) -> ExitCode {
                 tokio::time::sleep(crate::metrics::INTERVAL).await;
             }
         });
+        if !web {
+            journal.info(
+                "web",
+                "web = false: no web interface, the service only keeps the configuration",
+            );
+            shutdown_signal().await;
+            return Ok(());
+        }
         let listener = tokio::net::TcpListener::bind(addr).await?;
         journal.info("web", &format!("listening on http://{addr}"));
         let listener = crate::limits::Limited::new(
@@ -159,6 +220,7 @@ pub fn run(config_path: &Path) -> ExitCode {
         .with_graceful_shutdown(shutdown_signal())
         .await
     });
+    crate::daemon::forget_pid(&config.state_dir);
     match result {
         Ok(()) => {
             journal.info("feroxd", "stopped");

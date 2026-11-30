@@ -1,0 +1,744 @@
+//! The shares of Feroxd: `shares.toml`, beside the configuration file.
+//!
+//! This file is where the shares are decided: which folder, which services serve it (Samba today, SFTP later), and who
+//! may read or write it. It can be written by hand like any configuration file. Feroxd reads it when it starts and when
+//! it is told to reload, and writes from it the configuration of each service (for Samba, the file that `smb.conf`
+//! includes). What is written there by hand is replaced.
+//!
+//! ```toml
+//! [share.Photos]
+//! path = "/srv/volumes/data/photos"
+//! description = "Photos of the family"
+//! services = ["smb"]
+//!
+//! [share.Photos.access]
+//! anna = "rw"          # read and write
+//! "@family" = "r"      # a group: read only
+//! "*" = "r"            # every account; no "*" and no name means nobody
+//! ```
+
+use crate::samba::Section;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use toml_edit::{Array, DocumentMut, Item, Table, value};
+
+/// The services a share can be served by.
+pub const SERVICES: &[&str] = &["smb"];
+
+/// Everybody who has an account for the shares.
+pub const EVERYONE: &str = "*";
+
+const HEADER: &str = "\
+# The shares of Feroxd. This file decides which folders are shared, by which services, and who may read or write
+# them. Feroxd writes the configuration of the services from it (the file that smb.conf includes, for Samba).
+# It can be changed by hand: run `feroxd reload` (or restart Feroxd) afterwards.
+#
+# [share.NAME]
+# path = \"/srv/volumes/data/photos\"   # an existing folder
+# description = \"\"                   # optional
+# services = [\"smb\"]                  # smb
+# guest = false                       # true: no password needed (Samba)
+#
+# [share.NAME.access]                 # r = read only, rw = read and write
+# anna = \"rw\"
+# \"@family\" = \"r\"                     # @ = a group
+# \"*\" = \"r\"                           # every account; nothing here means nobody
+";
+
+/// What an account may do in a share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Right {
+    /// Read only.
+    #[serde(rename = "r")]
+    Read,
+    /// Read and write.
+    #[serde(rename = "rw")]
+    Write,
+}
+
+impl Right {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "r",
+            Self::Write => "rw",
+        }
+    }
+}
+
+/// One share, as the file says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareDef {
+    /// The name clients see.
+    #[serde(skip_deserializing)]
+    pub name: String,
+    /// The shared folder.
+    pub path: String,
+    /// A description.
+    #[serde(default)]
+    pub description: String,
+    /// The services that serve it.
+    #[serde(default = "default_services")]
+    pub services: Vec<String>,
+    /// No password needed (Samba's guest access).
+    #[serde(default)]
+    pub guest: bool,
+    /// Who may do what: user names, `@group`, or `*` for everybody.
+    #[serde(default)]
+    pub access: BTreeMap<String, Right>,
+}
+
+fn default_services() -> Vec<String> {
+    vec!["smb".to_owned()]
+}
+
+impl ShareDef {
+    /// Is it served by this service?
+    #[must_use]
+    pub fn served_by(&self, service: &str) -> bool {
+        self.services.iter().any(|s| s == service)
+    }
+
+    /// What `user`, member of `groups`, may do here: the most of what their name, their groups and `*` give.
+    #[allow(dead_code, reason = "used by the file explorer")]
+    #[must_use]
+    pub fn right_of(&self, user: &str, groups: &[String]) -> Option<Right> {
+        let mut keys = vec![user.to_owned(), EVERYONE.to_owned()];
+        keys.extend(groups.iter().map(|g| format!("@{g}")));
+        keys.iter()
+            .filter_map(|k| self.access.get(k))
+            .copied()
+            .max()
+    }
+}
+
+#[derive(Deserialize)]
+struct FileContent {
+    #[serde(default)]
+    share: BTreeMap<String, ShareDef>,
+}
+
+/// Checks the name of a share: what Samba accepts, and what is safe in a file name.
+///
+/// # Errors
+/// What is wrong with it.
+pub fn check_name(name: &str) -> Result<(), String> {
+    let ok = !name.is_empty()
+        && name.chars().count() <= 80
+        && !name.starts_with(' ')
+        && !name.ends_with(' ')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " -_.".contains(c));
+    if !ok {
+        return Err(format!(
+            "{name:?} is not a share name: letters, digits, space, - _ and ., at most 80"
+        ));
+    }
+    if ["global", "homes", "printers", "print$", "ipc$"].contains(&name.to_lowercase().as_str()) {
+        return Err(format!("{name:?} is a name Samba keeps for itself"));
+    }
+    Ok(())
+}
+
+/// Checks a name in the access list: a user, `@group` or `*`.
+fn check_who(who: &str) -> Result<(), String> {
+    let name = who.strip_prefix('@').unwrap_or(who);
+    let ok = who == EVERYONE
+        || (!name.is_empty()
+            && name.len() <= 32
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "{who:?} is not a user, a group (@name) or everybody (*)"
+        ))
+    }
+}
+
+/// Checks one share before it is kept. The folder itself is checked by the guard elsewhere.
+///
+/// # Errors
+/// What is wrong with it.
+pub fn check(share: &ShareDef) -> Result<(), String> {
+    check_name(&share.name)?;
+    if !share.path.starts_with('/') || share.path.contains('\n') || share.path.contains('\0') {
+        return Err(format!(
+            "share {:?}: the folder must be an absolute path",
+            share.name
+        ));
+    }
+    if share.description.chars().count() > 200 || share.description.contains('\n') {
+        return Err(format!(
+            "share {:?}: the description is one line of at most 200 characters",
+            share.name
+        ));
+    }
+    if let Some(bad) = share
+        .services
+        .iter()
+        .find(|s| !SERVICES.contains(&s.as_str()))
+    {
+        return Err(format!(
+            "share {:?}: {bad:?} is not a service Feroxd knows ({})",
+            share.name,
+            SERVICES.join(", ")
+        ));
+    }
+    for who in share.access.keys() {
+        check_who(who).map_err(|e| format!("share {:?}: {e}", share.name))?;
+    }
+    Ok(())
+}
+
+/// Checks the whole list: each share, and no two with the same name (Samba does not tell case apart).
+///
+/// # Errors
+/// The first thing that is wrong.
+pub fn check_all(shares: &[ShareDef]) -> Result<(), String> {
+    for (i, share) in shares.iter().enumerate() {
+        check(share)?;
+        if shares[..i]
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case(&share.name))
+        {
+            return Err(format!("two shares are called {:?}", share.name));
+        }
+    }
+    Ok(())
+}
+
+/// Reads the shares from the text of the file.
+///
+/// # Errors
+/// If it is not valid TOML, not in the expected form, or a share is not acceptable.
+pub fn parse(text: &str) -> Result<Vec<ShareDef>, String> {
+    let content: FileContent = toml::from_str(text).map_err(|e| e.to_string())?;
+    let shares: Vec<ShareDef> = content
+        .share
+        .into_iter()
+        .map(|(name, mut s)| {
+            s.name = name;
+            s
+        })
+        .collect();
+    check_all(&shares)?;
+    Ok(shares)
+}
+
+// -------------------------------------------------------------------------------------------------------- Samba
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+/// The group that the folders of the shares belong to once they are prepared: Samba (and the explorer) work in the
+/// folder as this group, so that the rights of `shares.toml` are the ones that count, not who made each file.
+pub const SHARE_GROUP: &str = "feroxd";
+
+/// The number of [`SHARE_GROUP`] on this machine, if it exists.
+#[must_use]
+pub fn share_group_id() -> Option<u32> {
+    let text = std::fs::read_to_string("/etc/group").ok()?;
+    text.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next()? == SHARE_GROUP).then_some(())?;
+        fields.nth(1)?.parse().ok()
+    })
+}
+
+/// Is the folder prepared: it belongs to [`SHARE_GROUP`], which may read, write and enter it, and what is made in it
+/// keeps that group?
+#[must_use]
+pub fn folder_prepared(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(gid) = share_group_id() else {
+            return false;
+        };
+        std::fs::metadata(path)
+            .is_ok_and(|m| m.is_dir() && m.gid() == gid && m.mode() & 0o2070 == 0o2070)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Prepares the folder of a share: makes [`SHARE_GROUP`] if needed (a system group, so that no account is changed),
+/// gives the folder and what is in it to that group with the right to read and write, and makes what is created in it
+/// keep the group. Who may do what is still decided by `shares.toml`.
+///
+/// # Errors
+/// If a tool fails.
+pub fn prepare_folder(
+    runner: &dyn feroxd_sys::exec::Runner,
+    path: &str,
+    log: &dyn Fn(&str),
+) -> Result<(), String> {
+    let long = std::time::Duration::from_secs(3600);
+    let run = |program: &str, args: &[&str]| -> Result<(), String> {
+        log(&format!("$ {program} {}", args.join(" ")));
+        let out = runner
+            .run(program, args, long)
+            .map_err(|e| format!("{program}: {e}"))?;
+        if out.success() {
+            Ok(())
+        } else {
+            Err(format!("{program} failed: {}", out.explanation()))
+        }
+    };
+    if share_group_id().is_none() {
+        run("groupadd", &["--system", SHARE_GROUP])?;
+    }
+    run("chgrp", &["-R", SHARE_GROUP, "--", path])?;
+    run("chmod", &["-R", "g+rwX", "--", path])?;
+    run(
+        "find",
+        &[path, "-type", "d", "-exec", "chmod", "g+s", "{}", "+"],
+    )?;
+    Ok(())
+}
+
+/// The Samba section of a share. The list of who may use it becomes `valid users`, and the rights become `read only`
+/// with `read list` or `write list`: Samba then checks the same thing as the file says. In a prepared folder Samba works
+/// as [`SHARE_GROUP`], and what it creates can be changed by the others who may write.
+#[must_use]
+#[cfg(test)]
+pub fn samba_section(share: &ShareDef) -> Section {
+    samba_section_in(share, false)
+}
+
+/// The Samba section of a share, for a folder that is prepared (`prepared`) or not.
+#[must_use]
+pub fn samba_section_in(share: &ShareDef, prepared: bool) -> Section {
+    let mut params = vec![("path".to_owned(), share.path.clone())];
+    if !share.description.is_empty() {
+        params.push(("comment".to_owned(), share.description.clone()));
+    }
+    let names = |right: Right| -> Vec<String> {
+        share
+            .access
+            .iter()
+            .filter(|(who, r)| **r == right && who.as_str() != EVERYONE)
+            .map(|(who, _)| who.clone())
+            .collect()
+    };
+    let (readers, writers) = (names(Right::Read), names(Right::Write));
+    let mut add = |k: &str, v: String| params.push((k.to_owned(), v));
+    if share.access.is_empty() {
+        // Samba reads an empty `valid users` as everybody: a share for nobody is a share that is not served
+        add("available", "no".to_owned());
+        add("read only", "yes".to_owned());
+    } else {
+        match share.access.get(EVERYONE) {
+            Some(Right::Write) => {
+                add("read only", "no".to_owned());
+                if !readers.is_empty() {
+                    add("read list", readers.join(" "));
+                }
+            }
+            Some(Right::Read) => {
+                add("read only", "yes".to_owned());
+                if !writers.is_empty() {
+                    add("write list", writers.join(" "));
+                }
+            }
+            None => {
+                let all: Vec<String> = share.access.keys().cloned().collect();
+                add("valid users", all.join(" "));
+                if writers.is_empty() {
+                    add("read only", "yes".to_owned());
+                } else {
+                    add("read only", "no".to_owned());
+                    if !readers.is_empty() {
+                        add("read list", readers.join(" "));
+                    }
+                }
+            }
+        }
+    }
+    add("guest ok", yes_no(share.guest).to_owned());
+    if prepared {
+        add("force group", SHARE_GROUP.to_owned());
+        add("create mask", "0664".to_owned());
+        add("directory mask", "2775".to_owned());
+    }
+    Section {
+        name: share.name.clone(),
+        params,
+    }
+}
+
+/// The shares Feroxd created before `shares.toml` existed, read back from the file Samba includes.
+#[must_use]
+pub fn import_from_samba(sections: &[Section]) -> Vec<ShareDef> {
+    sections
+        .iter()
+        .filter_map(|s| {
+            let path = s.get("path")?.to_owned();
+            let read_only = s.get("read only").is_none_or(|v| truth(v, true));
+            let right = if read_only { Right::Read } else { Right::Write };
+            let available = s.get("available").is_none_or(|v| truth(v, true));
+            let users: Vec<String> = s
+                .get("valid users")
+                .map(|v| {
+                    v.split([' ', ','])
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut access = BTreeMap::new();
+            if available {
+                if users.is_empty() {
+                    access.insert(EVERYONE.to_owned(), right);
+                }
+                for user in users {
+                    access.insert(user, right);
+                }
+            }
+            Some(ShareDef {
+                name: s.name.clone(),
+                path,
+                description: s.get("comment").unwrap_or("").to_owned(),
+                services: default_services(),
+                guest: s.get("guest ok").is_some_and(|v| truth(v, false)),
+                access,
+            })
+        })
+        .collect()
+}
+
+fn truth(value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" | "on" => true,
+        "no" | "false" | "0" | "off" => false,
+        _ => default,
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------- the file
+
+/// `shares.toml`, kept in memory once read. It is read again only when asked ([`ShareFile::reload`]); what Feroxd
+/// changes is written to the file and to memory together.
+pub struct ShareFile {
+    path: PathBuf,
+    shares: Mutex<Option<Vec<ShareDef>>>,
+}
+
+impl ShareFile {
+    /// The file at `path`; it does not have to exist (there are no shares then).
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            shares: Mutex::new(None),
+        }
+    }
+
+    /// The file that goes with a configuration file: `shares.toml` in the same folder.
+    #[must_use]
+    pub fn beside(config_path: &Path) -> PathBuf {
+        config_path.with_file_name("shares.toml")
+    }
+
+    /// Where it is.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Does the file exist?
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        self.path.exists()
+    }
+
+    fn read_file(&self) -> Result<Vec<ShareDef>, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => parse(&text).map_err(|e| format!("{}: {e}", self.path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("cannot read {}: {e}", self.path.display())),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<ShareDef>>> {
+        self.shares
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The shares, as they were last read.
+    ///
+    /// # Errors
+    /// If the file has never been read and cannot be read now.
+    pub fn all(&self) -> Result<Vec<ShareDef>, String> {
+        let mut cache = self.lock();
+        if let Some(shares) = cache.as_ref() {
+            return Ok(shares.clone());
+        }
+        let shares = self.read_file()?;
+        *cache = Some(shares.clone());
+        Ok(shares)
+    }
+
+    /// Reads the file again. When it is not acceptable, what was in memory stays.
+    ///
+    /// # Errors
+    /// What is wrong with the file.
+    pub fn reload(&self) -> Result<Vec<ShareDef>, String> {
+        let shares = self.read_file()?;
+        *self.lock() = Some(shares.clone());
+        Ok(shares)
+    }
+
+    /// Replaces the list: checks it, writes it (comments and the order of the file are kept as far as possible), and
+    /// keeps it in memory.
+    ///
+    /// # Errors
+    /// If a share is not acceptable, or the file cannot be written.
+    pub fn save(&self, shares: &[ShareDef]) -> Result<(), String> {
+        check_all(shares)?;
+        let mut cache = self.lock();
+        let (text, created) = match std::fs::read_to_string(&self.path) {
+            Ok(t) => (t, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), true),
+            Err(e) => return Err(format!("cannot read {}: {e}", self.path.display())),
+        };
+        let mut doc: DocumentMut = text
+            .parse()
+            .map_err(|e: toml_edit::TomlError| format!("{}: {e}", self.path.display()))?;
+        let table = doc
+            .entry("share")
+            .or_insert_with(|| {
+                let mut t = Table::new();
+                t.set_implicit(true);
+                Item::Table(t)
+            })
+            .as_table_mut()
+            .ok_or_else(|| format!("{}: `share` is not a table", self.path.display()))?;
+        table.set_implicit(true);
+        let gone: Vec<String> = table
+            .iter()
+            .map(|(k, _)| k.to_owned())
+            .filter(|k| !shares.iter().any(|s| &s.name == k))
+            .collect();
+        for name in gone {
+            table.remove(&name);
+        }
+        for share in shares {
+            let entry = table
+                .entry(&share.name)
+                .or_insert_with(|| Item::Table(Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| format!("share {:?} is not a table", share.name))?;
+            set_kept(entry, "path", share.path.as_str().into());
+            if share.description.is_empty() {
+                entry.remove("description");
+            } else {
+                set_kept(entry, "description", share.description.as_str().into());
+            }
+            let mut services = Array::new();
+            for s in &share.services {
+                services.push(s.as_str());
+            }
+            set_kept(entry, "services", services.into());
+            if share.guest {
+                set_kept(entry, "guest", true.into());
+            } else {
+                entry.remove("guest");
+            }
+            let access = entry
+                .entry("access")
+                .or_insert_with(|| Item::Table(Table::new()))
+                .as_table_mut()
+                .ok_or_else(|| format!("share {:?}: `access` is not a table", share.name))?;
+            let gone: Vec<String> = access
+                .iter()
+                .map(|(k, _)| k.to_owned())
+                .filter(|k| !share.access.contains_key(k))
+                .collect();
+            for who in gone {
+                access.remove(&who);
+            }
+            for (who, right) in &share.access {
+                set_kept(access, who, right.as_str().into());
+            }
+        }
+        let out = if created {
+            format!("{HEADER}\n{doc}")
+        } else {
+            doc.to_string()
+        };
+        crate::fsutil::write_atomic(&self.path, &out, 0o644)
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
+        // in memory as the file reads back: in the order of the names
+        let mut kept = shares.to_vec();
+        kept.sort_by(|a, b| a.name.cmp(&b.name));
+        *cache = Some(kept);
+        Ok(())
+    }
+}
+
+// -------------------------------------------------------------------------------------------- the manager
+
+/// Checks a folder before it is shared: the guard's word (the system and Feroxd are never shared). Gives back the
+/// folder as it will be written (links resolved), or why not.
+pub type FolderCheck<'a> = &'a (dyn Fn(&str) -> Result<String, String> + Sync);
+
+/// What happened when the shares were applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// Something to tell (Samba is missing, a share was left out...).
+    pub warnings: Vec<String>,
+}
+
+/// Changes the shares: the file first, then the services that serve them.
+pub struct Manager<'a> {
+    file: &'a ShareFile,
+    samba: &'a crate::samba::Samba<'a>,
+    check_folder: FolderCheck<'a>,
+}
+
+impl<'a> Manager<'a> {
+    /// The manager of `file`, served by `samba`, with the guard's check for folders.
+    #[must_use]
+    pub fn new(
+        file: &'a ShareFile,
+        samba: &'a crate::samba::Samba<'a>,
+        check_folder: FolderCheck<'a>,
+    ) -> Self {
+        Self {
+            file,
+            samba,
+            check_folder,
+        }
+    }
+
+    /// When there is no `shares.toml` yet, writes one with the shares Feroxd made before it existed. Returns how many.
+    ///
+    /// # Errors
+    /// If the file cannot be written.
+    pub fn import_if_new(&self) -> Result<usize, String> {
+        if self.file.exists() {
+            return Ok(0);
+        }
+        let found = self
+            .samba
+            .managed_sections()
+            .map(|s| import_from_samba(&s))
+            .unwrap_or_default();
+        if found.is_empty() {
+            return Ok(0);
+        }
+        self.file.save(&found)?;
+        Ok(found.len())
+    }
+
+    /// Makes the services serve exactly what the list says. A share whose folder the guard refuses is left out (and
+    /// said); a service that is missing or not prepared is said too, and the list is kept for when it is there.
+    ///
+    /// # Errors
+    /// If the service refuses the result (it is then left as it was).
+    pub fn apply(
+        &self,
+        shares: &[ShareDef],
+        confirmed: bool,
+    ) -> Result<Outcome, crate::samba::SambaError> {
+        let mut outcome = Outcome::default();
+        let mut sections = Vec::new();
+        for share in shares.iter().filter(|s| s.served_by("smb")) {
+            match (self.check_folder)(&share.path) {
+                Ok(path) => {
+                    let mut kept = share.clone();
+                    let prepared = folder_prepared(&path);
+                    kept.path = path;
+                    sections.push(samba_section_in(&kept, prepared));
+                }
+                Err(why) => outcome
+                    .warnings
+                    .push(format!("share {:?} is not served: {why}", share.name)),
+            }
+        }
+        let status = self.samba.status();
+        if !status.installed {
+            if !sections.is_empty() {
+                outcome.warnings.push(
+                    "Samba is not installed: the shares are kept and will be served when it is"
+                        .to_owned(),
+                );
+            }
+            return Ok(outcome);
+        }
+        if !status.include_enabled {
+            if !sections.is_empty() {
+                outcome.warnings.push(
+                    "Samba is not prepared for Feroxd yet: the shares are kept and will be served once it is".to_owned(),
+                );
+            }
+            return Ok(outcome);
+        }
+        let applied = self.samba.apply_generated(&sections, confirmed)?;
+        outcome.warnings.extend(applied.warning);
+        Ok(outcome)
+    }
+
+    /// Applies what the file says now (after it was read again, or when Feroxd starts).
+    ///
+    /// # Errors
+    /// If the file cannot be read or the service refuses the result.
+    pub fn apply_file(&self, confirmed: bool) -> Result<Outcome, String> {
+        let shares = self.file.all()?;
+        self.apply(&shares, confirmed).map_err(|e| e.to_string())
+    }
+
+    /// Changes the list with `change`, makes the services follow, and writes the file. When the services refuse,
+    /// nothing is written.
+    ///
+    /// # Errors
+    /// What `change` says, what is wrong with the result, or what the service refuses.
+    pub fn change(
+        &self,
+        confirmed: bool,
+        change: impl FnOnce(&mut Vec<ShareDef>) -> Result<(), crate::samba::SambaError>,
+    ) -> Result<Outcome, crate::samba::SambaError> {
+        let before = self.file.all().map_err(crate::samba::SambaError::failed)?;
+        let mut after = before.clone();
+        change(&mut after)?;
+        check_all(&after).map_err(crate::samba::SambaError::invalid)?;
+        let outcome = self.apply(&after, confirmed)?;
+        if let Err(e) = self.file.save(&after) {
+            // the services already serve the new list: put them back as the file says
+            let _ = self.apply(&before, confirmed);
+            return Err(crate::samba::SambaError::failed(e));
+        }
+        Ok(outcome)
+    }
+}
+
+/// Sets a value of a table, keeping the comments around it when it was there already, and leaving it alone when it
+/// does not change.
+fn set_kept(table: &mut Table, key: &str, new: toml_edit::Value) {
+    match table.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) if old.to_string().trim() == new.to_string().trim() => {}
+        Some(old) => {
+            let decor = old.decor().clone();
+            *old = new;
+            *old.decor_mut() = decor;
+        }
+        None => {
+            table.insert(key, value(new));
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;

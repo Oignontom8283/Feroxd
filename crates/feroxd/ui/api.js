@@ -84,7 +84,8 @@ export const api = {
     request("PUT", `/api/groups/${encodeURIComponent(group)}/members/${encodeURIComponent(user)}?confirm=${confirm ? "true" : "false"}`),
   removeMember: (group, user, confirm) =>
     request("DELETE", `/api/groups/${encodeURIComponent(group)}/members/${encodeURIComponent(user)}?confirm=${confirm ? "true" : "false"}`),
-  updateShare: (name, changes) => request("PATCH", `/api/shares/${encodeURIComponent(name)}`, changes),
+  updateShare: (name, share) => request("PUT", `/api/shares/${encodeURIComponent(name)}`, share),
+  prepareShare: (name) => request("POST", `/api/shares/${encodeURIComponent(name)}/prepare`),
   samba: () => request("GET", "/api/samba"),
   enableSamba: (confirm) => request("POST", `/api/samba/enable?confirm=${confirm ? "true" : "false"}`),
   addShare: (share) => request("POST", "/api/shares", share),

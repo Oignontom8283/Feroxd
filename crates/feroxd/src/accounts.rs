@@ -275,6 +275,7 @@ pub struct Accounts<'a> {
     passwd: PathBuf,
     group: PathBuf,
     policy: crate::auth::PasswordPolicy,
+    shares: Option<&'a crate::shares::ShareFile>,
 }
 
 impl<'a> Accounts<'a> {
@@ -294,7 +295,15 @@ impl<'a> Accounts<'a> {
             passwd,
             group,
             policy: crate::auth::PasswordPolicy::default(),
+            shares: None,
         }
+    }
+
+    /// The same accounts, knowing the shares of `shares.toml` (to refuse removing someone a share still names).
+    #[must_use]
+    pub fn with_shares(mut self, shares: &'a crate::shares::ShareFile) -> Self {
+        self.shares = Some(shares);
+        self
     }
 
     /// The same accounts, with the rule of the configuration for the length of passwords.
@@ -437,6 +446,18 @@ impl<'a> Accounts<'a> {
         } else {
             who.to_owned()
         };
+        if let Some(file) = self.shares {
+            return file
+                .all()
+                .map(|shares| {
+                    shares
+                        .into_iter()
+                        .filter(|s| s.access.contains_key(&wanted))
+                        .map(|s| s.name)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
         self.samba
             .shares()
             .map(|shares| {

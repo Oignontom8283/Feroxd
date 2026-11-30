@@ -88,6 +88,9 @@ impl Default for UpdatesConfig {
 pub struct Config {
     /// Address and port the web interface listens on.
     pub bind: String,
+    /// Serve the web interface. Without it the service only keeps the configuration (Samba...) and the command line
+    /// does everything.
+    pub web: bool,
     /// How people log in.
     pub auth: AuthMethod,
     /// The administrator password, in clear. Feroxd only keeps its hash in memory.
@@ -124,6 +127,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             bind: "0.0.0.0:8080".to_owned(),
+            web: true,
             auth: AuthMethod::Password,
             password: None,
             hashed_password: None,
@@ -402,6 +406,9 @@ pub fn default_text(password: &str) -> String {
 
 # Where the web interface listens.
 bind = \"0.0.0.0:8080\"
+
+# Serve the web interface. false: no web page at all, everything is done with the command line.
+# web = true
 
 # How people log in: \"password\" (one administrator password) or \"none\" (no login at all).
 auth = \"password\"

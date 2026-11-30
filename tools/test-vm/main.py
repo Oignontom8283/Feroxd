@@ -537,6 +537,7 @@ After=network.target
 
 [Service]
 ExecStart=/usr/local/bin/feroxd --config /etc/feroxd/config.toml run
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 

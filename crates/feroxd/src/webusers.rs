@@ -13,7 +13,6 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 /// The name of the administrator, which is not an account of Linux or Samba.
@@ -108,7 +107,7 @@ fn implicit_table<'d>(doc: &'d mut DocumentMut, name: &str) -> Result<&'d mut Ta
     Ok(table)
 }
 
-type Cache = Option<(SystemTime, u64, BTreeMap<String, Record>)>;
+type Cache = Option<BTreeMap<String, Record>>;
 
 /// The file of the users of the interface.
 pub struct WebUsers {
@@ -144,27 +143,35 @@ impl WebUsers {
         }
     }
 
-    /// Everybody, as the file says now.
+    /// Everybody, as the file said when it was last read. It is read once, then kept in memory: a change made by hand
+    /// is seen after [`WebUsers::reload`] (`feroxd reload`).
     ///
     /// # Errors
-    /// If the file exists and cannot be read or understood.
+    /// If the file has not been read yet and cannot be read or understood.
     pub fn all(&self) -> Result<BTreeMap<String, Record>, String> {
-        let stamp = std::fs::metadata(&self.path)
-            .ok()
-            .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
         let mut cache = self
             .cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let (Some((time, len)), Some((cached_time, cached_len, users))) = (stamp, cache.as_ref())
-        {
-            if time == *cached_time && len == *cached_len {
-                return Ok(users.clone());
-            }
+        if let Some(users) = cache.as_ref() {
+            return Ok(users.clone());
         }
         let users = self.read_file()?;
-        *cache = stamp.map(|(time, len)| (time, len, users.clone()));
+        *cache = Some(users.clone());
         Ok(users)
+    }
+
+    /// Reads the file again. When it is not acceptable, what was in memory stays.
+    ///
+    /// # Errors
+    /// What is wrong with the file.
+    pub fn reload(&self) -> Result<(), String> {
+        let users = self.read_file()?;
+        *self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(users);
+        Ok(())
     }
 
     /// One user.
@@ -409,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_made_by_another_program_is_seen() {
+    fn a_change_made_by_another_program_is_seen_after_a_reload() {
         let (d, s) = store();
         s.set_password_hash("anna", "h").unwrap();
         assert!(s.get("anna").unwrap().is_some());
@@ -417,7 +424,16 @@ mod tests {
         let other = WebUsers::new(d.path().join("users.toml"));
         other.remove("anna").unwrap();
         other.set_password_hash("zoe", "z").unwrap();
+        assert!(
+            s.get("anna").unwrap().is_some(),
+            "kept in memory until told"
+        );
+        s.reload().unwrap();
         assert_eq!(s.get("anna").unwrap(), None);
+        assert!(s.get("zoe").unwrap().is_some());
+        // a broken file is refused and the memory stays
+        std::fs::write(d.path().join("users.toml"), "[users.zoe\n").unwrap();
+        assert!(s.reload().is_err());
         assert!(s.get("zoe").unwrap().is_some());
     }
 
