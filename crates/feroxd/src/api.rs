@@ -276,6 +276,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/settings", get(settings))
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
+        .route("/api/shares/{name}/prepare", post(share_prepare))
         .route(
             "/api/shares",
             post(share_add).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -1556,6 +1557,8 @@ struct SambaOverview {
     error: Option<String>,
     /// Where the shares are written, for who prefers a text editor.
     file: String,
+    /// The shares whose folder is prepared (see `shares::prepare_folder`).
+    prepared: Vec<String>,
 }
 
 async fn samba_overview(
@@ -1578,12 +1581,18 @@ async fn samba_overview(
         } else {
             (Some(Vec::new()), None)
         };
+        let prepared = shares
+            .iter()
+            .filter(|s| crate::shares::folder_prepared(&s.path))
+            .map(|s| s.name.clone())
+            .collect();
         Ok(Json(SambaOverview {
             status,
             shares,
             foreign,
             error,
             file: state.shares.path().display().to_string(),
+            prepared,
         }))
     })
     .await
@@ -1773,6 +1782,64 @@ async fn share_remove(
             }
             Ok(())
         })
+    })
+    .await
+}
+
+/// Prepares the folder of a share (see `shares::prepare_folder`), as a task, then serves it again with the group.
+async fn share_prepare(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "shares.manage")?;
+    blocking(move || {
+        let share = state
+            .shares
+            .all()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .into_iter()
+            .find(|s| s.name.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!("there is no share named {name:?}"),
+                )
+            })?;
+        let place = authorize_share_directory(state.source.as_ref(), &state.anchors, &share.path)
+            .map_err(place_error)?;
+        let path = place.path().to_owned();
+        let task = state
+            .tasks
+            .start(&format!("Prepare the folder of {}", share.name));
+        let id = task.id().0;
+        state.journal.info(
+            "shares",
+            &format!("folder of {:?} prepared by {}", share.name, who.user),
+        );
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            match crate::shares::prepare_folder(shared.runner.as_ref(), &path, &|line| {
+                task.log(line)
+            }) {
+                Ok(()) => {
+                    let samba = samba_of(&shared);
+                    let check = folder_check(&shared);
+                    match crate::shares::Manager::new(&shared.shares, &samba, &check)
+                        .apply_file(false)
+                    {
+                        Ok(o) => o.warnings.iter().for_each(|w| task.log(w)),
+                        Err(e) => task.log(&e),
+                    }
+                    task.succeed();
+                }
+                Err(e) => {
+                    shared.journal.warn("shares", &e);
+                    task.fail(&e);
+                }
+            }
+        });
+        Ok(Json(Started { ok: true, task: id }))
     })
     .await
 }

@@ -236,10 +236,88 @@ fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
 }
 
-/// The Samba section of a share. The list of who may use it becomes `valid users`, and the rights become `read only`
-/// with `read list` or `write list`: Samba then checks the same thing as the file says.
+/// The group that the folders of the shares belong to once they are prepared: Samba (and the explorer) work in the
+/// folder as this group, so that the rights of `shares.toml` are the ones that count, not who made each file.
+pub const SHARE_GROUP: &str = "feroxd";
+
+/// The number of [`SHARE_GROUP`] on this machine, if it exists.
 #[must_use]
+pub fn share_group_id() -> Option<u32> {
+    let text = std::fs::read_to_string("/etc/group").ok()?;
+    text.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next()? == SHARE_GROUP).then_some(())?;
+        fields.nth(1)?.parse().ok()
+    })
+}
+
+/// Is the folder prepared: it belongs to [`SHARE_GROUP`], which may read, write and enter it, and what is made in it
+/// keeps that group?
+#[must_use]
+pub fn folder_prepared(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(gid) = share_group_id() else {
+            return false;
+        };
+        std::fs::metadata(path)
+            .is_ok_and(|m| m.is_dir() && m.gid() == gid && m.mode() & 0o2070 == 0o2070)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Prepares the folder of a share: makes [`SHARE_GROUP`] if needed (a system group, so that no account is changed),
+/// gives the folder and what is in it to that group with the right to read and write, and makes what is created in it
+/// keep the group. Who may do what is still decided by `shares.toml`.
+///
+/// # Errors
+/// If a tool fails.
+pub fn prepare_folder(
+    runner: &dyn feroxd_sys::exec::Runner,
+    path: &str,
+    log: &dyn Fn(&str),
+) -> Result<(), String> {
+    let long = std::time::Duration::from_secs(3600);
+    let run = |program: &str, args: &[&str]| -> Result<(), String> {
+        log(&format!("$ {program} {}", args.join(" ")));
+        let out = runner
+            .run(program, args, long)
+            .map_err(|e| format!("{program}: {e}"))?;
+        if out.success() {
+            Ok(())
+        } else {
+            Err(format!("{program} failed: {}", out.explanation()))
+        }
+    };
+    if share_group_id().is_none() {
+        run("groupadd", &["--system", SHARE_GROUP])?;
+    }
+    run("chgrp", &["-R", SHARE_GROUP, "--", path])?;
+    run("chmod", &["-R", "g+rwX", "--", path])?;
+    run(
+        "find",
+        &[path, "-type", "d", "-exec", "chmod", "g+s", "{}", "+"],
+    )?;
+    Ok(())
+}
+
+/// The Samba section of a share. The list of who may use it becomes `valid users`, and the rights become `read only`
+/// with `read list` or `write list`: Samba then checks the same thing as the file says. In a prepared folder Samba works
+/// as [`SHARE_GROUP`], and what it creates can be changed by the others who may write.
+#[must_use]
+#[cfg(test)]
 pub fn samba_section(share: &ShareDef) -> Section {
+    samba_section_in(share, false)
+}
+
+/// The Samba section of a share, for a folder that is prepared (`prepared`) or not.
+#[must_use]
+pub fn samba_section_in(share: &ShareDef, prepared: bool) -> Section {
     let mut params = vec![("path".to_owned(), share.path.clone())];
     if !share.description.is_empty() {
         params.push(("comment".to_owned(), share.description.clone()));
@@ -287,6 +365,11 @@ pub fn samba_section(share: &ShareDef) -> Section {
         }
     }
     add("guest ok", yes_no(share.guest).to_owned());
+    if prepared {
+        add("force group", SHARE_GROUP.to_owned());
+        add("create mask", "0664".to_owned());
+        add("directory mask", "2775".to_owned());
+    }
     Section {
         name: share.name.clone(),
         params,
@@ -575,8 +658,9 @@ impl<'a> Manager<'a> {
             match (self.check_folder)(&share.path) {
                 Ok(path) => {
                     let mut kept = share.clone();
+                    let prepared = folder_prepared(&path);
                     kept.path = path;
-                    sections.push(samba_section(&kept));
+                    sections.push(samba_section_in(&kept, prepared));
                 }
                 Err(why) => outcome
                     .warnings

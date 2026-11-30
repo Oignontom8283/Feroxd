@@ -327,3 +327,46 @@ fn the_shares_made_before_are_imported_once() {
     manager.apply_file(false).unwrap();
     assert!(bench.include().contains("[Old]"));
 }
+
+#[test]
+fn in_a_prepared_folder_samba_works_as_the_group_of_the_shares() {
+    let s = samba_section_in(&share("A", &[("anna", Right::Write)]), true);
+    for (k, v) in [
+        ("force group", "feroxd"),
+        ("create mask", "0664"),
+        ("directory mask", "2775"),
+    ] {
+        assert!(params(&s).contains(&p(k, v)), "{k}");
+    }
+    assert!(
+        !params(&samba_section(&share("A", &[])))
+            .iter()
+            .any(|(k, _)| k == "force group")
+    );
+    assert!(!folder_prepared("/nonexistent/folder"));
+}
+
+#[test]
+fn preparing_a_folder_makes_the_group_then_gives_it_the_folder() {
+    let runner = feroxd_sys::exec::fake::FakeRunner::new()
+        .on("groupadd", 0, "", "")
+        .on("chgrp", 0, "", "")
+        .on("chmod", 0, "", "")
+        .on("find", 0, "", "");
+    prepare_folder(&runner, "/srv/photos", &|_| {}).unwrap();
+    let calls = runner.calls();
+    assert!(
+        calls.contains(&"chgrp -R feroxd -- /srv/photos".to_owned()),
+        "{calls:?}"
+    );
+    assert!(calls.contains(&"chmod -R g+rwX -- /srv/photos".to_owned()));
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("find /srv/photos -type d -exec chmod g+s"))
+    );
+    let failing = feroxd_sys::exec::fake::FakeRunner::new()
+        .on("groupadd", 0, "", "")
+        .on("chgrp", 1, "", "no\n");
+    assert!(prepare_folder(&failing, "/srv/photos", &|_| {}).is_err());
+}

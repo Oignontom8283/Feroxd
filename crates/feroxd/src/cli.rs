@@ -416,6 +416,11 @@ pub enum ShareAction {
         #[arg(long)]
         confirm: bool,
     },
+    /// Give the folder of a share to the group of the shares, so that who may write in shares.toml can write in it
+    Prepare {
+        /// The name of the share
+        name: String,
+    },
     /// Stop sharing a folder (its files are not touched)
     Remove {
         /// The name of the share
@@ -536,6 +541,7 @@ pub fn main() -> ExitCode {
                 share_set(&cli, name, &change, *confirm)
             }
             ShareAction::Remove { name, confirm } => share_remove(&cli, name, *confirm),
+            ShareAction::Prepare { name } => share_prepare(&cli, name),
         },
         Command::Reload => reload(&cli),
         Command::Permissions => permissions_list(&cli),
@@ -1235,6 +1241,48 @@ pub struct ShareEdit {
     nobody: bool,
     services: Vec<String>,
     guest: Option<bool>,
+}
+
+fn share_prepare(cli: &Cli, name: &str) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let Some(share) = share_file(cli)
+        .all()
+        .ok()
+        .and_then(|list| list.into_iter().find(|s| s.name.eq_ignore_ascii_case(name)))
+    else {
+        return report_error(
+            cli,
+            &format!("there is no share named {name:?} in the shares of Feroxd"),
+        );
+    };
+    let place = match authorize_share_directory(
+        &RealFs::new(),
+        &anchors_for(&config, &cli.config),
+        &share.path,
+    ) {
+        Ok(p) => p,
+        Err(e) => return report_error(cli, &e.to_string()),
+    };
+    let runner = RealRunner::new();
+    let quiet = cli.json;
+    let log = |line: &str| {
+        if !quiet {
+            println!("  {line}");
+        }
+    };
+    if let Err(e) = crate::shares::prepare_folder(&runner, place.path(), &log) {
+        return report_error(cli, &e);
+    }
+    // Samba works as the group from now on: write its file again and tell the service
+    change_shares(
+        cli,
+        &format!("folder of share {} prepared", share.name),
+        false,
+        |_| Ok(()),
+    )
 }
 
 fn share_remove(cli: &Cli, name: &str, confirm: bool) -> ExitCode {
