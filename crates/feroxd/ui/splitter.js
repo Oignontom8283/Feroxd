@@ -32,8 +32,10 @@ function write(name, value) {
  *   `frame`), `"end"` when it grows as the pointer goes left or up (the log panel, measured from the bottom).
  * - `min`, `maxShare`, `keep`: the smallest size in pixels, the largest as a share of the frame (0 to 1), and the room
  *   that must always be left to the rest of the window (pixels).
+ * - `collapse` (optional): `{ isCollapsed(), set(collapsed) }`. Dragging the handle past half of `min` folds the part
+ *   away; dragging it back out unfolds it.
  */
-export function splitter({ name, label, axis, frame, cssVar, from, min, maxShare, keep, fallback }) {
+export function splitter({ name, label, axis, frame, cssVar, from, min, maxShare, keep, fallback, collapse = null }) {
   // what the person chose, which is shown as far as the window allows (a small window shows less, then gives it back)
   let wanted = read(name) ?? fallback;
   let size = wanted;
@@ -76,14 +78,21 @@ export function splitter({ name, label, axis, frame, cssVar, from, min, maxShare
     document.body.classList.add(axis === "x" ? "resizing-x" : "resizing-y");
   });
   handle.addEventListener("pointermove", (event) => {
-    if (handle.hasPointerCapture(event.pointerId)) apply(fromPointer(event), false);
+    if (!handle.hasPointerCapture(event.pointerId)) return;
+    const pixels = fromPointer(event);
+    if (collapse) {
+      const folded = pixels < min / 2;
+      if (folded !== collapse.isCollapsed()) collapse.set(folded);
+      if (folded) return;
+    }
+    apply(pixels, false);
   });
   const done = (event) => {
     if (!handle.hasPointerCapture(event.pointerId)) return;
     handle.releasePointerCapture(event.pointerId);
     handle.classList.remove("dragging");
     document.body.classList.remove("resizing-x", "resizing-y");
-    apply(wanted, true);
+    if (!(collapse && collapse.isCollapsed())) apply(wanted, true);
   };
   handle.addEventListener("pointerup", done);
   handle.addEventListener("pointercancel", done);

@@ -3,9 +3,9 @@
 
 import { h, icon, clear } from "./dom.js";
 import { api, ApiError } from "./api.js";
-import { initLanguage, t, lang, setLanguage, otherLanguage } from "./i18n.js";
+import { initLanguage, t, lang, setLanguage } from "./i18n.js";
 import * as fmt from "./format.js";
-import { grid, button } from "./components.js";
+import { grid, button, dropdown, openDialog, notice, toast } from "./components.js";
 import { can, canAny, setMe, whoAmI } from "./perm.js";
 import { splitter } from "./splitter.js";
 import * as home from "./pages/home.js";
@@ -32,7 +32,27 @@ const ROUTES = {
   "/account": { label: "nav.account", icon: "user", need: [], load: account.load, render: account.render, refresh: 0 },
 };
 
-const app = { health: null, hostname: "", timers: [], logOpen: true, logTab: "tasks" };
+const app = { health: null, hostname: "", timers: [], logOpen: readLogOpen(), logTab: "tasks" };
+
+/** Is the tasks and logs panel unfolded? Remembered by this browser. */
+function readLogOpen() {
+  try {
+    return localStorage.getItem("feroxd.log.open") !== "0";
+  } catch {
+    return true;
+  }
+}
+
+function setLogOpen(open) {
+  app.logOpen = open;
+  try {
+    localStorage.setItem("feroxd.log.open", open ? "1" : "0");
+  } catch {
+    // the choice only lasts until the page is closed
+  }
+  const log = document.getElementById("log");
+  if (log) drawLog(log);
+}
 
 function stopTimers() {
   app.timers.forEach(clearInterval);
@@ -83,13 +103,52 @@ document.addEventListener("feroxd:unauthorized", () => {
   if (app.health && app.health.auth === "password") showLogin();
 });
 
-function languageButton() {
-  return button(otherLanguage().toUpperCase(), {
-    onClick: () => {
-      setLanguage(otherLanguage());
-      boot();
-    },
-  });
+const LANGUAGES = [
+  ["en", "English"],
+  ["fr", "Français"],
+];
+
+function languageMenu() {
+  return dropdown(
+    [lang().toUpperCase()],
+    LANGUAGES.map(([code, name]) => ({
+      label: name,
+      checked: code === lang(),
+      onClick: () => {
+        if (code === lang()) return;
+        setLanguage(code);
+        boot();
+      },
+    })),
+    { label: t("login.language") },
+  );
+}
+
+const POWER_ICON = { poweroff: "power", reboot: "refresh", suspend: "moon" };
+
+/** The power menu: turn off, restart, sleep. Only for who may; each asks to confirm. */
+function powerMenu(abilities) {
+  if (!abilities.length) return null;
+  const ask = (action) =>
+    openDialog({
+      title: t(`power.${action}.title`),
+      body: notice("warn", "", t(`power.${action}.text`)),
+      actions: [
+        {
+          label: t(`power.${action}`),
+          kind: "danger",
+          run: async () => {
+            await api.power(action);
+            toast(t(`power.${action}.sent`));
+          },
+        },
+      ],
+    });
+  return dropdown(
+    [icon("power")],
+    abilities.map((action) => ({ label: t(`power.${action}`), iconName: POWER_ICON[action], onClick: () => ask(action) })),
+    { label: t("power.menu") },
+  );
 }
 
 // ------------------------------------------------------------------------------------------------- login
@@ -147,24 +206,13 @@ function showLogin(message = "") {
 function userMenu() {
   const me = whoAmI();
   if (app.health.auth !== "password") return h("span", { class: "top-note" }, me.user);
-  const list = h(
-    "ul",
-    { role: "menu" },
-    h("li", {}, h("a", { class: "menu-link", href: "#/account", role: "menuitem" }, icon("user"), t("nav.account"))),
-    h("li", {}, h("button", { type: "button", role: "menuitem", onclick: logout }, icon("logout"), t("app.logout"))),
+  return dropdown(
+    [icon("user"), me.user],
+    [
+      { label: t("nav.account"), iconName: "user", href: "#/account" },
+      { label: t("app.logout"), iconName: "logout", onClick: logout },
+    ],
   );
-  list.hidden = true;
-  const toggle = h("button", { type: "button", class: "btn", "aria-haspopup": "true", "aria-expanded": "false" }, icon("user"), me.user, icon("chevron"));
-  toggle.addEventListener("click", (e) => {
-    e.stopPropagation();
-    list.hidden = !list.hidden;
-    toggle.setAttribute("aria-expanded", String(!list.hidden));
-  });
-  document.addEventListener("click", () => {
-    list.hidden = true;
-    toggle.setAttribute("aria-expanded", "false");
-  });
-  return h("div", { class: "menu" }, toggle, list);
 }
 
 async function logout() {
@@ -188,10 +236,10 @@ function showApp() {
     "header",
     { class: "top" },
     h("a", { class: "brand", href: `#${firstAllowedPath()}` }, h("img", { src: "/logo.svg", alt: "", width: "24", height: "24" }), "Feroxd"),
-    h("span", { class: "top-host", id: "top-host" }, app.hostname),
     h("span", { class: "spacer" }),
-    languageButton(),
+    languageMenu(),
     userMenu(),
+    h("span", { id: "power-slot" }),
   );
   const nav = h(
     "nav",
@@ -211,7 +259,12 @@ function showApp() {
   clear(root).append(shell);
   // the navigation column and the log panel are resized with the mouse, and the sizes are remembered
   nav.append(splitter({ name: "nav", label: t("panel.resize_nav"), axis: "x", frame: shell, cssVar: "--nav-w", from: "start", min: 120, maxShare: 0.4, keep: 320, fallback: 180 }));
-  app.logHandle = showLog ? splitter({ name: "log", label: t("panel.resize_log"), axis: "y", frame: shell, cssVar: "--log-h", from: "end", min: 90, maxShare: 0.75, keep: 220, fallback: 190 }) : null;
+  app.logHandle = showLog ? splitter({ name: "log", label: t("panel.resize_log"), axis: "y", frame: shell, cssVar: "--log-h", from: "end", min: 90, maxShare: 0.75, keep: 220, fallback: 190, collapse: { isCollapsed: () => !app.logOpen, set: (folded) => setLogOpen(!folded) } }) : null;
+  api.powerAbilities().then((p) => {
+    const menu = powerMenu(p.actions || []);
+    const slot = document.getElementById("power-slot");
+    if (menu && slot) slot.replaceWith(menu);
+  }).catch(() => {});
   window.onhashchange = openRoute;
   if (showLog) drawLog(log);
   openRoute();
@@ -308,8 +361,7 @@ function drawLog(log) {
             "aria-selected": String(app.logTab === key),
             onclick: () => {
               app.logTab = key;
-              app.logOpen = true;
-              drawLog(log);
+              setLogOpen(true);
             },
           },
           t(label),
@@ -324,15 +376,17 @@ function drawLog(log) {
         "aria-expanded": String(app.logOpen),
         "aria-label": t("panel.toggle"),
         onclick: () => {
-          app.logOpen = !app.logOpen;
-          drawLog(log);
+          setLogOpen(!app.logOpen);
         },
       },
       icon("chevron"),
     ),
   );
   log.classList.toggle("collapsed", !app.logOpen);
-  log.replaceChildren(bar, ...(app.logOpen ? [body] : []), ...(app.logHandle ? [app.logHandle] : []));
+  // the handle stays where it is: taking it out of the page would end a drag that is going on
+  [...log.children].forEach((child) => child !== app.logHandle && child.remove());
+  log.prepend(bar, ...(app.logOpen ? [body] : []));
+  if (app.logHandle && !log.contains(app.logHandle)) log.append(app.logHandle);
   if (app.logOpen) fillLog(body);
 }
 

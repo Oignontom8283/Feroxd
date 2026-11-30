@@ -105,7 +105,6 @@ h4 { margin: 8px 0 4px; }
 .top { grid-area: top; display: flex; align-items: center; gap: 12px; padding: 0 10px; background: var(--header); color: var(--header-ink); }
 .brand { display: flex; align-items: center; gap: 8px; color: #fff; font-size: 16px; font-weight: 700; }
 .brand:hover { text-decoration: none; }
-.top-host { color: #aab1b7; padding-left: 12px; border-left: 1px solid #555a5e; }
 .top-note { color: #aab1b7; }
 .spacer { flex: 1; }
 .top .btn { height: 26px; color: var(--header-ink); background: #3d4144; border-color: #565b5f; }
@@ -114,6 +113,9 @@ h4 { margin: 8px 0 4px; }
 .menu ul { position: absolute; right: 0; top: 29px; min-width: 150px; margin: 0; padding: 2px; list-style: none; background: var(--panel); color: var(--ink); border: 1px solid var(--line); box-shadow: 0 2px 6px #0003; z-index: 20; }
 .menu li button { display: flex; align-items: center; gap: 6px; width: 100%; padding: 5px 10px; font: inherit; color: inherit; background: none; border: 0; cursor: pointer; text-align: left; }
 .menu li button:hover { background: var(--select); }
+.menu li button[aria-checked="true"] { font-weight: 700; }
+.menu-noicon { display: inline-block; width: 16px; }
+.menu ul { white-space: nowrap; }
 
 /* ---- navigation */
 .nav { grid-area: nav; position: relative; background: var(--panel); border-right: 1px solid var(--line); }
@@ -340,7 +342,6 @@ tr.lvl-warn td { background: var(--msg-warn-bg); }
 .splitter-x { top: 0; bottom: 0; right: -4px; width: 8px; cursor: col-resize; }
 .splitter-y { left: 0; right: 0; top: -4px; height: 8px; cursor: row-resize; }
 .splitter:hover, .splitter.dragging, .splitter:focus-visible { background: color-mix(in srgb, var(--accent) 55%, transparent); outline: 0; }
-.log.collapsed .splitter { display: none; }
 body.resizing-x, body.resizing-x * { cursor: col-resize !important; user-select: none; }
 body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select: none; }
 
@@ -356,7 +357,6 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
   .nav { border-right: 0; border-bottom: 1px solid var(--line); }
   .nav ul { display: flex; overflow-x: auto; padding: 0; }
   .nav a { white-space: nowrap; padding: 8px 12px; }
-  .top-host { display: none; }
   .nav .splitter-x { display: none; }
   .props { grid-template-columns: 1fr; gap: 0; }
   .props dd { margin-bottom: 6px; }

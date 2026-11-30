@@ -220,6 +220,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/volumes/{name}", delete(volume_remove))
         .route("/api/updates", get(updates_status))
         .route("/api/updates/run", post(updates_run))
+        .route("/api/power", get(power_abilities).post(power_do))
         .route("/api/tasks", get(tasks))
         .route("/api/settings", get(settings))
         .route("/api/samba", get(samba_overview))
@@ -699,6 +700,63 @@ async fn updates_status(
         ))
     })
     .await
+}
+
+/// What the power menu offers on this machine (empty without the permission).
+async fn power_abilities(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Json<crate::power::Abilities> {
+    if who.require(&state, "system.power").is_err() {
+        return Json(crate::power::Abilities {
+            actions: Vec::new(),
+        });
+    }
+    Json(crate::power::abilities(state.source.as_ref()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PowerBody {
+    action: crate::power::Action,
+}
+
+/// Turns the machine off, restarts it or puts it to sleep, a second after answering.
+async fn power_do(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<PowerBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "system.power")?;
+    if !crate::power::abilities(state.source.as_ref())
+        .actions
+        .contains(&body.action)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "this machine cannot do that",
+        ));
+    }
+    state.journal.warn(
+        "power",
+        &format!("{} asked by {}", body.action.as_str(), who.user),
+    );
+    let shared = state.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        let (program, args) = crate::power::command(shared.runner.as_ref(), body.action);
+        match shared.runner.run(program, &args, Duration::from_secs(30)) {
+            Ok(out) if out.success() => {}
+            Ok(out) => shared
+                .journal
+                .error("power", &format!("{program} failed: {}", out.explanation())),
+            Err(e) => shared.journal.error("power", &format!("{program}: {e}")),
+        }
+    });
+    Ok(Json(Changed {
+        ok: true,
+        warning: None,
+    }))
 }
 
 /// Starts an update now. It runs in the background: the task shows how it goes.

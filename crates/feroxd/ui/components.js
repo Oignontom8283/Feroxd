@@ -4,6 +4,50 @@
 import { h, icon, clear } from "./dom.js";
 import { t } from "./i18n.js";
 
+/**
+ * A button of the top bar that opens a short list below it (the account, the language, the power menu).
+ * `items`: `{label, iconName?, onClick?, href?, checked?}`. Only one list is open at a time; a click elsewhere or
+ * Escape closes it.
+ */
+export function dropdown(content, items, { label = "" } = {}) {
+  const list = h("ul", { role: "menu" });
+  for (const item of items) {
+    const inner = [item.iconName ? icon(item.iconName) : h("span", { class: "menu-noicon" }), item.label];
+    const entry = item.href
+      ? h("a", { class: "menu-link", href: item.href, role: "menuitem" }, ...inner)
+      : h("button", { type: "button", role: item.checked === undefined ? "menuitem" : "menuitemradio", "aria-checked": item.checked === undefined ? null : String(item.checked) }, ...inner);
+    entry.addEventListener("click", () => {
+      close();
+      if (item.onClick) item.onClick();
+    });
+    list.append(h("li", {}, entry));
+  }
+  list.hidden = true;
+  const toggle = h("button", { type: "button", class: "btn", "aria-haspopup": "true", "aria-expanded": "false", "aria-label": label || null }, ...content, icon("chevron"));
+  const box = h("div", { class: "menu" }, toggle, list);
+  function close() {
+    list.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
+  }
+  toggle.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const opening = list.hidden;
+    document.dispatchEvent(new CustomEvent("feroxd:close-menus"));
+    list.hidden = !opening;
+    toggle.setAttribute("aria-expanded", String(opening));
+    if (opening) list.querySelector("a, button")?.focus();
+  });
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !list.hidden) {
+      close();
+      toggle.focus();
+    }
+  });
+  document.addEventListener("click", close);
+  document.addEventListener("feroxd:close-menus", close);
+  return box;
+}
+
 /** A short message in the corner. */
 export function toast(message, kind = "ok") {
   const box = document.getElementById("toasts");

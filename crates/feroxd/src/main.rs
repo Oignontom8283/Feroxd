@@ -11,6 +11,7 @@ mod limits;
 mod machine;
 mod metrics;
 mod permissions;
+mod power;
 mod prompt;
 mod samba;
 mod serve;
