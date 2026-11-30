@@ -1,0 +1,433 @@
+//! The files of a share, for the file explorer of the interface.
+//!
+//! Every path is taken from the folder of the share and opened with `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`:
+//! the kernel itself refuses to leave the folder, whatever the path says (`..`, an absolute path, a symbolic link,
+//! even one made while the operation runs). Nothing here follows a symbolic link; links are shown, and can be deleted
+//! or renamed, but not opened. What is created is given to the account of the person (and keeps the group of its
+//! folder), as Samba would do.
+
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+
+use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags};
+use serde::Serialize;
+
+const BENEATH: ResolveFlags = ResolveFlags::BENEATH
+    .union(ResolveFlags::NO_SYMLINKS)
+    .union(ResolveFlags::NO_MAGICLINKS);
+
+/// Why an operation on the files did not happen.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileError {
+    /// The name or path is not acceptable.
+    Invalid(String),
+    /// Nothing is there.
+    NotFound(String),
+    /// Something is already there.
+    Exists(String),
+    /// Something else went wrong (the system said what).
+    Failed(String),
+}
+
+impl std::fmt::Display for FileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(m) | Self::NotFound(m) | Self::Exists(m) | Self::Failed(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
+fn from_io(what: &str, e: &io::Error) -> FileError {
+    match e.kind() {
+        io::ErrorKind::NotFound => FileError::NotFound(format!("{what}: there is nothing there")),
+        io::ErrorKind::AlreadyExists => {
+            FileError::Exists(format!("{what}: something with this name is already there"))
+        }
+        _ if e.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error())
+            || e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) =>
+        {
+            FileError::Invalid(format!(
+                "{what}: a symbolic link or a path out of the share cannot be followed"
+            ))
+        }
+        _ => FileError::Failed(format!("{what}: {e}")),
+    }
+}
+
+fn from_errno(what: &str, e: rustix::io::Errno) -> FileError {
+    from_io(what, &io::Error::from(e))
+}
+
+/// Checks one name of a file or folder: not empty, not `.` or `..`, no `/` and no NUL, at most 255 bytes.
+///
+/// # Errors
+/// What is wrong with it.
+pub fn check_name(name: &str) -> Result<(), FileError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\0')
+        || name.len() > 255
+    {
+        Err(FileError::Invalid(format!(
+            "{name:?} is not a name of a file or folder"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// Checks a path inside a share (`photos/2024`, empty for the folder of the share itself) and gives its names.
+///
+/// # Errors
+/// If a name of it is not acceptable.
+pub fn split(path: &str) -> Result<Vec<&str>, FileError> {
+    let path = path.trim_matches('/');
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names: Vec<&str> = path.split('/').collect();
+    for n in &names {
+        check_name(n)?;
+    }
+    Ok(names)
+}
+
+/// Who gets what is created: the account of the person, when they have one on the machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Owner {
+    /// The number of the account.
+    pub uid: Option<u32>,
+}
+
+/// One entry of a folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    /// Its name.
+    pub name: String,
+    /// `dir`, `file` or `link` (or `other`: a device, a pipe...).
+    pub kind: &'static str,
+    /// Its size in bytes (files).
+    pub size: u64,
+    /// When it was last changed, in seconds since 1970.
+    pub modified: i64,
+}
+
+/// The folder of a share, opened once; every path is taken from it.
+pub struct Share {
+    root: OwnedFd,
+}
+
+impl Share {
+    /// Opens the folder of a share.
+    ///
+    /// # Errors
+    /// If it cannot be opened as a folder.
+    pub fn open(folder: &str) -> Result<Self, FileError> {
+        let root = rustix::fs::open(
+            folder,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| from_errno(folder, e))?;
+        Ok(Self { root })
+    }
+
+    /// Opens a folder inside the share (`[]` is the share itself).
+    fn dir(&self, names: &[&str]) -> Result<OwnedFd, FileError> {
+        let path = if names.is_empty() {
+            ".".to_owned()
+        } else {
+            names.join("/")
+        };
+        rustix::fs::openat2(
+            self.root.as_fd(),
+            path.as_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            BENEATH,
+        )
+        .map_err(|e| from_errno(&path, e))
+    }
+
+    /// The folder that holds the last name of `path`, and that name.
+    fn parent<'p>(&self, path: &'p str) -> Result<(OwnedFd, &'p str), FileError> {
+        let names = split(path)?;
+        let Some((last, parents)) = names.split_last() else {
+            return Err(FileError::Invalid(
+                "the folder of the share itself cannot be changed".to_owned(),
+            ));
+        };
+        Ok((self.dir(parents)?, last))
+    }
+
+    /// What a folder holds, folders first, then by name.
+    ///
+    /// # Errors
+    /// If the folder cannot be opened or read.
+    pub fn list(&self, path: &str) -> Result<Vec<Entry>, FileError> {
+        let dir = self.dir(&split(path)?)?;
+        // reading through the descriptor keeps the folder that was opened, wherever its path leads now
+        let read = std::fs::read_dir(format!("/proc/self/fd/{}", rustix_fd_number(&dir)))
+            .map_err(|e| from_io(path, &e))?;
+        let mut out = Vec::new();
+        for entry in read.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            let ft = meta.file_type();
+            let kind = if ft.is_dir() {
+                "dir"
+            } else if ft.is_file() {
+                "file"
+            } else if ft.is_symlink() {
+                "link"
+            } else {
+                "other"
+            };
+            out.push(Entry {
+                name: entry.file_name().to_string_lossy().into_owned(),
+                kind,
+                size: if ft.is_file() { meta.len() } else { 0 },
+                modified: modified_of(&meta),
+            });
+        }
+        out.sort_by(|a, b| {
+            (b.kind == "dir")
+                .cmp(&(a.kind == "dir"))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(out)
+    }
+
+    /// Opens a file to read it.
+    ///
+    /// # Errors
+    /// If it is not a file, or cannot be opened.
+    pub fn open_file(&self, path: &str) -> Result<File, FileError> {
+        let names = split(path)?;
+        if names.is_empty() {
+            return Err(FileError::Invalid(
+                "the share itself is a folder".to_owned(),
+            ));
+        }
+        let fd = rustix::fs::openat2(
+            self.root.as_fd(),
+            names.join("/").as_str(),
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+            BENEATH,
+        )
+        .map_err(|e| from_errno(path, e))?;
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|e| from_io(path, &e))?;
+        if meta.is_file() {
+            Ok(file)
+        } else {
+            Err(FileError::Invalid(format!("{path} is not a file")))
+        }
+    }
+
+    /// Creates a file to write it (`replace`: an existing file is emptied first). It is given to `owner`.
+    ///
+    /// # Errors
+    /// If the name is not acceptable, a file is there and `replace` is false, or it cannot be created.
+    pub fn create_file(&self, path: &str, replace: bool, owner: Owner) -> Result<File, FileError> {
+        let (dir, name) = self.parent(path)?;
+        let mut flags = OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+        flags |= if replace { OFlags::TRUNC } else { OFlags::EXCL };
+        let fd = rustix::fs::openat2(
+            dir.as_fd(),
+            name,
+            flags,
+            Mode::from_raw_mode(0o664),
+            BENEATH,
+        )
+        .map_err(|e| from_errno(path, e))?;
+        give(&fd, owner);
+        Ok(File::from(fd))
+    }
+
+    /// Makes a folder.
+    ///
+    /// # Errors
+    /// If the name is not acceptable, something is there, or it cannot be made.
+    pub fn make_dir(&self, path: &str, owner: Owner) -> Result<(), FileError> {
+        let (dir, name) = self.parent(path)?;
+        rustix::fs::mkdirat(dir.as_fd(), name, Mode::from_raw_mode(0o2775))
+            .map_err(|e| from_errno(path, e))?;
+        if let Ok(made) = rustix::fs::openat2(
+            dir.as_fd(),
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            BENEATH,
+        ) {
+            give(&made, owner);
+        }
+        Ok(())
+    }
+
+    /// Renames or moves something inside the share (`to` is its new path; nothing is replaced).
+    ///
+    /// # Errors
+    /// If a path is not acceptable, nothing is at `from`, something is at `to`, or it cannot be moved.
+    pub fn rename(&self, from: &str, to: &str) -> Result<(), FileError> {
+        let (from_dir, from_name) = self.parent(from)?;
+        let (to_dir, to_name) = self.parent(to)?;
+        if rustix::fs::statat(to_dir.as_fd(), to_name, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+            return Err(FileError::Exists(format!(
+                "{to}: something with this name is already there"
+            )));
+        }
+        rustix::fs::renameat(from_dir.as_fd(), from_name, to_dir.as_fd(), to_name)
+            .map_err(|e| from_errno(from, e))
+    }
+
+    /// Deletes a file, a link or a folder with everything in it. A link is deleted, never followed.
+    ///
+    /// # Errors
+    /// If the path is not acceptable, nothing is there, or something cannot be deleted.
+    pub fn delete(&self, path: &str) -> Result<(), FileError> {
+        let (dir, name) = self.parent(path)?;
+        delete_in(&dir, OsStr::new(name)).map_err(|e| from_errno(path, e))
+    }
+
+    /// Copies a file or a folder (with what it holds) to `to` in `target` (this share or another). Links are copied
+    /// as nothing: they are skipped. What is made is given to `owner`.
+    ///
+    /// # Errors
+    /// If a path is not acceptable, something is already at `to`, or something cannot be read or written.
+    pub fn copy_to(
+        &self,
+        from: &str,
+        target: &Share,
+        to: &str,
+        owner: Owner,
+    ) -> Result<(), FileError> {
+        let names = split(from)?;
+        let joined = names.join("/");
+        let meta = rustix::fs::statat(
+            self.root.as_fd(),
+            if joined.is_empty() {
+                "."
+            } else {
+                joined.as_str()
+            },
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(|e| from_errno(from, e))?;
+        let kind = rustix::fs::FileType::from_raw_mode(meta.st_mode);
+        if kind == rustix::fs::FileType::Directory {
+            if !split(to)?.is_empty()
+                && to
+                    .trim_matches('/')
+                    .starts_with(&format!("{}/", from.trim_matches('/')))
+                && std::ptr::eq(self, target)
+            {
+                return Err(FileError::Invalid(
+                    "a folder cannot be copied into itself".to_owned(),
+                ));
+            }
+            target.make_dir(to, owner)?;
+            for entry in self.list(from)? {
+                if entry.kind == "dir" || entry.kind == "file" {
+                    self.copy_to(
+                        &format!("{from}/{}", entry.name),
+                        target,
+                        &format!("{to}/{}", entry.name),
+                        owner,
+                    )?;
+                }
+            }
+            Ok(())
+        } else if kind == rustix::fs::FileType::RegularFile {
+            let mut src = self.open_file(from)?;
+            let mut dst = target.create_file(to, false, owner)?;
+            io::copy(&mut src, &mut dst).map_err(|e| from_io(to, &e))?;
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Is something at this path (a link counts, and is not followed)?
+    #[cfg(test)]
+    #[must_use]
+    pub fn exists(&self, path: &str) -> bool {
+        let Ok(names) = split(path) else { return false };
+        if names.is_empty() {
+            return true;
+        }
+        self.parent(path).is_ok_and(|(dir, name)| {
+            rustix::fs::statat(dir.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+        })
+    }
+}
+
+fn rustix_fd_number(fd: &OwnedFd) -> i32 {
+    use std::os::fd::AsRawFd;
+    fd.as_raw_fd()
+}
+
+fn modified_of(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Gives what was made to the account of the person (the group is the one of its folder).
+fn give(fd: &OwnedFd, owner: Owner) {
+    if let Some(uid) = owner.uid {
+        let _ = rustix::fs::fchown(fd, Some(rustix::fs::Uid::from_raw(uid)), None);
+    }
+}
+
+/// Deletes `name` in the folder `dir`, a folder with everything it holds, never following a link.
+fn delete_in(dir: &OwnedFd, name: &OsStr) -> Result<(), rustix::io::Errno> {
+    let st = rustix::fs::statat(dir.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::Directory {
+        return rustix::fs::unlinkat(dir.as_fd(), name, AtFlags::empty());
+    }
+    let inner = rustix::fs::openat(
+        dir.as_fd(),
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let names: Vec<std::ffi::OsString> = {
+        let mut list = Vec::new();
+        let mut reader = rustix::fs::Dir::read_from(inner.as_fd())?;
+        while let Some(entry) = reader.read() {
+            let entry = entry?;
+            let n = entry.file_name().to_bytes();
+            if n != b"." && n != b".." {
+                use std::os::unix::ffi::OsStrExt;
+                list.push(OsStr::from_bytes(n).to_owned());
+            }
+        }
+        list
+    };
+    for n in &names {
+        delete_in(&inner, n)?;
+    }
+    rustix::fs::unlinkat(dir.as_fd(), name, AtFlags::REMOVEDIR)
+}
+
+/// The number of an account, from the text of `/etc/passwd`.
+#[must_use]
+pub fn uid_of(passwd: &str, user: &str) -> Option<u32> {
+    passwd.lines().find_map(|l| {
+        let mut f = l.split(':');
+        (f.next()? == user).then_some(())?;
+        f.nth(1)?.parse().ok()
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;

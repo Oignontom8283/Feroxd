@@ -219,6 +219,7 @@ dependencies = [
  "feroxd-core",
  "feroxd-sys",
  "getrandom 0.3.4",
+ "http-body",
  "http-body-util",
  "rustix",
  "serde",

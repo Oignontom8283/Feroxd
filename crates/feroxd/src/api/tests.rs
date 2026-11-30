@@ -2358,3 +2358,189 @@ async fn only_who_holds_everything_can_remove_the_administrator() {
     );
     assert_eq!(send(&app, remove).await.0, StatusCode::FORBIDDEN);
 }
+
+// ------------------------------------------------------------------------------------------------- the explorer
+
+async fn body_text(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let response = app.clone().oneshot(req).await.unwrap();
+    let (parts, body) = response.into_parts();
+    (
+        parts.status,
+        parts.headers,
+        body.collect().await.unwrap().to_bytes().to_vec(),
+    )
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_explorer_opens_only_the_shares_open_to_the_person_with_their_rights() {
+    let (app, state, dir) = accounts_app();
+    let folder = dir.path().join("photos");
+    std::fs::create_dir_all(folder.join("2024")).unwrap();
+    std::fs::write(folder.join("a.txt"), "hello").unwrap();
+    let photos = crate::shares::ShareDef {
+        name: "Photos".to_owned(),
+        path: folder.display().to_string(),
+        description: String::new(),
+        services: vec!["smb".to_owned()],
+        guest: false,
+        access: [("anna".to_owned(), crate::shares::Right::Read)]
+            .into_iter()
+            .collect(),
+    };
+    let secret = crate::shares::ShareDef {
+        name: "Secret".to_owned(),
+        access: Default::default(),
+        ..photos.clone()
+    };
+    state.shares.save(&[photos, secret]).unwrap();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+
+    // her shares: Photos only, to read
+    let (_, _, mine) = send(&app, get("/api/me/shares", Some(&anna))).await;
+    assert_eq!(mine.as_array().unwrap().len(), 1, "{mine}");
+    let (status, _, listing) = send(&app, get("/api/files/Photos", Some(&anna))).await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    assert_eq!(listing["right"], "r");
+    assert_eq!(listing["entries"][0]["name"], "2024");
+    assert_eq!(
+        send(&app, get("/api/files/Secret", Some(&anna))).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, headers, bytes) =
+        body_text(&app, get("/api/files/Photos/raw?path=a.txt", Some(&anna))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"hello");
+    assert!(
+        headers["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment")
+    );
+    for escape in ["../photos", "/etc/passwd", "2024/../../x"] {
+        let (status, _, _) = body_text(
+            &app,
+            get(&format!("/api/files/Photos/raw?path={escape}"), Some(&anna)),
+        )
+        .await;
+        assert!(status.is_client_error(), "{escape}: {status}");
+    }
+    // reading only: no change
+    let up = Request::builder()
+        .method("PUT")
+        .uri("/api/files/Photos/upload?path=new.txt")
+        .header("cookie", &anna)
+        .body(Body::from("x"))
+        .unwrap();
+    assert_eq!(body_text(&app, up).await.0, StatusCode::FORBIDDEN);
+    assert!(!folder.join("new.txt").exists());
+
+    // the administrator may do everything
+    let up = Request::builder()
+        .method("PUT")
+        .uri("/api/files/Photos/upload?path=2024%2Fnew.txt")
+        .header("cookie", &admin)
+        .body(Body::from("written"))
+        .unwrap();
+    let (status, _, b) = body_text(&app, up).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(
+        std::fs::read_to_string(folder.join("2024/new.txt")).unwrap(),
+        "written"
+    );
+    let again = Request::builder()
+        .method("PUT")
+        .uri("/api/files/Photos/upload?path=2024%2Fnew.txt")
+        .header("cookie", &admin)
+        .body(Body::from("x"))
+        .unwrap();
+    assert_eq!(
+        body_text(&app, again).await.0,
+        StatusCode::CONFLICT,
+        "nothing is replaced unless asked"
+    );
+    assert_eq!(
+        send(
+            &app,
+            post_json(
+                "/api/files/Photos/mkdir",
+                &admin,
+                serde_json::json!({ "path": "docs" })
+            )
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &app,
+            post_json(
+                "/api/files/Photos/rename",
+                &admin,
+                serde_json::json!({ "from": "a.txt", "to": "docs/b.txt" })
+            )
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &app,
+            post_json(
+                "/api/files/Photos/paste",
+                &admin,
+                serde_json::json!({ "from_share": "Photos", "paths": ["docs/b.txt"], "to": "2024" })
+            )
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(folder.join("2024/b.txt").exists() && folder.join("docs/b.txt").exists());
+    let (status, headers, tar) = body_text(
+        &app,
+        get(
+            "/api/files/Photos/archive?path=&names=%5B%222024%22%5D",
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("2024.tar")
+    );
+    assert!(
+        tar.windows(12).any(|w| w == b"2024/new.txt"),
+        "the folder is in the archive"
+    );
+    assert_eq!(
+        send(
+            &app,
+            post_json(
+                "/api/files/Photos/delete",
+                &admin,
+                serde_json::json!({ "paths": ["docs", "2024/b.txt"] })
+            )
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(!folder.join("docs").exists());
+    // anna without the permission sees nothing
+    assert_eq!(give(&app, &admin, "anna", &[]).await, StatusCode::OK);
+    assert_eq!(
+        send(&app, get("/api/files/Photos", Some(&anna))).await.0,
+        StatusCode::FORBIDDEN
+    );
+}

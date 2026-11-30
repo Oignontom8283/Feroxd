@@ -251,7 +251,6 @@ impl AppState {
 
 /// The router with all routes.
 pub fn router(state: Shared) -> Router {
-    // what a request may weigh: small, unless the configuration allows very long passwords
     // what a request may weigh: enough for the longest password a configuration can allow
     let limit = usize::try_from(
         auth::PasswordPolicy {
@@ -383,6 +382,7 @@ pub fn router(state: Shared) -> Router {
             "/api/groups/{name}/members/{user}",
             put(member_add).delete(member_remove),
         )
+        .merge(files::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
         .with_state(state)
@@ -2525,6 +2525,8 @@ async fn member_remove(
     })
     .await
 }
+
+mod files;
 
 #[cfg(test)]
 mod tests;
