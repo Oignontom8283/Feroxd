@@ -20,6 +20,17 @@ pub trait Source {
     /// Any I/O error, including "not found".
     fn list(&self, path: &str) -> io::Result<Vec<String>>;
 
+    /// Where a symbolic link points (`../../sda1`).
+    ///
+    /// # Errors
+    /// Any I/O error, including "not a link"; sources that cannot tell answer "unsupported".
+    fn link(&self, path: &str) -> io::Result<String> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("this source cannot read the link {path}"),
+        ))
+    }
+
     /// How much room a mounted file system has.
     ///
     /// # Errors
@@ -92,6 +103,12 @@ impl Source for RealFs {
     }
 
     #[cfg(unix)]
+    fn link(&self, path: &str) -> io::Result<String> {
+        Ok(std::fs::read_link(self.resolve(path))?
+            .to_string_lossy()
+            .into_owned())
+    }
+
     fn usage(&self, path: &str) -> io::Result<FsUsage> {
         let st = rustix::fs::statvfs(self.resolve(path))?;
         let unit = if st.f_frsize == 0 {
@@ -113,6 +130,7 @@ impl Source for RealFs {
 pub struct FakeFs {
     files: std::collections::BTreeMap<String, String>,
     usages: std::collections::BTreeMap<String, FsUsage>,
+    links: std::collections::BTreeMap<String, String>,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -120,6 +138,13 @@ impl FakeFs {
     /// Creates an empty tree.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Adds a symbolic link at `path` pointing to `target` (it is listed in its directory too).
+    pub fn with_link(mut self, path: &str, target: &str) -> Self {
+        self.links.insert(path.to_owned(), target.to_owned());
+        self.files.insert(path.to_owned(), String::new());
+        self
     }
 
     /// Says how much room the file system mounted at `path` has.
@@ -166,6 +191,13 @@ impl Source for FakeFs {
         } else {
             Ok(names)
         }
+    }
+
+    fn link(&self, path: &str) -> io::Result<String> {
+        self.links
+            .get(path)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_owned()))
     }
 
     fn usage(&self, path: &str) -> io::Result<FsUsage> {

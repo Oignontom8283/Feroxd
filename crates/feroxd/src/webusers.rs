@@ -522,7 +522,14 @@ mod tests {
     fn every_default_widget_exists() {
         assert!(validate_widgets(&DEFAULT_HOME.map(String::from)).is_ok());
         assert!(validate_widgets(&HOME_WIDGETS.map(String::from)).is_ok());
-        assert!(validate_widgets(&["cpu_graph:2".to_owned(), "raid:3".to_owned(), "uptime".to_owned()]).is_ok());
+        assert!(
+            validate_widgets(&[
+                "cpu_graph:2".to_owned(),
+                "raid:3".to_owned(),
+                "uptime".to_owned()
+            ])
+            .is_ok()
+        );
         assert!(validate_widgets(&["cpu_graph:4".to_owned()]).is_err());
         assert!(validate_widgets(&["cpu_graph:2".to_owned(), "cpu_graph".to_owned()]).is_err());
     }

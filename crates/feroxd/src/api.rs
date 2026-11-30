@@ -325,6 +325,12 @@ pub fn router(state: Shared) -> Router {
         .route("/api/updates/run", post(updates_run))
         .route("/api/power", get(power_abilities).post(power_do))
         .route("/api/services", get(services_list))
+        .route(
+            "/api/names",
+            get(names_list)
+                .put(names_set)
+                .layer(DefaultBodyLimit::max(limit)),
+        )
         .route("/api/me/shares", get(my_shares))
         .route("/api/services/{id}/{action}", post(service_act))
         .route("/api/tasks", get(tasks))
@@ -898,6 +904,37 @@ async fn my_shares(
         ))
     })
     .await
+}
+
+async fn names_list(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<std::collections::BTreeMap<String, String>>, ApiError> {
+    who.require(&state, "disks.view")?;
+    Ok(Json(crate::names::Names::new(&state.state_dir).all()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameBody {
+    id: String,
+    name: String,
+}
+
+/// Names a disk, an array or a partition (an empty name takes the name away).
+async fn names_set(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<NameBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "disks.manage")?;
+    crate::names::Names::new(&state.state_dir)
+        .set(&body.id, &body.name)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(Changed {
+        ok: true,
+        warning: None,
+    }))
 }
 
 /// The services that serve shares, and their state.

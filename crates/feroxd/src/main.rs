@@ -11,6 +11,7 @@ mod fsutil;
 mod limits;
 mod machine;
 mod metrics;
+mod names;
 mod permissions;
 mod power;
 mod prompt;

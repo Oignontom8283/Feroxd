@@ -23,6 +23,8 @@ pub struct MemoryDto {
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct PartitionDto {
+    /// A name that stays when the kernel names it otherwise (`partuuid:...`), to remember things about it.
+    pub id: String,
     pub name: String,
     pub number: u32,
     pub start_sector: u64,
@@ -95,6 +97,8 @@ pub fn free_regions(
 
 #[derive(Serialize, Debug, PartialEq)]
 pub struct DiskDto {
+    /// A name that stays when the kernel names it otherwise (`md:<uuid>`, `serial:...`).
+    pub id: String,
     pub name: String,
     pub kind: &'static str,
     pub size_bytes: u64,
@@ -255,6 +259,36 @@ pub fn collect_summary(
                 .collect()
         })
         .unwrap_or_default();
+    // stable names of the partitions: /dev/disk/by-partuuid/<id> -> ../../sda1
+    let partuuids: std::collections::HashMap<String, String> = src
+        .list("/dev/disk/by-partuuid")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|id| {
+            let target = src.link(&format!("/dev/disk/by-partuuid/{id}")).ok()?;
+            let name = target.rsplit('/').next()?.to_owned();
+            Some((name, id))
+        })
+        .collect();
+    let disk_id = |name: &str, kind: Kind| -> String {
+        let read = |p: String| {
+            src.read(&p)
+                .ok()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty())
+        };
+        if kind == Kind::Raid {
+            if let Some(uuid) = read(format!("/sys/block/{name}/md/uuid")) {
+                return format!("md:{uuid}");
+            }
+        }
+        if let Some(serial) = read(format!("/sys/block/{name}/device/serial"))
+            .or_else(|| read(format!("/sys/block/{name}/device/wwid")))
+        {
+            return format!("serial:{serial}");
+        }
+        format!("name:{name}")
+    };
     let mut disks = Vec::new();
     match blockdev::list_devices(src) {
         Ok(devices) => {
@@ -294,6 +328,10 @@ pub fn collect_summary(
                         disk_reasons.push(format!("{} is in use", p.name));
                     }
                     partitions.push(PartitionDto {
+                        id: partuuids.get(&p.name).map_or_else(
+                            || format!("name:{}", p.name),
+                            |u| format!("partuuid:{u}"),
+                        ),
                         name: p.name.clone(),
                         number: p.number,
                         start_sector: p.start_sector,
@@ -336,6 +374,7 @@ pub fn collect_summary(
                     }
                 };
                 disks.push(DiskDto {
+                    id: disk_id(&d.name, d.kind),
                     name: d.name.clone(),
                     kind: kind_name(d.kind),
                     size_bytes: d.size_sectors.saturating_mul(512),

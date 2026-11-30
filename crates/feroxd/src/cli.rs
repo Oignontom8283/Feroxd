@@ -2615,6 +2615,7 @@ mod tests {
     fn sample_disks() -> Vec<DiskDto> {
         vec![
             DiskDto {
+                id: "name:sda".to_owned(),
                 name: "sda".to_owned(),
                 kind: "disk",
                 size_bytes: 500 * 1024 * 1024 * 1024,
@@ -2626,6 +2627,7 @@ mod tests {
                 mounted_at: vec![],
                 held_by: vec![],
                 partitions: vec![PartitionDto {
+                    id: "name:sda3".to_owned(),
                     name: "sda3".to_owned(),
                     number: 3,
                     start_sector: 2048,
@@ -2639,6 +2641,7 @@ mod tests {
                 add_partition_blocked: None,
             },
             DiskDto {
+                id: "name:sdc".to_owned(),
                 name: "sdc".to_owned(),
                 kind: "disk",
                 size_bytes: 1024 * 1024,
