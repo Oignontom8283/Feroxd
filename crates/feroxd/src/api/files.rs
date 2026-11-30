@@ -22,6 +22,7 @@ pub fn routes() -> Router<Shared> {
         .route("/api/files/{share}", get(list))
         .route("/api/files/{share}/raw", get(raw))
         .route("/api/files/{share}/archive", get(archive))
+        .route("/api/files/{share}/thumb", get(thumb))
         .route(
             "/api/files/{share}/upload",
             put(upload).layer(DefaultBodyLimit::disable()),
@@ -50,6 +51,66 @@ pub fn routes() -> Router<Shared> {
         .route("/api/files/{share}/extract", post(extract))
         .route("/api/files/{share}/bin", get(bin_info).delete(empty_bin))
         .route("/api/files/{share}/paste", post(paste))
+}
+
+/// Pictures made at the same time (each takes a processor and some memory; more wait their turn).
+static THUMB_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// The small picture of an image or of the first page of a PDF (see thumbs.rs), made once and kept. 404 when the file
+/// has none (another kind, damaged, too big, or no tool for PDF files): the explorer shows the icon then.
+async fn thumb(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Query(q): Query<PathQuery>,
+) -> Result<Response, ApiError> {
+    use crate::thumbs::{Cache, Picture, can_make, key, kind_of, make};
+    who.require(&state, "files.browse")?;
+    let none = || ApiError::new(StatusCode::NOT_FOUND, "this file has no picture");
+    let kind = kind_of(&q.path).filter(|k| can_make(*k)).ok_or_else(none)?;
+    let st = state.clone();
+    let (file, size, id, kept) = blocking(move || {
+        let (share, _, _) = open_share(&st, &who.user, &name, Right::Read)?;
+        let file = share.open_file(&q.path).map_err(file_error)?;
+        let stat = rustix::fs::fstat(&file)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let size = u64::try_from(stat.st_size).unwrap_or(0);
+        let id = key(&name, q.path.trim_matches('/'), stat.st_mtime, size);
+        let kept = Cache::new(&st.state_dir).get(&id);
+        Ok((file, size, id, kept))
+    })
+    .await?;
+    let picture: Option<Picture> = match kept {
+        Some(p) => p,
+        None => {
+            let _slot = THUMB_SLOTS
+                .acquire()
+                .await
+                .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let st = state.clone();
+            blocking(move || {
+                let made = make(kind, file, size).ok();
+                Cache::new(&st.state_dir).put(&id, made.as_ref());
+                Ok(made)
+            })
+            .await?
+        }
+    };
+    let picture = picture.ok_or_else(none)?;
+    let mut response = picture.bytes.into_response();
+    let h = response.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(picture.mime));
+    // the address holds the date of the file: a changed file is asked again
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=604800"),
+    );
+    Ok(response)
+}
+
+/// Removes the pictures of files not shown for a while (once an hour).
+pub fn sweep_thumbs(state: &Shared) {
+    crate::thumbs::Cache::new(&state.state_dir).sweep(feroxd_core::time::now());
 }
 
 fn file_error(e: FileError) -> ApiError {

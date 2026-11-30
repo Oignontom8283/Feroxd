@@ -44,6 +44,14 @@ pub const SERVICES: &[Service] = &[
         packages: &["libarchive-tools"],
         units: &[],
     },
+    Service {
+        id: "previews",
+        tool: true,
+        label: "PDF previews (poppler)",
+        program: "pdftoppm",
+        packages: &["poppler-utils"],
+        units: &[],
+    },
 ];
 
 /// What is known about a service on this machine.
