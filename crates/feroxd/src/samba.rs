@@ -88,11 +88,11 @@ impl SambaError {
         }
     }
 
-    fn invalid(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Invalid, message)
     }
 
-    fn failed(message: impl Into<String>) -> Self {
+    pub(crate) fn failed(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Failed, message)
     }
 }
@@ -198,7 +198,9 @@ pub struct Section {
 }
 
 impl Section {
-    fn get(&self, key: &str) -> Option<&str> {
+    /// The last value of a parameter (keys in lowercase).
+    #[must_use]
+    pub fn get(&self, key: &str) -> Option<&str> {
         self.params
             .iter()
             .rev()
@@ -846,6 +848,99 @@ impl<'a> Samba<'a> {
             set_access(section, &users, everyone);
         }
         self.write_checked(&managed, &share_name, true)
+    }
+
+    /// Writes the whole file of the shares Feroxd manages from `sections` (made from `shares.toml`), checks that
+    /// Samba accepts it and serves every one of them, then tells Samba to reload. Nothing is written when the file
+    /// would not change. On any problem the previous file is put back.
+    ///
+    /// # Errors
+    /// If Samba is not usable or not prepared, a share has the name of one written elsewhere in `smb.conf`, or Samba
+    /// refuses the result.
+    pub fn apply_generated(
+        &self,
+        sections: &[Section],
+        confirmed: bool,
+    ) -> Result<Applied, SambaError> {
+        let _lock = CHANGE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.require_changes(confirmed)?;
+        self.require_enabled()?;
+        let text = render(sections);
+        if std::fs::read_to_string(&self.include).is_ok_and(|now| now == text) {
+            return Ok(Applied::default());
+        }
+        let managed: Vec<String> = self
+            .read_managed()?
+            .into_iter()
+            .map(|s| s.name.to_lowercase())
+            .collect();
+        let foreign: Vec<String> = self
+            .effective()?
+            .into_iter()
+            .map(|s| s.name)
+            .filter(|n| !managed.contains(&n.to_lowercase()))
+            .collect();
+        if let Some(clash) = sections
+            .iter()
+            .find(|s| foreign.iter().any(|f| f.eq_ignore_ascii_case(&s.name)))
+        {
+            return Err(SambaError::new(
+                ErrorKind::Conflict,
+                format!(
+                    "a share named {:?} is already defined in {}: choose another name",
+                    clash.name,
+                    self.main_config.display()
+                ),
+            ));
+        }
+        let previous = std::fs::read_to_string(&self.include).ok();
+        crate::fsutil::write_atomic(&self.include, &text, 0o644).map_err(|e| {
+            SambaError::failed(format!("cannot write {}: {e}", self.include.display()))
+        })?;
+        let verdict = self.effective().and_then(|seen| {
+            match sections
+                .iter()
+                .find(|s| !seen.iter().any(|x| x.name.eq_ignore_ascii_case(&s.name)))
+            {
+                None => Ok(()),
+                Some(missing) => Err(SambaError::failed(format!(
+                    "Samba does not show the share {:?}: is the include line of smb.conf still there?",
+                    missing.name
+                ))),
+            }
+        });
+        if let Err(e) = verdict {
+            match &previous {
+                Some(old) => {
+                    let _ = crate::fsutil::write_atomic(&self.include, old, 0o644);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.include);
+                }
+            }
+            return Err(SambaError::failed(format!(
+                "nothing was changed, Samba refused it: {e}"
+            )));
+        }
+        Ok(self.reload())
+    }
+
+    /// The sections of the file Feroxd manages, as they are now (to import the shares made before `shares.toml`).
+    ///
+    /// # Errors
+    /// If the file exists and cannot be read.
+    pub fn managed_sections(&self) -> Result<Vec<Section>, SambaError> {
+        self.read_managed()
+    }
+
+    /// The shares written in `smb.conf` by someone else: Feroxd shows them and leaves them alone.
+    ///
+    /// # Errors
+    /// If Samba is not usable or refuses its configuration.
+    pub fn foreign_shares(&self) -> Result<Vec<Share>, SambaError> {
+        Ok(self.shares()?.into_iter().filter(|s| !s.managed).collect())
     }
 
     fn require_enabled(&self) -> Result<(), SambaError> {

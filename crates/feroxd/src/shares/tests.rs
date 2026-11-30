@@ -1,0 +1,329 @@
+use super::*;
+
+fn share(name: &str, access: &[(&str, Right)]) -> ShareDef {
+    ShareDef {
+        name: name.to_owned(),
+        path: format!("/srv/{}", name.to_lowercase()),
+        description: String::new(),
+        services: vec!["smb".to_owned()],
+        guest: false,
+        access: access.iter().map(|(w, r)| ((*w).to_owned(), *r)).collect(),
+    }
+}
+
+fn params(section: &Section) -> Vec<(String, String)> {
+    section.params.clone()
+}
+
+fn p(k: &str, v: &str) -> (String, String) {
+    (k.to_owned(), v.to_owned())
+}
+
+#[test]
+fn the_file_is_read_with_its_rights() {
+    let shares = parse(
+        "[share.Photos]\npath = \"/srv/photos\"\nservices = [\"smb\"]\n[share.Photos.access]\nanna = \"rw\"\n\"@family\" = \"r\"\n\"*\" = \"r\"\n",
+    )
+    .unwrap();
+    assert_eq!(shares.len(), 1);
+    let photos = &shares[0];
+    assert_eq!(photos.name, "Photos");
+    assert_eq!(photos.access.get("anna"), Some(&Right::Write));
+    assert_eq!(photos.right_of("anna", &[]), Some(Right::Write));
+    assert_eq!(
+        photos.right_of("bob", &["family".to_owned()]),
+        Some(Right::Read)
+    );
+    assert_eq!(
+        photos.right_of("bob", &[]),
+        Some(Right::Read),
+        "everybody may read"
+    );
+    let nobody = parse("[share.Box]\npath = \"/srv/box\"\n").unwrap();
+    assert_eq!(nobody[0].right_of("anna", &[]), None);
+    assert_eq!(
+        nobody[0].services,
+        vec!["smb"],
+        "Samba unless said otherwise"
+    );
+}
+
+#[test]
+fn what_is_wrong_in_the_file_is_said() {
+    for (text, why) in [
+        ("[share.Photos]\n", "path"),
+        ("[share.Photos]\npath = \"srv\"\n", "absolute"),
+        (
+            "[share.Photos]\npath = \"/srv\"\nservices = [\"ftp\"]\n",
+            "ftp",
+        ),
+        (
+            "[share.Photos]\npath = \"/srv\"\n[share.Photos.access]\nanna = \"x\"\n",
+            "unknown variant",
+        ),
+        (
+            "[share.Photos]\npath = \"/srv\"\n[share.Photos.access]\n\"a b\" = \"r\"\n",
+            "not a user",
+        ),
+        ("[share.global]\npath = \"/srv\"\n", "Samba keeps"),
+        (
+            "[share.photos]\npath = \"/a\"\n[share.Photos]\npath = \"/b\"\n",
+            "two shares",
+        ),
+        ("share = 3\n", "invalid type"),
+    ] {
+        let e = parse(text).unwrap_err();
+        assert!(e.contains(why), "{text:?}: {e}");
+    }
+}
+
+#[test]
+fn rights_become_samba_lists() {
+    // only named people: they are the valid users; who may only read is in the read list
+    let s = samba_section(&share(
+        "A",
+        &[("anna", Right::Write), ("@family", Right::Read)],
+    ));
+    assert_eq!(
+        params(&s),
+        vec![
+            p("path", "/srv/a"),
+            p("valid users", "@family anna"),
+            p("read only", "no"),
+            p("read list", "@family"),
+            p("guest ok", "no")
+        ]
+    );
+    // everybody reads, some write
+    let s = samba_section(&share("B", &[("*", Right::Read), ("anna", Right::Write)]));
+    assert_eq!(
+        params(&s),
+        vec![
+            p("path", "/srv/b"),
+            p("read only", "yes"),
+            p("write list", "anna"),
+            p("guest ok", "no")
+        ]
+    );
+    // everybody writes
+    let s = samba_section(&share("C", &[("*", Right::Write)]));
+    assert_eq!(
+        params(&s),
+        vec![
+            p("path", "/srv/c"),
+            p("read only", "no"),
+            p("guest ok", "no")
+        ]
+    );
+    // only readers
+    let s = samba_section(&share("D", &[("bob", Right::Read)]));
+    assert!(params(&s).contains(&p("read only", "yes")));
+    // nobody: not served at all (an empty `valid users` would mean everybody)
+    let s = samba_section(&share("E", &[]));
+    assert!(params(&s).contains(&p("available", "no")));
+    assert!(!params(&s).iter().any(|(k, _)| k == "valid users"));
+}
+
+#[test]
+fn the_shares_made_before_are_imported_with_their_access() {
+    let sections = crate::samba::parse_conf(
+        "[Photos]\n\tpath = /srv/photos\n\tcomment = Family\n\tread only = no\n\tvalid users = anna @family\n[Public]\n\tpath = /srv/public\n\tread only = yes\n[Closed]\n\tpath = /srv/closed\n\tavailable = no\n",
+    )
+    .unwrap();
+    let shares = import_from_samba(&sections);
+    assert_eq!(shares.len(), 3);
+    assert_eq!(shares[0].description, "Family");
+    assert_eq!(shares[0].access.get("@family"), Some(&Right::Write));
+    assert_eq!(shares[1].access.get("*"), Some(&Right::Read));
+    assert!(shares[2].access.is_empty());
+    check_all(&shares).unwrap();
+}
+
+#[test]
+fn the_file_keeps_what_was_written_by_hand_and_is_read_again_only_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shares.toml");
+    std::fs::write(
+        &path,
+        "# my notes\n[share.Photos]\npath = \"/srv/photos\" # the family\n",
+    )
+    .unwrap();
+    let file = ShareFile::new(&path);
+    let mut shares = file.all().unwrap();
+    shares[0].access.insert("anna".to_owned(), Right::Write);
+    shares.push(share("Music", &[("*", Right::Read)]));
+    file.save(&shares).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("# my notes") && text.contains("# the family"),
+        "{text}"
+    );
+    shares.sort_by(|a, b| a.name.cmp(&b.name));
+    assert_eq!(parse(&text).unwrap(), shares);
+    assert_eq!(file.all().unwrap(), shares);
+
+    // a change by hand is not seen until a reload
+    std::fs::write(&path, "[share.Other]\npath = \"/srv/other\"\n").unwrap();
+    assert_eq!(file.all().unwrap().len(), 2, "still the old list");
+    assert_eq!(file.reload().unwrap()[0].name, "Other");
+    // a broken file is refused and what was in memory stays
+    std::fs::write(&path, "[share.Other\n").unwrap();
+    assert!(file.reload().is_err());
+    assert_eq!(file.all().unwrap()[0].name, "Other");
+}
+
+#[test]
+fn a_new_file_starts_with_an_explanation() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = ShareFile::new(dir.path().join("shares.toml"));
+    assert!(file.all().unwrap().is_empty());
+    file.save(&[share("Photos", &[("anna", Right::Read)])])
+        .unwrap();
+    let text = std::fs::read_to_string(file.path()).unwrap();
+    assert!(text.starts_with("# The shares of Feroxd"), "{text}");
+    assert!(
+        text.contains("[share.Photos]") && text.contains("[share.Photos.access]"),
+        "{text}"
+    );
+    assert!(file.save(&[share("bad/name", &[])]).is_err());
+}
+
+// ----------------------------------------------------------------------------------------------- the manager
+
+use crate::samba::Samba;
+use crate::samba::testing::{SMB_CONF, include_in, main_in, samba_runner};
+
+struct Bench {
+    dir: tempfile::TempDir,
+    runner: feroxd_sys::exec::fake::FakeRunner,
+}
+
+impl Bench {
+    fn new(prepared: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let include = include_in(dir.path());
+        let main = if prepared {
+            SMB_CONF.replace(
+                "[global]\n",
+                &format!("[global]\n\tinclude = {}\n", include.display()),
+            )
+        } else {
+            SMB_CONF.to_owned()
+        };
+        std::fs::write(main_in(dir.path()), main).unwrap();
+        if prepared {
+            std::fs::write(&include, "").unwrap();
+        }
+        let runner = samba_runner(dir.path(), "4.17.12");
+        Self { dir, runner }
+    }
+
+    fn samba(&self) -> Samba<'_> {
+        Samba::new(
+            &self.runner,
+            main_in(self.dir.path()),
+            include_in(self.dir.path()),
+        )
+    }
+
+    fn file(&self) -> ShareFile {
+        ShareFile::new(self.dir.path().join("shares.toml"))
+    }
+
+    fn include(&self) -> String {
+        std::fs::read_to_string(include_in(self.dir.path())).unwrap_or_default()
+    }
+}
+
+fn allow_all(path: &str) -> Result<String, String> {
+    if path.starts_with("/etc") {
+        Err("the running system".to_owned())
+    } else {
+        Ok(path.to_owned())
+    }
+}
+
+#[test]
+fn a_change_writes_the_file_and_the_configuration_of_samba() {
+    let bench = Bench::new(true);
+    let (file, samba) = (bench.file(), bench.samba());
+    let manager = Manager::new(&file, &samba, &allow_all);
+    let outcome = manager
+        .change(false, |list| {
+            list.push(share(
+                "Photos",
+                &[("anna", Right::Write), ("*", Right::Read)],
+            ));
+            Ok(())
+        })
+        .unwrap();
+    assert!(outcome.warnings.is_empty(), "{outcome:?}");
+    assert!(
+        bench.include().contains("[Photos]") && bench.include().contains("write list = anna"),
+        "{}",
+        bench.include()
+    );
+    assert_eq!(file.reload().unwrap()[0].name, "Photos");
+    // a share of the same name as one written by hand in smb.conf is refused, and nothing is written
+    let err = manager
+        .change(false, |list| {
+            list.push(share("public", &[]));
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(err.message.contains("already defined"), "{err}");
+    assert_eq!(file.reload().unwrap().len(), 1);
+}
+
+#[test]
+fn a_folder_the_guard_refuses_is_not_served_but_said() {
+    let bench = Bench::new(true);
+    let (file, samba) = (bench.file(), bench.samba());
+    let manager = Manager::new(&file, &samba, &allow_all);
+    let mut bad = share("Config", &[("*", Right::Read)]);
+    bad.path = "/etc".to_owned();
+    let outcome = manager.apply(&[bad, share("Ok", &[])], false).unwrap();
+    assert_eq!(outcome.warnings.len(), 1, "{outcome:?}");
+    assert!(outcome.warnings[0].contains("running system"));
+    assert!(!bench.include().contains("[Config]") && bench.include().contains("[Ok]"));
+}
+
+#[test]
+fn without_samba_ready_the_shares_are_kept_for_later() {
+    let bench = Bench::new(false);
+    let (file, samba) = (bench.file(), bench.samba());
+    let manager = Manager::new(&file, &samba, &allow_all);
+    let outcome = manager
+        .change(false, |list| {
+            list.push(share("Photos", &[]));
+            Ok(())
+        })
+        .unwrap();
+    assert!(outcome.warnings[0].contains("not prepared"), "{outcome:?}");
+    assert_eq!(file.reload().unwrap().len(), 1, "kept in the file");
+}
+
+#[test]
+fn the_shares_made_before_are_imported_once() {
+    let bench = Bench::new(true);
+    std::fs::write(
+        include_in(bench.dir.path()),
+        "[Old]\n\tpath = /srv/old\n\tread only = no\n\tvalid users = anna\n",
+    )
+    .unwrap();
+    let (file, samba) = (bench.file(), bench.samba());
+    let manager = Manager::new(&file, &samba, &allow_all);
+    assert_eq!(manager.import_if_new().unwrap(), 1);
+    assert_eq!(
+        file.all().unwrap()[0].access.get("anna"),
+        Some(&Right::Write)
+    );
+    assert_eq!(
+        manager.import_if_new().unwrap(),
+        0,
+        "only when there is no file yet"
+    );
+    // applying the file again writes the same share, in the form Feroxd writes now
+    manager.apply_file(false).unwrap();
+    assert!(bench.include().contains("[Old]"));
+}

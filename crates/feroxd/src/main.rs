@@ -15,6 +15,7 @@ mod power;
 mod prompt;
 mod samba;
 mod serve;
+mod shares;
 mod storage;
 mod ui;
 mod updates;
