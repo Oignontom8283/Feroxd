@@ -29,6 +29,11 @@ pub fn main_in(dir: &Path) -> PathBuf {
 /// A fake `smbd` of the given version and a fake `testparm` that, like the real one, shows `smb.conf` with its
 /// includes expanded, and refuses a file that contains the word BROKEN.
 pub fn samba_runner(dir: &Path, version: &str) -> FakeRunner {
+    samba_runner_reloading(dir, version, true)
+}
+
+/// The same, with a `smbcontrol` that cannot reach Samba when `reloads` is false.
+pub fn samba_runner_reloading(dir: &Path, version: &str, reloads: bool) -> FakeRunner {
     let main = main_in(dir);
     let include = include_in(dir);
     FakeRunner::new()
@@ -60,5 +65,14 @@ pub fn samba_runner(dir: &Path, version: &str) -> FakeRunner {
                 }
             }
         })
-        .on("smbcontrol all reload-config", 0, "", "")
+        .on(
+            "smbcontrol all reload-config",
+            if reloads { 0 } else { 1 },
+            "",
+            if reloads {
+                ""
+            } else {
+                "Can't find pid for destination 'all'\n"
+            },
+        )
 }

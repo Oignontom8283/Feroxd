@@ -14,7 +14,6 @@
 
 use feroxd_core::tools::{Support, TestedRange, ToolPolicy, Version};
 use feroxd_sys::exec::Runner;
-use feroxd_sys::guard::PathAuthorization;
 use serde::Serialize;
 use std::fmt;
 use std::io;
@@ -28,9 +27,6 @@ pub const DEFAULT_MAIN_CONFIG: &str = "/etc/samba/smb.conf";
 pub const DEFAULT_INCLUDE: &str = "/etc/samba/feroxd.conf";
 
 const TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_NAME_LEN: usize = 80;
-const MAX_COMMENT_LEN: usize = 200;
-const RESERVED_NAMES: [&str; 5] = ["global", "homes", "printers", "print$", "ipc$"];
 const FILE_HEADER: &str = "\
 # Shares managed by Feroxd. This file is rewritten by Feroxd (`feroxd share ...`): to keep a change\n\
 # made by hand, move the share to smb.conf.\n";
@@ -128,38 +124,6 @@ pub struct Share {
     pub available: bool,
     /// True when Feroxd created it and can change it; false when it comes from the rest of `smb.conf`.
     pub managed: bool,
-}
-
-/// What is needed to create a share (the directory comes from the guard's authorization).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NewShare {
-    /// The name clients see.
-    pub name: String,
-    /// A description.
-    pub comment: Option<String>,
-    /// Clients cannot write.
-    pub read_only: bool,
-    /// Clients need no password.
-    pub guest_ok: bool,
-    /// The users and groups (`@group`) that may use it.
-    pub valid_users: Vec<String>,
-    /// Every user of Samba may use it. Without this and without users, nobody may.
-    pub everyone: bool,
-}
-
-/// What to change in a share Feroxd created. What is `None` stays as it is.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ShareChanges {
-    /// The description (an empty text removes it).
-    pub comment: Option<String>,
-    /// Clients cannot write.
-    pub read_only: Option<bool>,
-    /// Clients need no password.
-    pub guest_ok: Option<bool>,
-    /// The users and groups that may use it (an empty list means nobody, unless `everyone` says otherwise).
-    pub valid_users: Option<Vec<String>>,
-    /// Every user of Samba may use it.
-    pub everyone: Option<bool>,
 }
 
 /// What is known about Samba on this machine.
@@ -332,128 +296,6 @@ fn share_of(section: &Section, managed: bool) -> Option<Share> {
 }
 
 // -------------------------------------------------------------------------------------------- validation
-
-/// Checks the name of a share.
-///
-/// # Errors
-/// If it is empty, too long, uses characters Windows clients or Samba would misread, or is reserved.
-pub fn validate_share_name(name: &str) -> Result<(), SambaError> {
-    let bad = |why: &str| Err(SambaError::invalid(format!("share name {name:?}: {why}")));
-    if name.is_empty() || name.chars().count() > MAX_NAME_LEN {
-        return bad("it must have between 1 and 80 characters");
-    }
-    if name != name.trim() || name.contains("  ") {
-        return bad("no space at the ends and no double space");
-    }
-    if !name
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
-    {
-        return bad("only letters, digits, space, - _ and . are allowed");
-    }
-    if RESERVED_NAMES.contains(&name.to_lowercase().as_str()) {
-        return bad("this name is reserved by Samba");
-    }
-    Ok(())
-}
-
-fn validate_text(what: &str, value: &str, max: usize) -> Result<(), SambaError> {
-    if value.chars().count() > max {
-        return Err(SambaError::invalid(format!(
-            "{what} is longer than {max} characters"
-        )));
-    }
-    if value.chars().any(char::is_control) || value.contains('%') || value.contains('\\') {
-        return Err(SambaError::invalid(format!(
-            "{what} must not contain control characters, % or \\"
-        )));
-    }
-    if value != value.trim() {
-        return Err(SambaError::invalid(format!(
-            "{what} must not start or end with a space"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_user(user: &str) -> Result<(), SambaError> {
-    let body = user.strip_prefix('@').unwrap_or(user);
-    let ok = !body.is_empty()
-        && user.len() <= 64
-        && body
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '$'));
-    if ok {
-        Ok(())
-    } else {
-        Err(SambaError::invalid(format!(
-            "user or group {user:?}: letters, digits and . _ - $ only, with @ in front of a group"
-        )))
-    }
-}
-
-fn validate_path(path: &str) -> Result<(), SambaError> {
-    validate_text("the path", path, 4096)?;
-    let absolute = path.starts_with('/');
-    let clean = path
-        .split('/')
-        .skip(1)
-        .all(|part| part != "." && part != "..");
-    if absolute && clean && !path.is_empty() {
-        Ok(())
-    } else {
-        Err(SambaError::invalid(format!(
-            "the path {path:?} must be absolute, without . or .. parts"
-        )))
-    }
-}
-
-fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
-}
-
-fn section_of(share: &NewShare, path: &str) -> Section {
-    let mut params = vec![("path".to_owned(), path.to_owned())];
-    if let Some(comment) = share.comment.as_deref().filter(|c| !c.is_empty()) {
-        params.push(("comment".to_owned(), comment.to_owned()));
-    }
-    params.push(("read only".to_owned(), yes_no(share.read_only).to_owned()));
-    params.push(("guest ok".to_owned(), yes_no(share.guest_ok).to_owned()));
-    let mut section = Section {
-        name: share.name.clone(),
-        params,
-    };
-    set_access(&mut section, &share.valid_users, share.everyone);
-    section
-}
-
-/// Says who may use a share. Samba reads an empty `valid users` as "everybody", so "nobody" is written as a share
-/// that is not available.
-fn set_access(section: &mut Section, users: &[String], everyone: bool) {
-    if everyone {
-        set_param(section, "valid users", None);
-        set_param(section, "available", None);
-    } else if users.is_empty() {
-        set_param(section, "valid users", None);
-        set_param(section, "available", Some("no"));
-    } else {
-        set_param(section, "valid users", Some(users.join(" ").as_str()));
-        set_param(section, "available", None);
-    }
-}
-
-/// Sets a parameter of a section, keeping its place if it is there already; `None` removes it.
-fn set_param(section: &mut Section, key: &str, value: Option<&str>) {
-    let at = section.params.iter().position(|(k, _)| k == key);
-    match (at, value) {
-        (Some(i), Some(v)) => section.params[i].1 = v.to_owned(),
-        (Some(i), None) => {
-            section.params.remove(i);
-        }
-        (None, Some(v)) => section.params.push((key.to_owned(), v.to_owned())),
-        (None, None) => {}
-    }
-}
 
 /// The text of the managed file.
 #[must_use]
@@ -689,167 +531,6 @@ impl<'a> Samba<'a> {
         Ok(self.reload())
     }
 
-    /// Creates a share on a directory the guard accepted.
-    ///
-    /// # Errors
-    /// If the request is not acceptable, the name is taken, Samba is not usable or not prepared (see
-    /// [`Samba::enable`]), or Samba refuses the result (nothing is then changed).
-    pub fn add_share(
-        &self,
-        place: &PathAuthorization,
-        share: &NewShare,
-        confirmed: bool,
-    ) -> Result<Applied, SambaError> {
-        validate_share_name(&share.name)?;
-        validate_path(place.path())?;
-        if let Some(comment) = &share.comment {
-            validate_text("the comment", comment, MAX_COMMENT_LEN)?;
-        }
-        for user in &share.valid_users {
-            validate_user(user)?;
-        }
-        if share.everyone && !share.valid_users.is_empty() {
-            return Err(SambaError::invalid(
-                "a share cannot be open to everybody and to some users at the same time",
-            ));
-        }
-        let _lock = CHANGE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.require_changes(confirmed)?;
-        self.require_enabled()?;
-        let taken = self
-            .effective()?
-            .iter()
-            .any(|s| s.name.eq_ignore_ascii_case(&share.name));
-        if taken {
-            return Err(SambaError::new(
-                ErrorKind::Conflict,
-                format!("a share named {:?} already exists", share.name),
-            ));
-        }
-        let mut managed = self.read_managed()?;
-        managed.push(section_of(share, place.path()));
-        self.write_checked(&managed, &share.name, true)
-    }
-
-    /// Removes a share that Feroxd created. The directory and its files are not touched.
-    ///
-    /// # Errors
-    /// If there is no such share, it was not created by Feroxd, Samba is not usable, or Samba refuses the
-    /// result (nothing is then changed).
-    pub fn remove_share(&self, name: &str, confirmed: bool) -> Result<Applied, SambaError> {
-        let _lock = CHANGE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.require_changes(confirmed)?;
-        self.require_enabled()?;
-        let mut managed = self.read_managed()?;
-        let before = managed.len();
-        managed.retain(|s| !s.name.eq_ignore_ascii_case(name));
-        if managed.len() == before {
-            let elsewhere = self
-                .effective()?
-                .iter()
-                .any(|s| s.name.eq_ignore_ascii_case(name));
-            return Err(if elsewhere {
-                SambaError::new(
-                    ErrorKind::Conflict,
-                    format!(
-                        "the share {name:?} is defined in {}, not by Feroxd: Feroxd leaves it alone",
-                        self.main_config.display()
-                    ),
-                )
-            } else {
-                SambaError::new(
-                    ErrorKind::NotFound,
-                    format!("there is no share named {name:?}"),
-                )
-            });
-        }
-        self.write_checked(&managed, name, false)
-    }
-
-    /// Changes a share that Feroxd created.
-    ///
-    /// # Errors
-    /// If a value is not acceptable, there is no such share, it was not created by Feroxd, Samba is not usable, or
-    /// Samba refuses the result (nothing is then changed).
-    pub fn update_share(
-        &self,
-        name: &str,
-        changes: &ShareChanges,
-        confirmed: bool,
-    ) -> Result<Applied, SambaError> {
-        if let Some(comment) = &changes.comment {
-            validate_text("the comment", comment, MAX_COMMENT_LEN)?;
-        }
-        for user in changes.valid_users.iter().flatten() {
-            validate_user(user)?;
-        }
-        if changes.everyone == Some(true)
-            && changes.valid_users.as_ref().is_some_and(|u| !u.is_empty())
-        {
-            return Err(SambaError::invalid(
-                "a share cannot be open to everybody and to some users at the same time",
-            ));
-        }
-        let _lock = CHANGE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.require_changes(confirmed)?;
-        self.require_enabled()?;
-        let mut managed = self.read_managed()?;
-        let Some(section) = managed
-            .iter_mut()
-            .find(|s| s.name.eq_ignore_ascii_case(name))
-        else {
-            let elsewhere = self
-                .effective()?
-                .iter()
-                .any(|s| s.name.eq_ignore_ascii_case(name));
-            return Err(if elsewhere {
-                SambaError::new(
-                    ErrorKind::Conflict,
-                    format!(
-                        "the share {name:?} is defined in {}, not by Feroxd: Feroxd leaves it alone",
-                        self.main_config.display()
-                    ),
-                )
-            } else {
-                SambaError::new(
-                    ErrorKind::NotFound,
-                    format!("there is no share named {name:?}"),
-                )
-            });
-        };
-        let share_name = section.name.clone();
-        if let Some(comment) = &changes.comment {
-            set_param(
-                section,
-                "comment",
-                Some(comment.as_str()).filter(|c| !c.is_empty()),
-            );
-        }
-        if let Some(read_only) = changes.read_only {
-            set_param(section, "read only", Some(yes_no(read_only)));
-        }
-        if let Some(guest) = changes.guest_ok {
-            set_param(section, "guest ok", Some(yes_no(guest)));
-        }
-        if changes.valid_users.is_some() || changes.everyone.is_some() {
-            let now_users = section
-                .get("valid users")
-                .map(split_names)
-                .unwrap_or_default();
-            let now_everyone = truth(section.get("available"), true) && now_users.is_empty();
-            let users = changes.valid_users.clone().unwrap_or(now_users);
-            let everyone = changes.everyone.unwrap_or(now_everyone);
-            set_access(section, &users, everyone);
-        }
-        self.write_checked(&managed, &share_name, true)
-    }
-
     /// Writes the whole file of the shares Feroxd manages from `sections` (made from `shares.toml`), checks that
     /// Samba accepts it and serves every one of them, then tells Samba to reload. Nothing is written when the file
     /// would not change. On any problem the previous file is put back.
@@ -956,44 +637,6 @@ impl<'a> Samba<'a> {
                 ),
             ))
         }
-    }
-
-    /// Writes the managed file, checks that Samba accepts it and shows the change, then reloads Samba.
-    /// On any problem the previous file is restored.
-    fn write_checked(
-        &self,
-        managed: &[Section],
-        name: &str,
-        must_exist: bool,
-    ) -> Result<Applied, SambaError> {
-        let previous = std::fs::read_to_string(&self.include).ok();
-        crate::fsutil::write_atomic(&self.include, &render(managed), 0o644).map_err(|e| {
-            SambaError::failed(format!("cannot write {}: {e}", self.include.display()))
-        })?;
-        let verdict = self.effective().and_then(|sections| {
-            let present = sections.iter().any(|s| s.name.eq_ignore_ascii_case(name));
-            if present == must_exist {
-                Ok(())
-            } else {
-                Err(SambaError::failed(
-                    "Samba does not show the change: is the include line of smb.conf still there?",
-                ))
-            }
-        });
-        if let Err(e) = verdict {
-            match &previous {
-                Some(text) => {
-                    let _ = crate::fsutil::write_atomic(&self.include, text, 0o644);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&self.include);
-                }
-            }
-            return Err(SambaError::failed(format!(
-                "nothing was changed, Samba refused it: {e}"
-            )));
-        }
-        Ok(self.reload())
     }
 
     fn reload(&self) -> Applied {

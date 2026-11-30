@@ -408,6 +408,7 @@ fn samba_app(dir: &Path, prepared: bool) -> (Router, Shared) {
         let inner = Arc::get_mut(&mut state).unwrap();
         inner.runner = Arc::new(samba_runner(dir, "4.17.12"));
         inner.samba_files = (main_in(dir), include_in(dir));
+        inner.shares = crate::shares::ShareFile::new(dir.join("shares.toml"));
     }
     if prepared {
         samba_of(&state).enable(false).unwrap();
@@ -419,9 +420,8 @@ fn photos_body(path: &str) -> Value {
     serde_json::json!({
         "name": "Photos",
         "path": path,
-        "comment": "Family photos",
-        "read_only": true,
-        "valid_users": ["maman"]
+        "description": "Family photos",
+        "access": { "maman": "r" }
     })
 }
 
@@ -450,9 +450,12 @@ async fn a_share_is_created_listed_and_removed_through_the_api() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(overview["status"]["support"], "full");
     assert_eq!(overview["status"]["include_enabled"], true);
-    assert_eq!(overview["shares"].as_array().unwrap().len(), 1);
-    assert_eq!(overview["shares"][0]["name"], "Public");
-    assert_eq!(overview["shares"][0]["managed"], false);
+    assert!(overview["shares"].as_array().unwrap().is_empty());
+    assert_eq!(
+        overview["foreign"][0]["name"], "Public",
+        "a share written in smb.conf by hand"
+    );
+    assert!(overview["file"].as_str().unwrap().ends_with("shares.toml"));
 
     let create = request(
         "POST",
@@ -467,27 +470,36 @@ async fn a_share_is_created_listed_and_removed_through_the_api() {
     let (_, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
     let shares = overview["shares"].as_array().unwrap();
     let photos = shares.iter().find(|s| s["name"] == "Photos").unwrap();
-    assert_eq!(photos["managed"], true);
-    assert_eq!(photos["read_only"], true);
     assert_eq!(photos["path"], "/media/md0/Public");
-    assert_eq!(photos["valid_users"][0], "maman");
+    assert_eq!(photos["access"]["maman"], "r");
+    assert_eq!(photos["services"][0], "smb");
+    let written = std::fs::read_to_string(dir.path().join("shares.toml")).unwrap();
+    assert!(
+        written.contains("[share.Photos]") && written.contains("maman = \"r\""),
+        "{written}"
+    );
+    let samba = std::fs::read_to_string(crate::samba::testing::include_in(dir.path())).unwrap();
+    assert!(
+        samba.contains("valid users = maman") && samba.contains("read only = yes"),
+        "{samba}"
+    );
 
     let remove = request("DELETE", "/api/shares/Photos", Some(&cookie), None);
     let (status, _, _) = send(&app, remove).await;
     assert_eq!(status, StatusCode::OK);
     let (_, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
-    assert_eq!(overview["shares"].as_array().unwrap().len(), 1);
+    assert!(overview["shares"].as_array().unwrap().is_empty());
 
     let journal = state.journal.recent(50);
     assert!(
         journal
             .iter()
-            .any(|e| e.source == "samba" && e.message.contains("created"))
+            .any(|e| e.source == "shares" && e.message.contains("created"))
     );
     assert!(
         journal
             .iter()
-            .any(|e| e.source == "samba" && e.message.contains("removed"))
+            .any(|e| e.source == "shares" && e.message.contains("removed"))
     );
 }
 
@@ -560,7 +572,11 @@ async fn mistakes_get_the_right_status() {
     assert!(send(&app, post(unknown)).await.0.is_client_error());
 
     let not_ours = request("DELETE", "/api/shares/Public", Some(&cookie), None);
-    assert_eq!(send(&app, not_ours).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        send(&app, not_ours).await.0,
+        StatusCode::NOT_FOUND,
+        "a share of smb.conf is not one of ours"
+    );
     let missing = request("DELETE", "/api/shares/Nothing", Some(&cookie), None);
     assert_eq!(send(&app, missing).await.0, StatusCode::NOT_FOUND);
 }
@@ -580,12 +596,13 @@ async fn an_unprepared_samba_explains_what_to_do() {
         Some(photos_body("/media/md0/Public")),
     );
     let (status, _, body) = send(&app, create).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the share is kept for when Samba is ready"
+    );
     assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .contains("feroxd samba enable"),
+        body["warning"].as_str().unwrap().contains("not prepared"),
         "{body}"
     );
 }
@@ -597,13 +614,8 @@ async fn a_machine_without_samba_still_answers() {
     let (status, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(overview["status"]["installed"], false);
-    assert!(overview["shares"].is_null());
-    assert!(
-        overview["error"]
-            .as_str()
-            .unwrap()
-            .contains("not installed")
-    );
+    assert!(overview["shares"].as_array().unwrap().is_empty());
+    assert!(overview["error"].is_null());
 }
 
 // ------------------------------------------------------------------------------------------ the interface
@@ -867,6 +879,7 @@ fn accounts_app_with_policy(policy: auth::PasswordPolicy) -> (Router, Shared, te
         inner.samba_files = (main_in(dir.path()), include_in(dir.path()));
         inner.account_files = (passwd(dir.path()), group(dir.path()));
         inner.webusers = crate::webusers::WebUsers::new(dir.path().join("users.toml"));
+        inner.shares = crate::shares::ShareFile::new(dir.path().join("shares.toml"));
         inner.policy = policy;
     }
     samba_of(&state).enable(false).unwrap();
@@ -886,9 +899,9 @@ async fn the_account_endpoints_need_a_session() {
         ("DELETE", "/api/users/anna"),
         ("POST", "/api/groups"),
         ("PUT", "/api/groups/family/members/anna"),
-        ("PATCH", "/api/shares/Photos"),
+        ("PUT", "/api/shares/Photos"),
     ] {
-        let body = (method == "POST" || method == "PATCH").then(|| serde_json::json!({}));
+        let body = (method == "POST" || method == "PUT").then(|| serde_json::json!({}));
         let (status, _, _) = send(&app, request(method, uri, None, body)).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {uri}");
     }
@@ -1075,13 +1088,10 @@ async fn who_can_use_a_share_can_be_changed_and_blocks_the_removal_of_its_users(
         StatusCode::OK
     );
 
-    let patch = request(
-        "PATCH",
-        "/api/shares/Photos",
-        Some(&cookie),
-        Some(serde_json::json!({ "valid_users": ["anna"], "read_only": false })),
-    );
-    let (status, _, body) = send(&app, patch).await;
+    let mut changed = photos_body("/media/md0/Public");
+    changed["access"] = serde_json::json!({ "anna": "rw" });
+    let put = request("PUT", "/api/shares/Photos", Some(&cookie), Some(changed));
+    let (status, _, body) = send(&app, put).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, _, overview) = send(&app, get("/api/samba", Some(&cookie))).await;
     let photos = overview["shares"]
@@ -1091,8 +1101,8 @@ async fn who_can_use_a_share_can_be_changed_and_blocks_the_removal_of_its_users(
         .find(|s| s["name"] == "Photos")
         .unwrap()
         .clone();
-    assert_eq!(photos["valid_users"][0], "anna");
-    assert_eq!(photos["read_only"], false);
+    assert_eq!(photos["access"]["anna"], "rw");
+    assert!(photos["access"].get("maman").is_none());
 
     let (status, _, body) = send(
         &app,
@@ -1102,23 +1112,17 @@ async fn who_can_use_a_share_can_be_changed_and_blocks_the_removal_of_its_users(
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(body["error"].as_str().unwrap().contains("Photos"), "{body}");
 
-    let bad = request(
-        "PATCH",
-        "/api/shares/Photos",
-        Some(&cookie),
-        Some(serde_json::json!({ "valid_users": ["a b"] })),
-    );
+    let mut bad = photos_body("/media/md0/Public");
+    bad["access"] = serde_json::json!({ "a b": "r" });
+    let bad = request("PUT", "/api/shares/Photos", Some(&cookie), Some(bad));
     assert_eq!(send(&app, bad).await.0, StatusCode::BAD_REQUEST);
-    let other = request(
-        "PATCH",
-        "/api/shares/Public",
-        Some(&cookie),
-        Some(serde_json::json!({ "read_only": true })),
-    );
+    let mut other = photos_body("/media/md0/Public");
+    other["name"] = "Public".into();
+    let other = request("PUT", "/api/shares/Public", Some(&cookie), Some(other));
     assert_eq!(
         send(&app, other).await.0,
-        StatusCode::CONFLICT,
-        "a share of smb.conf"
+        StatusCode::NOT_FOUND,
+        "a share of smb.conf is left alone"
     );
 }
 
@@ -1503,16 +1507,24 @@ async fn without_a_login_everybody_is_the_administrator() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_user_taken_out_of_the_file_by_another_program_is_logged_out() {
-    let (app, dir, _admin, anna) = app_with_anna().await;
+async fn a_user_taken_out_of_the_file_by_hand_is_logged_out_after_a_reload() {
+    let (app, state, dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    // the file is edited behind the back of the running service: nothing changes until it is told to reload
+    crate::webusers::WebUsers::new(dir.path().join("users.toml"))
+        .remove("anna")
+        .unwrap();
     assert_eq!(
         send(&app, get("/api/me", Some(&anna))).await.0,
         StatusCode::OK
     );
-    // the command line edits the file behind the back of the running service
-    crate::webusers::WebUsers::new(dir.path().join("users.toml"))
-        .remove("anna")
-        .unwrap();
+    state.reload();
     assert_eq!(
         send(&app, get("/api/me", Some(&anna))).await.0,
         StatusCode::UNAUTHORIZED

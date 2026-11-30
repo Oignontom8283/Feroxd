@@ -2,10 +2,8 @@
 
 use super::testing::{Fake, fake, group, passwd, samba_db};
 use super::*;
+use crate::samba::Samba;
 use crate::samba::testing::{include_in, main_in, samba_runner};
-use crate::samba::{NewShare, Samba};
-use feroxd_sys::guard::{Anchor, Guard};
-use feroxd_sys::mounts::parse_mountinfo;
 
 fn samba_of(f: &Fake) -> Samba<'_> {
     Samba::new(&f.runner, main_in(f.dir.path()), include_in(f.dir.path()))
@@ -312,16 +310,9 @@ fn a_user_or_a_group_named_by_a_share_cannot_be_removed() {
     acc.add_group("family", false).unwrap();
     acc.add_user("anna", PW, &[], false).unwrap();
 
-    let mounts = parse_mountinfo("22 1 9:0 / / rw - ext4 /dev/md0 rw\n").unwrap();
-    let place = Guard::new(&mounts, &[], &[Anchor::system("/", "the running system")])
-        .authorize_path(&mounts, "/srv/photos")
-        .unwrap();
-    let share = NewShare {
-        name: "Photos".to_owned(),
-        valid_users: vec!["anna".to_owned(), "@family".to_owned()],
-        ..NewShare::default()
-    };
-    samba.add_share(&place, &share, false).unwrap();
+    let file = crate::shares::ShareFile::new(f.dir.path().join("shares.toml"));
+    let acc = acc.with_shares(&file);
+    file.save(&[photos_for(&["anna", "@family"])]).unwrap();
 
     let e = acc.remove_user("anna", false).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Conflict);
@@ -330,7 +321,7 @@ fn a_user_or_a_group_named_by_a_share_cannot_be_removed() {
     assert_eq!(e.kind, ErrorKind::Conflict);
     assert!(e.message.contains("Photos"), "{e}");
 
-    samba.remove_share("Photos", false).unwrap();
+    file.save(&[]).unwrap();
     acc.remove_user("anna", false).unwrap();
     acc.remove_group("family", false).unwrap();
 }
@@ -493,16 +484,9 @@ fn access_cannot_be_taken_from_an_account_a_share_names() {
     let acc = accounts(&f, &samba);
     samba.enable(false).unwrap();
     acc.grant_access("maman", PW, false).unwrap();
-    let mounts = parse_mountinfo("22 1 9:0 / / rw - ext4 /dev/md0 rw\n").unwrap();
-    let place = Guard::new(&mounts, &[], &[Anchor::system("/", "the running system")])
-        .authorize_path(&mounts, "/srv/photos")
-        .unwrap();
-    let share = NewShare {
-        name: "Photos".to_owned(),
-        valid_users: vec!["maman".to_owned()],
-        ..NewShare::default()
-    };
-    samba.add_share(&place, &share, false).unwrap();
+    let file = crate::shares::ShareFile::new(f.dir.path().join("shares.toml"));
+    let acc = acc.with_shares(&file);
+    file.save(&[photos_for(&["maman"])]).unwrap();
     let e = acc.revoke_access("maman", false).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Conflict);
     assert!(e.message.contains("Photos"), "{e}");
@@ -597,4 +581,18 @@ fn only_the_permissions_that_change_must_be_held_by_who_changes_them() {
         acc.overview().unwrap().users[0].permissions,
         vec!["logs.view", "users.manage", "users.view"]
     );
+}
+
+fn photos_for(names: &[&str]) -> crate::shares::ShareDef {
+    crate::shares::ShareDef {
+        name: "Photos".to_owned(),
+        path: "/srv/photos".to_owned(),
+        description: String::new(),
+        services: vec!["smb".to_owned()],
+        guest: false,
+        access: names
+            .iter()
+            .map(|n| ((*n).to_owned(), crate::shares::Right::Write))
+            .collect(),
+    }
 }

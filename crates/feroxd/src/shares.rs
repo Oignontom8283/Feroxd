@@ -101,6 +101,7 @@ impl ShareDef {
     }
 
     /// What `user`, member of `groups`, may do here: the most of what their name, their groups and `*` give.
+    #[allow(dead_code, reason = "used by the file explorer")]
     #[must_use]
     pub fn right_of(&self, user: &str, groups: &[String]) -> Option<Right> {
         let mut keys = vec![user.to_owned(), EVERYONE.to_owned()];

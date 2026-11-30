@@ -6,6 +6,7 @@ mod api;
 mod auth;
 mod cli;
 mod config;
+mod daemon;
 mod fsutil;
 mod limits;
 mod machine;
