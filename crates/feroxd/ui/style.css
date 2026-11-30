@@ -152,9 +152,11 @@ h4 { margin: 8px 0 4px; }
 .menu { position: relative; }
 .menu ul { position: absolute; right: 0; top: 29px; min-width: 150px; margin: 0; padding: 2px; list-style: none; background: var(--panel); color: var(--ink); border: 1px solid var(--line); box-shadow: 0 2px 6px #0003; z-index: 20; }
 .menu li button { display: flex; align-items: center; gap: 6px; width: 100%; padding: 5px 10px; font: inherit; color: inherit; background: none; border: 0; cursor: pointer; text-align: left; }
-.menu li button:hover { background: var(--select); }
-.menu li button[aria-checked="true"] { font-weight: 700; }
+.menu li button:hover:not(:disabled) { background: var(--select); }
+.menu li button:disabled { opacity: 0.5; cursor: default; }
 .menu-noicon { display: inline-block; width: 16px; }
+.menu-check { text-align: center; }
+.menu-sep { height: 1px; margin: 4px 0; background: var(--line); }
 .menu ul { white-space: nowrap; }
 
 /* ---- navigation */
@@ -547,6 +549,7 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .fxd-cell { padding: 0 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fxd-cell.right { text-align: right; font-variant-numeric: tabular-nums; }
 .fxd-cell.name { display: flex; align-items: center; gap: 8px; color: var(--ink); }
+.fxd-row .ficon { width: var(--fxd-row-icon, 16px); height: var(--fxd-row-icon, 16px); }
 .fxd-name { overflow: hidden; text-overflow: ellipsis; }
 .ficon { width: 16px; height: 16px; flex: none; display: block; }
 .fxd-band { position: absolute; top: 0; left: 0; z-index: 1; background: color-mix(in srgb, var(--accent) 18%, transparent); border: 1px solid var(--accent); pointer-events: none; will-change: transform, width, height; }

@@ -57,7 +57,26 @@ pub struct ExplorerPrefs {
     /// The view of "This NAS", the list of the shares.
     #[serde(default = "default_drives_view")]
     pub drives_view: String,
+    /// The folders with a view or an order of their own, the one changed last at the end.
+    #[serde(default)]
+    pub folders: Vec<FolderView>,
 }
+
+/// A folder with a view or an order of its own: its place is the share, then the path in it (`Docs/Factures`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderView {
+    pub place: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<bool>,
+}
+
+/// How many folders may keep a view of their own (the explorer forgets the oldest beyond).
+pub const FOLDER_VIEWS_LIMIT: usize = 500;
 
 fn default_drives_view() -> String {
     "tiles".to_owned()
@@ -115,6 +134,26 @@ impl ExplorerPrefs {
                     "the column {:?} must be 40 to 2000 pixels wide",
                     c.id
                 ));
+            }
+        }
+        if self.folders.len() > FOLDER_VIEWS_LIMIT {
+            return Err(format!(
+                "at most {FOLDER_VIEWS_LIMIT} folders keep a view of their own"
+            ));
+        }
+        for f in &self.folders {
+            if f.place.is_empty() || f.place.len() > 4096 {
+                return Err("the place of a folder is empty or too long".to_owned());
+            }
+            if let Some(v) = &f.view
+                && !EXPLORER_VIEWS.contains(&v.as_str())
+            {
+                return Err(format!("{v:?} is not a view of the explorer"));
+            }
+            if let Some(c) = &f.sort
+                && !EXPLORER_COLUMNS.contains(&c.as_str())
+            {
+                return Err(format!("{c:?} is not a column of the explorer"));
             }
         }
         Ok(())
@@ -438,6 +477,29 @@ impl WebUsers {
                 columns.push(column);
             }
             t["columns"] = value(columns);
+            if !p.folders.is_empty() {
+                // one folder a line
+                let mut folders = Array::new();
+                for f in &p.folders {
+                    let mut one = InlineTable::new();
+                    one.insert("place", f.place.as_str().into());
+                    if let Some(v) = &f.view {
+                        one.insert("view", v.as_str().into());
+                    }
+                    if let Some(c) = &f.sort {
+                        one.insert("sort", c.as_str().into());
+                    }
+                    if let Some(d) = f.desc {
+                        one.insert("desc", d.into());
+                    }
+                    let mut one = toml_edit::Value::InlineTable(one);
+                    one.decor_mut().set_prefix("\n  ");
+                    folders.push_formatted(one);
+                }
+                folders.set_trailing("\n");
+                folders.set_trailing_comma(true);
+                t["folders"] = value(folders);
+            }
             person["explorer"] = Item::Table(t);
             Ok(())
         })
@@ -698,6 +760,20 @@ mod tests {
             compact: false,
             preview: true,
             drives_view: "details".to_owned(),
+            folders: vec![
+                FolderView {
+                    place: "Photos/Vacances 2025".to_owned(),
+                    view: Some("icons-large".to_owned()),
+                    sort: None,
+                    desc: None,
+                },
+                FolderView {
+                    place: "Docs".to_owned(),
+                    view: None,
+                    sort: Some("modified".to_owned()),
+                    desc: Some(true),
+                },
+            ],
         };
         s.set_home_widgets("anna", &["uptime".to_owned()]).unwrap();
         s.set_explorer_prefs("anna", &p).unwrap();
@@ -709,6 +785,16 @@ mod tests {
         );
         let text = std::fs::read_to_string(dir_file(&s)).unwrap();
         assert!(text.contains("[prefs.anna.explorer]"), "{text}");
+        assert!(
+            text.contains("\n  { place = \"Docs\", sort = \"modified\", desc = true },\n"),
+            "{text}"
+        );
+        let mut bad = p.clone();
+        bad.folders[0].view = Some("huge".to_owned());
+        assert!(
+            s.set_explorer_prefs("anna", &bad).is_err(),
+            "a view of a folder"
+        );
         let mut bad = p.clone();
         bad.columns[1].id = "name".to_owned();
         assert!(

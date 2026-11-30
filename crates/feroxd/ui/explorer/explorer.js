@@ -17,7 +17,7 @@ import { openMenu } from "../contextmenu.js";
 import { whoAmI, can } from "../perm.js";
 import { loadIcons, fileIcon } from "../icons.js";
 import { fileView } from "./view.js";
-import { COLUMNS, BIN_COLUMNS, SEARCH_COLUMNS, DRIVE_COLUMNS, normalizePrefs, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName, parseTypedPath, displayPath, archiveStem, archiveBase } from "./model.js";
+import { COLUMNS, BIN_COLUMNS, SEARCH_COLUMNS, DRIVE_COLUMNS, normalizePrefs, placeOf, folderOwn, withFolder, mostlyPictures, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName, parseTypedPath, displayPath, archiveStem, archiveBase } from "./model.js";
 import { upload, onFinished, track } from "./transfers.js";
 import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, previewPane, IMAGE } from "./viewers.js";
 import { focusShare } from "../pages/shares.js";
@@ -60,6 +60,12 @@ export async function loadPlace(where) {
   } catch (e) {
     return { shares, where, listing: null, error: e.message };
   }
+}
+
+/** Whether the server can make a small picture of a file. */
+function thumbable(entry) {
+  const kind = kindOf(entry);
+  return kind === "image" || kind === "pdf";
 }
 
 function savePrefs() {
@@ -244,11 +250,19 @@ export function explorerView(data, ctx) {
   let filter = "";
   const shareInfo = atRoot ? {} : data.shares.find((x) => x.name === share) || {};
 
+  // a view and an order of its own, else the ones of every folder (large icons for a folder of pictures)
+  const place = atRoot || inBin ? null : placeOf(share, path);
+  const own = () => (place ? folderOwn(prefs, place) : {});
+  const pictures = Boolean(place) && mostlyPictures(all.filter((e) => prefs.hidden || !e.name.startsWith(".")), (e) => Boolean(thumbable(e)));
+  const usualView = () => (pictures ? "icons-large" : prefs.view);
+  const sortKey = () => own().sort ?? prefs.sort;
+  const sortDesc = () => own().desc ?? prefs.desc;
+
   const visible = () => {
     let list = all.filter((e) => prefs.hidden || !e.name.startsWith("."));
     if (pick && !atRoot) list = list.filter((e) => e.kind === "dir");
     if (filter) list = list.filter((e) => e.name.toLowerCase().includes(filter.toLowerCase()));
-    return atRoot ? list : sortEntries(list, prefs.sort, prefs.desc, typeText);
+    return atRoot ? list : sortEntries(list, sortKey(), sortDesc(), typeText);
   };
 
   const cellText = (e, id) => {
@@ -286,7 +300,7 @@ export function explorerView(data, ctx) {
     return [typeText(e), e.kind === "file" ? fmt.size(e.size) : ""];
   };
 
-  const currentView = () => (atRoot ? prefs.drives_view : prefs.view);
+  const currentView = () => (atRoot ? prefs.drives_view : own().view ?? usualView());
 
   // ----- the status bar
   const countEl = h("span", {});
@@ -299,7 +313,7 @@ export function explorerView(data, ctx) {
       [atRoot ? "tiles" : "icons-large", "image", atRoot ? "files.view_tiles" : "files.view_large"],
     ].map(([id, iconName, label]) => {
       const b = h("button", { type: "button", class: `btn fx-btn icon-only${currentView() === id ? " on" : ""}`, title: t(label), "aria-label": t(label), "aria-pressed": String(currentView() === id) }, icon(iconName));
-      b.addEventListener("click", () => setView(id));
+      b.addEventListener("click", () => setView(id, true));
       return b;
     }),
   );
@@ -704,13 +718,20 @@ export function explorerView(data, ctx) {
               ctx.reload();
             },
           },
+          ...(place
+            ? [
+                { separator: true },
+                { label: t("files.view_reset"), disabled: !Object.keys(own()).length, onClick: resetFolder },
+                { label: t("files.view_apply_all"), onClick: applyEverywhere },
+              ]
+            : []),
         ]),
   ];
   const sortItems = () => [
-    ...prefs.columns.map((c) => ({ label: t(`files.col.${c.id}`), checked: prefs.sort === c.id, onClick: () => setPref({ sort: c.id }) })),
+    ...prefs.columns.map((c) => ({ label: t(`files.col.${c.id}`), checked: sortKey() === c.id, onClick: () => setSort({ sort: c.id }) })),
     { separator: true },
-    { label: t("files.ascending"), checked: !prefs.desc, onClick: () => setPref({ desc: false }) },
-    { label: t("files.descending"), checked: prefs.desc, onClick: () => setPref({ desc: true }) },
+    { label: t("files.ascending"), checked: !sortDesc(), onClick: () => setSort({ desc: false }) },
+    { label: t("files.descending"), checked: sortDesc(), onClick: () => setSort({ desc: true }) },
   ];
 
   function driveMenu(d) {
@@ -826,10 +847,45 @@ export function explorerView(data, ctx) {
     ctx.reload();
   }
 
-  function setView(id) {
-    if (currentView() === id) return;
-    setPref(atRoot ? { drives_view: id } : { view: id });
-    remount(results ? results.entries : visible());
+  /**
+   * The view of this folder (the menu above), or the one of every folder that has none of its own (the buttons at
+   * the bottom: this folder follows, unless it is a folder of pictures, which keeps the view chosen there).
+   */
+  function setView(id, everywhere = false) {
+    const was = currentView();
+    if (atRoot) setPref({ drives_view: id });
+    else if (everywhere) {
+      prefs = normalizePrefs({ ...prefs, view: id, folders: withFolder(prefs.folders, place, { view: pictures && id !== "icons-large" ? id : null }) });
+      savePrefs();
+    } else setFolder({ view: id === usualView() ? null : id });
+    if (currentView() !== was) remount(results ? results.entries : visible());
+    else drawCommands();
+  }
+
+  /** The order of this folder; the same as every folder's is not kept. */
+  function setSort(change) {
+    const sort = change.sort ?? sortKey();
+    const desc = change.desc ?? (change.sort ? false : sortDesc());
+    setFolder({ sort: sort === prefs.sort ? null : sort, desc: desc === prefs.desc ? null : desc });
+    ctx.reload();
+  }
+
+  function setFolder(change) {
+    if (!place) return;
+    prefs = normalizePrefs({ ...prefs, folders: withFolder(prefs.folders, place, change) });
+    savePrefs();
+  }
+
+  function resetFolder() {
+    setFolder({ view: null, sort: null, desc: null });
+    ctx.reload();
+  }
+
+  /** Makes the view and the order of this folder the ones of every folder, and forgets what folders had of their own. */
+  function applyEverywhere() {
+    prefs = normalizePrefs({ ...prefs, view: currentView(), sort: sortKey(), desc: sortDesc(), folders: [] });
+    savePrefs();
+    ctx.reload();
   }
 
   function setPref(change) {
@@ -846,12 +902,12 @@ export function explorerView(data, ctx) {
   const makeView = (entries) =>
     fileView({
       mode: inBin || results ? "details" : currentView(),
-      thumb: (e) => (kindOf(e) === "image" || kindOf(e) === "pdf" ? `/api/files/${encodeURIComponent(share)}/thumb?path=${encodeURIComponent(pathOf(e))}&v=${e.modified}-${e.size}` : null),
+      thumb: (e) => (thumbable(e) ? `/api/files/${encodeURIComponent(share)}/thumb?path=${encodeURIComponent(pathOf(e))}&v=${e.modified}-${e.size}` : null),
       tileLines,
       entries,
       columns: atRoot ? DRIVE_COLUMNS : inBin ? BIN_COLUMNS : results ? SEARCH_COLUMNS : prefs.columns,
-      sort: atRoot ? null : prefs.sort,
-      desc: prefs.desc,
+      sort: atRoot ? null : sortKey(),
+      desc: sortDesc(),
       compact: prefs.compact,
       cellText: (e, id) => (atRoot && id === "type" ? h("span", { class: "fxd-drivecell" }, typeText(e), driveBar(e)) : cellText(e, id)),
       cellTitle: (e) => (e.kind === "share" && e.description ? `${e.name}\n${e.description}` : e.name),
@@ -863,8 +919,7 @@ export function explorerView(data, ctx) {
       onSelect: updateStatus,
       onSort: (id) => {
         if (atRoot || inBin || results) return;
-        setPref(prefs.sort === id ? { desc: !prefs.desc } : { sort: id, desc: false });
-        ctx.reload();
+        setSort(sortKey() === id ? { desc: !sortDesc() } : { sort: id });
       },
       onColumns: (columns) => (atRoot || inBin || results ? null : setPref({ columns })),
       onColumnMenu: (ev) => (atRoot || inBin || results ? null : columnMenu(ev)),

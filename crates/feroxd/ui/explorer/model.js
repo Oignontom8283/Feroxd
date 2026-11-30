@@ -54,10 +54,70 @@ export function normalizePrefs(raw) {
     desc: p.desc === true,
     hidden: p.hidden === true,
     extensions: p.extensions !== false,
-    compact: p.compact === true,
+    compact: p.compact !== false,
     preview: p.preview === true,
     drives_view: VIEWS.includes(p.drives_view) ? p.drives_view : "tiles",
+    folders: normalizeFolders(p.folders, known),
   };
+}
+
+/** How many folders keep a view or an order of their own; past it, the one changed longest ago is forgotten. */
+export const FOLDER_LIMIT = 500;
+
+function normalizeFolders(raw, known) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  const out = [];
+  // the most recent last: read from the end so that the last of two copies wins
+  for (const f of [...raw].reverse()) {
+    if (!f || typeof f.place !== "string" || !f.place || seen.has(f.place)) continue;
+    const kept = { place: f.place };
+    if (VIEWS.includes(f.view)) kept.view = f.view;
+    if (known.has(f.sort)) kept.sort = f.sort;
+    if (typeof f.desc === "boolean") kept.desc = f.desc;
+    if (Object.keys(kept).length === 1) continue;
+    seen.add(f.place);
+    out.unshift(kept);
+  }
+  return out.slice(-FOLDER_LIMIT);
+}
+
+/** The place of a folder in the settings: "Docs" for the top of a share, "Docs/Factures" below. */
+export function placeOf(share, path = "") {
+  return path ? `${share}/${path}` : share;
+}
+
+/** What a folder has of its own: {view?, sort?, desc?}. */
+export function folderOwn(prefs, place) {
+  const f = prefs.folders.find((x) => x.place === place);
+  if (!f) return {};
+  const { place: _, ...own } = f;
+  return own;
+}
+
+/**
+ * The folders after a change of one of them: `change` sets fields, `null` takes one away; the folder moves to the end
+ * (the most recent), and leaves the list when nothing of its own is left.
+ */
+export function withFolder(folders, place, change) {
+  const own = { ...(folders.find((x) => x.place === place) || {}) };
+  for (const [k, v] of Object.entries(change)) {
+    if (v === null || v === undefined) delete own[k];
+    else own[k] = v;
+  }
+  delete own.place;
+  const rest = folders.filter((x) => x.place !== place);
+  if (!Object.keys(own).length) return rest;
+  return [...rest, { place, ...own }].slice(-FOLDER_LIMIT);
+}
+
+/**
+ * Whether a folder is mostly pictures (it then opens with large icons when it has no view of its own, as Windows
+ * does with its folders of pictures): at least three, and two out of three of what it holds.
+ */
+export function mostlyPictures(entries, isPicture) {
+  const pictures = entries.filter(isPicture).length;
+  return pictures >= 3 && pictures * 3 >= entries.length * 2;
 }
 
 function clamp(v, lo, hi) {
