@@ -263,6 +263,86 @@ struct LogFile {
     path: PathBuf,
 }
 
+/// The most bytes an export holds: a small machine builds it in memory.
+const EXPORT_LIMIT: u64 = 32 * 1024 * 1024;
+
+impl Journal {
+    /// The folder of the journal files, if the journal is written to disk.
+    #[must_use]
+    pub fn dir(&self) -> Option<PathBuf> {
+        self.lock().dir.clone()
+    }
+
+    /// The text of the journal files, oldest first: every line when `last` is `None`, otherwise the last `last` lines.
+    /// At most 32 MiB are given (the newest), and a first line says when older lines were left out. Without files
+    /// (the journal is in memory only), the lines kept in memory.
+    ///
+    /// # Errors
+    /// If the folder of the journal cannot be read.
+    pub fn export(&self, last: Option<u32>) -> io::Result<String> {
+        let last = last.map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        let Some(dir) = self.dir() else {
+            let lines: Vec<String> = self
+                .recent(RING_CAPACITY)
+                .iter()
+                .map(Entry::to_line)
+                .collect();
+            let skip = last.map_or(0, |n| lines.len().saturating_sub(n));
+            return Ok(lines[skip..].concat());
+        };
+        let files = list_files(&dir)?;
+        // newest files first, until the lines asked for or the limit are reached
+        let mut parts: Vec<String> = Vec::new();
+        let mut bytes: u64 = 0;
+        let mut lines = 0usize;
+        let mut cut = false;
+        for file in files.iter().rev() {
+            let text = fs::read_to_string(&file.path).unwrap_or_default();
+            let mut keep: Vec<&str> = text.lines().collect();
+            if let Some(n) = last {
+                let room = n.saturating_sub(lines);
+                if keep.len() > room {
+                    keep = keep.split_off(keep.len() - room);
+                }
+            }
+            let size: u64 = keep.iter().map(|l| l.len() as u64 + 1).sum();
+            if bytes + size > EXPORT_LIMIT {
+                let mut kept = Vec::new();
+                let mut room = EXPORT_LIMIT.saturating_sub(bytes);
+                for line in keep.iter().rev() {
+                    let len = line.len() as u64 + 1;
+                    if len > room {
+                        break;
+                    }
+                    room -= len;
+                    kept.push(*line);
+                }
+                kept.reverse();
+                parts.push(kept.iter().map(|l| format!("{l}\n")).collect());
+                cut = true;
+                break;
+            }
+            bytes += size;
+            lines += keep.len();
+            parts.push(keep.iter().map(|l| format!("{l}\n")).collect());
+            if last.is_some_and(|n| lines >= n) {
+                break;
+            }
+        }
+        parts.reverse();
+        let mut out = String::new();
+        if cut {
+            out.push_str(
+                "# older lines were left out: the export is limited to 32 MiB; the files are in ",
+            );
+            out.push_str(&dir.display().to_string());
+            out.push('\n');
+        }
+        out.push_str(&parts.concat());
+        Ok(out)
+    }
+}
+
 fn list_files(dir: &Path) -> io::Result<Vec<LogFile>> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -324,6 +404,36 @@ fn prune_dir(dir: &Path, retention: Retention, today: i64) -> io::Result<usize> 
         }
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn the_files_are_given_oldest_first_and_the_last_lines_can_be_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("feroxd-2026-11-01.log"), "a1\na2\n").unwrap();
+        fs::write(dir.path().join("feroxd-2026-11-02.log"), "b1\nb2\nb3\n").unwrap();
+        fs::write(dir.path().join("other.txt"), "not a journal\n").unwrap();
+        let journal = Journal::open(
+            dir.path(),
+            Retention {
+                max_age_days: 0,
+                max_total_bytes: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(journal.export(None).unwrap(), "a1\na2\nb1\nb2\nb3\n");
+        assert_eq!(journal.export(Some(4)).unwrap(), "a2\nb1\nb2\nb3\n");
+        assert_eq!(journal.export(Some(2)).unwrap(), "b2\nb3\n");
+        assert_eq!(journal.dir().unwrap(), dir.path());
+        let memory = Journal::memory_only();
+        memory.info("t", "one");
+        memory.info("t", "two");
+        assert!(memory.export(Some(1)).unwrap().ends_with("t two\n"));
+    }
 }
 
 #[cfg(test)]

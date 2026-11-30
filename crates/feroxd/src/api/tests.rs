@@ -880,7 +880,7 @@ fn accounts_app_with_policy(policy: auth::PasswordPolicy) -> (Router, Shared, te
         inner.account_files = (passwd(dir.path()), group(dir.path()));
         inner.webusers = crate::webusers::WebUsers::new(dir.path().join("users.toml"));
         inner.shares = crate::shares::ShareFile::new(dir.path().join("shares.toml"));
-        inner.policy = policy;
+        inner.set_policy(policy);
     }
     samba_of(&state).enable(false).unwrap();
     (router(state.clone()), state, dir)
@@ -1235,7 +1235,7 @@ async fn give(app: &Router, admin: &str, user: &str, list: &[&str]) -> StatusCod
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_new_user_can_log_in_and_may_do_nothing() {
+async fn a_new_user_can_log_in_and_sees_only_their_shares() {
     let (app, _dir, _admin, anna) = app_with_anna().await;
     let (status, _, me) = send(&app, get("/api/me", Some(&anna))).await;
     assert_eq!(status, StatusCode::OK);
@@ -1243,7 +1243,11 @@ async fn a_new_user_can_log_in_and_may_do_nothing() {
         (me["user"].as_str(), me["admin"].as_bool()),
         (Some("anna"), Some(false))
     );
-    assert!(me["permissions"].as_array().unwrap().is_empty());
+    assert_eq!(
+        me["permissions"],
+        serde_json::json!(["files.browse", "shares.stats"]),
+        "the defaults"
+    );
     for uri in [
         "/api/summary",
         "/api/journal",
@@ -1371,7 +1375,18 @@ async fn nobody_can_give_what_they_do_not_have() {
         StatusCode::OK
     );
     assert_eq!(
-        give(&app, &admin, "anna", &["users.manage", "shares.view"]).await,
+        give(
+            &app,
+            &admin,
+            "anna",
+            &[
+                "users.manage",
+                "shares.view",
+                "files.browse",
+                "shares.stats"
+            ]
+        )
+        .await,
         StatusCode::OK
     );
 
@@ -1404,13 +1419,22 @@ async fn nobody_can_give_what_they_do_not_have() {
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        give(&app, &anna, "paul", &["shares.view"]).await,
+        give(
+            &app,
+            &anna,
+            "paul",
+            &["shares.view", "files.browse", "shares.stats"]
+        )
+        .await,
         StatusCode::OK,
         "what she has she can give"
     );
     let paul_cookie = cookie_of(&app, "paul", "paul password 1").await;
     let (_, _, me) = send(&app, get("/api/me", Some(&paul_cookie))).await;
-    assert_eq!(me["permissions"], serde_json::json!(["shares.view"]));
+    assert_eq!(
+        me["permissions"],
+        serde_json::json!(["files.browse", "shares.stats", "shares.view"])
+    );
     // the administrator can give anything, the star included
     assert_eq!(give(&app, &admin, "paul", &["*"]).await, StatusCode::OK);
 }
@@ -2264,4 +2288,73 @@ async fn adding_and_deleting_partitions_need_the_disk_permission() {
         serde_json::json!({ "confirm": "md1" }),
     );
     assert_eq!(send(&app, dissolve).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_administrator_is_turned_off_after_three_confirmations_and_only_the_file_brings_it_back()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, state, path) = state_with_config(dir.path());
+    std::fs::write(
+        &path,
+        format!(
+            "bind = \"0.0.0.0:8080\"\nhashed_password = \"{}\"\n",
+            crate::auth::hash_password(PASSWORD).unwrap()
+        ),
+    )
+    .unwrap();
+    let admin = logged_in(&app).await;
+    let remove = |n: u8| {
+        request(
+            "DELETE",
+            "/api/admin",
+            Some(&admin),
+            Some(serde_json::json!({ "confirmations": n })),
+        )
+    };
+    assert_eq!(
+        send(&app, remove(2)).await.0,
+        StatusCode::BAD_REQUEST,
+        "three are needed"
+    );
+    let (status, _, body) = send(&app, remove(3)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("admin_enabled = false")
+    );
+    assert_eq!(
+        send(&app, get("/api/me", Some(&admin))).await.0,
+        StatusCode::UNAUTHORIZED,
+        "logged out"
+    );
+    assert_eq!(
+        send(&app, login_request(PASSWORD)).await.0,
+        StatusCode::UNAUTHORIZED,
+        "the password no longer works"
+    );
+    // back on by hand, then a reload
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("admin_enabled = false", "admin_enabled = true");
+    std::fs::write(&path, text).unwrap();
+    state.reload();
+    assert_eq!(send(&app, login_request(PASSWORD)).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn only_who_holds_everything_can_remove_the_administrator() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    assert_eq!(
+        give(&app, &admin, "anna", &["users.manage"]).await,
+        StatusCode::OK
+    );
+    let remove = request(
+        "DELETE",
+        "/api/admin",
+        Some(&anna),
+        Some(serde_json::json!({ "confirmations": 3 })),
+    );
+    assert_eq!(send(&app, remove).await.0, StatusCode::FORBIDDEN);
 }

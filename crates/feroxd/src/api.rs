@@ -43,10 +43,12 @@ pub struct AppState {
     pub sessions: Sessions,
     /// Limit on password guessing.
     pub limiter: LoginLimiter,
-    /// How many characters a password has.
-    pub policy: auth::PasswordPolicy,
+    /// How many characters a password has (it can change on reload).
+    policy: RwLock<auth::PasswordPolicy>,
     /// How logins are checked (the password can be changed while running).
     credentials: RwLock<Credentials>,
+    /// The account `admin` of the configuration file can log in.
+    admin_enabled: RwLock<bool>,
     /// What the configuration says, and where the file is.
     pub settings: Settings,
     config_path: PathBuf,
@@ -100,6 +102,11 @@ impl AppState {
         match crate::config::Config::load(&self.config_path) {
             Ok(config) => match config.credentials() {
                 Ok(c) => {
+                    self.set_admin_enabled(config.admin_enabled);
+                    self.set_policy(config.password_policy());
+                    if !config.admin_enabled {
+                        self.sessions.revoke_user(ADMIN);
+                    }
                     *self
                         .credentials
                         .write()
@@ -142,6 +149,40 @@ impl AppState {
         said
     }
 
+    /// How many characters a password has now.
+    #[must_use]
+    pub fn policy(&self) -> auth::PasswordPolicy {
+        *self
+            .policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets the length of passwords.
+    pub fn set_policy(&self, policy: auth::PasswordPolicy) {
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Can the account `admin` of the configuration file log in?
+    #[must_use]
+    pub fn admin_enabled(&self) -> bool {
+        *self
+            .admin_enabled
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lets the account `admin` log in or not (from the configuration file).
+    pub fn set_admin_enabled(&self, enabled: bool) {
+        *self
+            .admin_enabled
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = enabled;
+    }
+
     /// What a user may do: everything for the administrator, what the file of the users says for the others.
     #[must_use]
     pub fn permissions_of(&self, user: &str) -> Vec<String> {
@@ -178,8 +219,9 @@ impl AppState {
                 auth::DEFAULT_FAILURES_TOTAL,
                 Duration::from_secs(60),
             ),
-            policy: auth::PasswordPolicy::default(),
+            policy: RwLock::new(auth::PasswordPolicy::default()),
             credentials: RwLock::new(credentials),
+            admin_enabled: RwLock::new(true),
             settings,
             webusers: WebUsers::new(WebUsers::beside(&config_path)),
             shares: crate::shares::ShareFile::new(crate::shares::ShareFile::beside(&config_path)),
@@ -210,7 +252,15 @@ impl AppState {
 /// The router with all routes.
 pub fn router(state: Shared) -> Router {
     // what a request may weigh: small, unless the configuration allows very long passwords
-    let limit = usize::try_from(state.policy.request_bytes().max(4096)).unwrap_or(4096);
+    // what a request may weigh: enough for the longest password a configuration can allow
+    let limit = usize::try_from(
+        auth::PasswordPolicy {
+            min: 1,
+            max: u16::MAX,
+        }
+        .request_bytes(),
+    )
+    .unwrap_or(4096);
     Router::new()
         .route("/api/health", get(health))
         .route(
@@ -232,6 +282,8 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
+        .route("/api/journal/info", get(journal_info))
+        .route("/api/journal/export", get(journal_export))
         .route("/api/metrics", get(metrics))
         .route(
             "/api/disks/{name}/partition",
@@ -272,11 +324,23 @@ pub fn router(state: Shared) -> Router {
         .route("/api/updates", get(updates_status))
         .route("/api/updates/run", post(updates_run))
         .route("/api/power", get(power_abilities).post(power_do))
+        .route("/api/services", get(services_list))
+        .route("/api/me/shares", get(my_shares))
+        .route("/api/services/{id}/{action}", post(service_act))
         .route("/api/tasks", get(tasks))
-        .route("/api/settings", get(settings))
+        .route(
+            "/api/settings",
+            get(settings)
+                .put(settings_change)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
         .route("/api/shares/{name}/prepare", post(share_prepare))
+        .route(
+            "/api/admin",
+            delete(admin_remove).layer(DefaultBodyLimit::max(limit)),
+        )
         .route(
             "/api/shares",
             post(share_add).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -475,7 +539,10 @@ impl FromRequestParts<Shared> for Authed {
             cookie_value(&parts.headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
         match state.sessions.user_of(&token) {
             // a user taken out of the file (by the command line, say) is logged out at their next request
-            Some(user) if user != ADMIN && !matches!(state.webusers.get(&user), Ok(Some(_))) => {
+            Some(user)
+                if (user == ADMIN && !state.admin_enabled())
+                    || (user != ADMIN && !matches!(state.webusers.get(&user), Ok(Some(_)))) =>
+            {
                 state.sessions.revoke(&token);
                 Err(ApiError::unauthorized())
             }
@@ -540,8 +607,8 @@ async fn login(
     };
     let hash: Option<String> = if username == ADMIN {
         match state.credentials() {
-            Credentials::Password(hash) => Some(hash),
-            Credentials::Open => None,
+            Credentials::Password(hash) if state.admin_enabled() => Some(hash),
+            _ => None,
         }
     } else {
         state
@@ -618,8 +685,8 @@ async fn me(State(state): State<Shared>, who: Authed) -> Json<Me> {
     Json(Me {
         permissions: who.permissions(&state),
         admin: who.user == ADMIN,
-        password_min_length: state.policy.min,
-        password_max_length: state.policy.max,
+        password_min_length: state.policy().min,
+        password_max_length: state.policy().max,
         hostname: state
             .source
             .read("/proc/sys/kernel/hostname")
@@ -680,8 +747,24 @@ async fn home_put(
     }))
 }
 
-async fn permission_catalog(_who: Authed) -> Json<&'static [permissions::Permission]> {
-    Json(permissions::CATALOG)
+#[derive(Serialize)]
+struct PermissionView {
+    #[serde(flatten)]
+    permission: permissions::Permission,
+    /// Ticked for a new user.
+    default: bool,
+}
+
+async fn permission_catalog(_who: Authed) -> Json<Vec<PermissionView>> {
+    Json(
+        permissions::CATALOG
+            .iter()
+            .map(|p| PermissionView {
+                permission: *p,
+                default: permissions::DEFAULTS.contains(&p.id),
+            })
+            .collect(),
+    )
 }
 
 async fn summary(State(state): State<Shared>, who: Authed) -> Result<Json<Summary>, ApiError> {
@@ -752,6 +835,142 @@ async fn updates_status(
         ))
     })
     .await
+}
+
+#[derive(Serialize)]
+struct MyShare {
+    name: String,
+    path: String,
+    description: String,
+    /// `r` or `rw`.
+    right: crate::shares::Right,
+    services: Vec<String>,
+    /// How full the file system of the folder is (`null` when it cannot be read).
+    total_bytes: Option<u64>,
+    used_bytes: Option<u64>,
+    available_bytes: Option<u64>,
+}
+
+/// The shares the person logged in may open, with what they may do there, as `shares.toml` says. Whoever holds every
+/// permission sees every share.
+pub(crate) fn shares_of_user(
+    state: &AppState,
+    user: &str,
+) -> Vec<(crate::shares::ShareDef, crate::shares::Right)> {
+    let all = state.shares.all().unwrap_or_default();
+    if permissions::allows(&state.permissions_of(user), permissions::ALL) {
+        return all
+            .into_iter()
+            .map(|s| (s, crate::shares::Right::Write))
+            .collect();
+    }
+    let groups = std::fs::read_to_string(&state.account_files.1)
+        .map(|t| crate::shares::groups_of(&t, user))
+        .unwrap_or_default();
+    all.into_iter()
+        .filter_map(|s| s.right_of(user, &groups).map(|r| (s, r)))
+        .collect()
+}
+
+async fn my_shares(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<Vec<MyShare>>, ApiError> {
+    who.require_any(&state, &["shares.stats", "files.browse"])?;
+    blocking(move || {
+        Ok(Json(
+            shares_of_user(&state, &who.user)
+                .into_iter()
+                .map(|(s, right)| {
+                    let usage = state.source.usage(&s.path).ok();
+                    MyShare {
+                        total_bytes: usage.as_ref().map(|u| u.total_bytes),
+                        used_bytes: usage.as_ref().map(|u| u.used_bytes),
+                        available_bytes: usage.as_ref().map(|u| u.available_bytes),
+                        name: s.name,
+                        path: s.path,
+                        description: s.description,
+                        right,
+                        services: s.services,
+                    }
+                })
+                .collect(),
+        ))
+    })
+    .await
+}
+
+/// The services that serve shares, and their state.
+async fn services_list(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<Vec<crate::services::State>>, ApiError> {
+    who.require_any(&state, &["settings.view", "shares.view"])?;
+    blocking(move || Ok(Json(crate::services::states(state.runner.as_ref())))).await
+}
+
+/// Installs, starts, stops or removes a service, as a task. Once Samba is there, it is prepared and serves
+/// `shares.toml`.
+async fn service_act(
+    State(state): State<Shared>,
+    who: Authed,
+    Path((id, action)): Path<(String, String)>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    let service = crate::services::find(&id).ok_or_else(|| {
+        ApiError::new(StatusCode::NOT_FOUND, format!("there is no service {id:?}"))
+    })?;
+    let action: crate::services::Action =
+        serde_json::from_value(serde_json::Value::String(action.clone())).map_err(|_| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("{action:?} is not something a service can do"),
+            )
+        })?;
+    let task = state.tasks.start(&format!(
+        "{} – {}",
+        service.label,
+        format!("{action:?}").to_lowercase()
+    ));
+    let id = task.id().0;
+    state.journal.info(
+        "services",
+        &format!("{} {:?} asked by {}", service.label, action, who.user),
+    );
+    let shared = state.clone();
+    std::thread::spawn(move || {
+        let result =
+            crate::services::act(shared.runner.as_ref(), service, action, &|l| task.log(l));
+        match result {
+            Ok(()) => {
+                if service.id == "smb"
+                    && matches!(
+                        action,
+                        crate::services::Action::Install | crate::services::Action::Start
+                    )
+                {
+                    let samba = samba_of(&shared);
+                    match samba.enable(false) {
+                        Ok(a) => a.warning.iter().for_each(|w| task.log(w)),
+                        Err(e) => task.log(&e.message),
+                    }
+                    let check = folder_check(&shared);
+                    match crate::shares::Manager::new(&shared.shares, &samba, &check)
+                        .apply_file(false)
+                    {
+                        Ok(o) => o.warnings.iter().for_each(|w| task.log(w)),
+                        Err(e) => task.log(&e),
+                    }
+                }
+                task.succeed();
+            }
+            Err(e) => {
+                shared.journal.warn("services", &e);
+                task.fail(&e);
+            }
+        }
+    });
+    Ok(Json(Started { ok: true, task: id }))
 }
 
 /// What the power menu offers on this machine (empty without the permission).
@@ -854,6 +1073,60 @@ struct JournalQuery {
 }
 
 #[derive(Serialize)]
+struct JournalInfo {
+    /// Where the journal files are (`null`: the journal is kept in memory only).
+    dir: Option<String>,
+}
+
+async fn journal_info(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<JournalInfo>, ApiError> {
+    who.require(&state, "logs.view")?;
+    Ok(Json(JournalInfo {
+        dir: state.journal.dir().map(|d| d.display().to_string()),
+    }))
+}
+
+#[derive(Deserialize)]
+struct ExportQuery {
+    /// The last lines only; none means all of them.
+    lines: Option<u32>,
+}
+
+/// The journal files as one text file to save: every line, or the last ones.
+async fn journal_export(
+    State(state): State<Shared>,
+    who: Authed,
+    Query(q): Query<ExportQuery>,
+) -> Result<Response, ApiError> {
+    who.require(&state, "logs.view")?;
+    let text = blocking(move || {
+        state.journal.export(q.lines).map_err(|e| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cannot read the journal files: {e}"),
+            )
+        })
+    })
+    .await?;
+    let name = match q.lines {
+        Some(n) => format!("feroxd-logs-last-{n}.txt"),
+        None => "feroxd-logs.txt".to_owned(),
+    };
+    let mut response = text.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    Ok(response)
+}
+
+#[derive(Serialize)]
 struct JournalRow {
     time: String,
     level: &'static str,
@@ -935,11 +1208,71 @@ async fn settings(
     who: Authed,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     who.require(&state, "settings.view")?;
+    // what the file says now: it may differ from what runs until the next start
+    let in_file = crate::config::Config::load(&state.config_path)
+        .ok()
+        .map(|c| c.settings(&state.config_path));
+    let shown = in_file.as_ref().unwrap_or(&state.settings);
+    let running = serde_json::to_value(&state.settings).unwrap_or_default();
+    let now = serde_json::to_value(shown).unwrap_or_default();
+    let restart: Vec<&str> = crate::config::EDITABLE
+        .iter()
+        .filter(|(_, at_once)| !at_once)
+        .map(|(k, _)| *k)
+        .filter(|k| {
+            let pick = |v: &serde_json::Value| match k.split_once('.') {
+                Some((a, b)) => v.get(a).and_then(|x| x.get(b)).cloned(),
+                None => v.get(*k).cloned(),
+            };
+            pick(&running) != pick(&now)
+        })
+        .collect();
     let view = SettingsView {
         version: env!("CARGO_PKG_VERSION"),
-        settings: &state.settings,
+        settings: shown,
     };
-    Ok(Json(serde_json::to_value(view).unwrap_or_default()))
+    let mut out = serde_json::to_value(view).unwrap_or_default();
+    out["restart_needed"] = serde_json::json!(restart);
+    out["editable"] = serde_json::json!(
+        crate::config::EDITABLE
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>()
+    );
+    Ok(Json(out))
+}
+
+/// Changes settings of the configuration file; what applies at once is applied (a reload), the rest at the next start.
+async fn settings_change(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<serde_json::Map<String, serde_json::Value>>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    blocking(move || {
+        crate::config::store_settings(&state.config_path, &body)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let keys: Vec<&str> = body.keys().map(String::as_str).collect();
+        state.journal.info(
+            "settings",
+            &format!("{} changed by {}", keys.join(", "), who.user),
+        );
+        let said = state.reload();
+        let restart = keys.iter().any(|k| {
+            crate::config::EDITABLE
+                .iter()
+                .any(|(name, at_once)| name == k && !at_once)
+        });
+        let mut warnings = said;
+        if restart {
+            warnings.push("some changes take effect when Feroxd restarts".to_owned());
+        }
+        Ok(Json(Changed {
+            ok: true,
+            warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+        }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -975,7 +1308,7 @@ async fn change_own_password(
     }
     blocking(move || {
         state
-            .policy
+            .policy()
             .check(&body.password)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
         let current_hash = if who.user == ADMIN {
@@ -1025,7 +1358,7 @@ async fn change_own_password(
                 state.account_files.0.clone(),
                 state.account_files.1.clone(),
             )
-            .with_policy(state.policy)
+            .with_policy(state.policy())
             .with_shares(&state.shares);
             accounts
                 .change_own_password(&who.user, &body.password, false)
@@ -1786,6 +2119,53 @@ async fn share_remove(
     .await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminRemoval {
+    /// How many times the removal was confirmed: three are needed.
+    confirmations: u8,
+}
+
+/// Turns the account `admin` of the configuration file off. Only the file turns it back on.
+async fn admin_remove(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<AdminRemoval>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "*")?;
+    if state.credentials() == Credentials::Open {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "login is disabled (auth = \"none\"): there is no administrator to remove",
+        ));
+    }
+    if body.confirmations < 3 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "removing the administrator needs three confirmations",
+        ));
+    }
+    blocking(move || {
+        crate::config::store_admin_disabled(&state.config_path)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        state.set_admin_enabled(false);
+        state.sessions.revoke_user(ADMIN);
+        state.journal.warn(
+            "accounts",
+            &format!(
+                "the administrator was turned off by {} (admin_enabled = false in {})",
+                who.user,
+                state.config_path.display()
+            ),
+        );
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
+    })
+    .await
+}
+
 /// Prepares the folder of a share (see `shares::prepare_folder`), as a task, then serves it again with the group.
 async fn share_prepare(
     State(state): State<Shared>,
@@ -1906,7 +2286,7 @@ async fn account_change(
             state.account_files.0.clone(),
             state.account_files.1.clone(),
         )
-        .with_policy(state.policy)
+        .with_policy(state.policy())
         .with_shares(&state.shares);
         change(&accounts).map_err(|e| {
             state

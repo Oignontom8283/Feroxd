@@ -48,7 +48,8 @@ struct FileContent {
 }
 
 /// The widgets the home page can show, in the order of the default layout.
-pub const HOME_WIDGETS: [&str; 13] = [
+pub const HOME_WIDGETS: [&str; 14] = [
+    "my_shares",
     "uptime",
     "load",
     "cpu_graph",
@@ -65,7 +66,8 @@ pub const HOME_WIDGETS: [&str; 13] = [
 ];
 
 /// The widgets shown to somebody who never chose.
-pub const DEFAULT_HOME: [&str; 8] = [
+pub const DEFAULT_HOME: [&str; 9] = [
+    "my_shares",
     "uptime",
     "cpu_graph",
     "memory_graph",
@@ -81,12 +83,23 @@ pub const DEFAULT_HOME: [&str; 8] = [
 /// # Errors
 /// If a word is not a widget, or one is given twice.
 pub fn validate_widgets(list: &[String]) -> Result<(), String> {
+    let ids: Vec<&str> = list
+        .iter()
+        .map(|w| w.split_once(':').map_or(w.as_str(), |(id, _)| id))
+        .collect();
     for (i, w) in list.iter().enumerate() {
-        if !HOME_WIDGETS.contains(&w.as_str()) {
+        // a widget is its name, or its name and how many columns it takes: `cpu_graph:2`
+        let id = ids[i];
+        if !HOME_WIDGETS.contains(&id) {
             return Err(format!("{w:?} is not something the home page can show"));
         }
-        if list[..i].contains(w) {
-            return Err(format!("{w:?} is given twice"));
+        if let Some((_, width)) = w.split_once(':') {
+            if !["1", "2", "3"].contains(&width) {
+                return Err(format!("{w:?}: a widget is 1, 2 or 3 columns wide"));
+            }
+        }
+        if ids[..i].contains(&id) {
+            return Err(format!("{id:?} is given twice"));
         }
     }
     Ok(())
@@ -233,7 +246,12 @@ impl WebUsers {
                 .or_insert_with(|| {
                     let mut t = Table::new();
                     t["hashed_password"] = value("");
-                    t["permissions"] = value(Array::new());
+                    // a new login starts with the permissions ticked by default
+                    let mut defaults = Array::new();
+                    crate::permissions::DEFAULTS
+                        .iter()
+                        .for_each(|p| defaults.push(*p));
+                    t["permissions"] = value(defaults);
                     Item::Table(t)
                 })
                 .as_table_mut()
@@ -334,12 +352,16 @@ mod tests {
     }
 
     #[test]
-    fn a_new_login_has_no_permission() {
+    fn a_new_login_has_the_default_permissions() {
         let (_d, s) = store();
         s.set_password_hash("anna", "$argon2id$x").unwrap();
         let r = s.get("anna").unwrap().unwrap();
         assert_eq!(r.hashed_password, "$argon2id$x");
-        assert!(r.permissions.is_empty());
+        assert_eq!(r.permissions, crate::permissions::defaults());
+        // a new password does not give them back
+        s.set_permissions("anna", &[]).unwrap();
+        s.set_password_hash("anna", "$argon2id$y").unwrap();
+        assert!(s.get("anna").unwrap().unwrap().permissions.is_empty());
     }
 
     #[test]
@@ -500,6 +522,9 @@ mod tests {
     fn every_default_widget_exists() {
         assert!(validate_widgets(&DEFAULT_HOME.map(String::from)).is_ok());
         assert!(validate_widgets(&HOME_WIDGETS.map(String::from)).is_ok());
+        assert!(validate_widgets(&["cpu_graph:2".to_owned(), "raid:3".to_owned(), "uptime".to_owned()]).is_ok());
+        assert!(validate_widgets(&["cpu_graph:4".to_owned()]).is_err());
+        assert!(validate_widgets(&["cpu_graph:2".to_owned(), "cpu_graph".to_owned()]).is_err());
     }
 
     #[test]

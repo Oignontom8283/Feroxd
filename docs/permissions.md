@@ -12,7 +12,8 @@ A user can log in, see their account and change their password. Everything else 
 
 ## Permissions
 
-A new user has **no permission at all**. The administrator gives what each person needs, one permission at a time.
+A new user gets the permissions **ticked by default**: `shares.stats` and `files.browse`. They see the shares open to
+them and nothing of the machine. The window of the permissions marks them and has a button to go back to them.
 
 | Permission | What it allows |
 |---|---|
@@ -30,6 +31,9 @@ A new user has **no permission at all**. The administrator gives what each perso
 | `settings.view` | See the settings. |
 | `updates.view` | See the state of the automatic updates. |
 | `updates.manage` | Run an update now. Includes `updates.view`. |
+| `settings.manage` | Change the settings of the configuration file from the interface. Includes `settings.view`. |
+| `shares.stats` | See how full the shares open to oneself are (home page). Ticked by default. |
+| `files.browse` | Open the shares open to oneself in the file explorer of the interface. Ticked by default. |
 | `system.power` | Turn the machine off, restart it, or put it to sleep (the power menu of the top bar). |
 
 `shares.*` stands for every permission of a group, and `*` for all of them.

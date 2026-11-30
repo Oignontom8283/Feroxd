@@ -101,7 +101,6 @@ impl ShareDef {
     }
 
     /// What `user`, member of `groups`, may do here: the most of what their name, their groups and `*` give.
-    #[allow(dead_code, reason = "used by the file explorer")]
     #[must_use]
     pub fn right_of(&self, user: &str, groups: &[String]) -> Option<Right> {
         let mut keys = vec![user.to_owned(), EVERYONE.to_owned()];
@@ -111,6 +110,20 @@ impl ShareDef {
             .copied()
             .max()
     }
+}
+
+/// The groups `user` is a member of, from the text of `/etc/group` (as a secondary member, or by its own group).
+#[must_use]
+pub fn groups_of(group_file: &str, user: &str) -> Vec<String> {
+    group_file
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split(':');
+            let name = f.next()?;
+            let members = f.nth(2)?;
+            (name == user || members.split(',').any(|m| m == user)).then(|| name.to_owned())
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]

@@ -93,6 +93,9 @@ pub struct Config {
     pub web: bool,
     /// How people log in.
     pub auth: AuthMethod,
+    /// The account `admin` of this file can log in. Once it is turned off from the interface, only this file turns it
+    /// back on.
+    pub admin_enabled: bool,
     /// The administrator password, in clear. Feroxd only keeps its hash in memory.
     pub password: Option<Secret>,
     /// The administrator password as an Argon2id hash (`$argon2id$...`), written by `feroxd set-password`.
@@ -129,6 +132,7 @@ impl Default for Config {
             bind: "0.0.0.0:8080".to_owned(),
             web: true,
             auth: AuthMethod::Password,
+            admin_enabled: true,
             password: None,
             hashed_password: None,
             cert: None,
@@ -342,6 +346,8 @@ pub struct Settings {
     pub config_file: String,
     /// Where the interface listens.
     pub bind: String,
+    /// The web interface is served.
+    pub web: bool,
     /// `password` or `none`.
     pub auth: &'static str,
     /// How the password is written in the file (never the password itself).
@@ -379,6 +385,7 @@ impl Config {
         Settings {
             config_file: path.display().to_string(),
             bind: self.bind.clone(),
+            web: self.web,
             auth: self.auth.as_str(),
             password: self.password_state(),
             session_hours: self.session_hours,
@@ -487,10 +494,191 @@ pub fn store_hashed_password(path: &Path, hash: &str) -> Result<(), ConfigError>
         .map_err(|e| ConfigError::Write(path.to_owned(), e))
 }
 
+/// The settings the interface may change, and whether a change applies at once (on reload) or at the next start.
+pub const EDITABLE: &[(&str, bool)] = &[
+    ("bind", false),
+    ("web", false),
+    ("session_hours", false),
+    ("password_min_length", true),
+    ("password_max_length", true),
+    ("login_failures_per_address", false),
+    ("login_failures_total", false),
+    ("log_dir", false),
+    ("log_retention_days", false),
+    ("log_max_megabytes", false),
+    ("state_dir", false),
+    ("updates.enabled", false),
+    ("updates.interval_days", false),
+    ("updates.hour", false),
+    ("updates.command", false),
+];
+
+/// Writes settings into the file, keeping everything else (comments included). The result must be an acceptable
+/// configuration, or nothing is written. `changes` maps a name of [`EDITABLE`] to its new value (JSON: a text, a
+/// number, true/false, a list of texts).
+///
+/// # Errors
+/// An unknown setting, a value of the wrong kind, a configuration the result would make unacceptable, or a file
+/// that cannot be read or written.
+pub fn store_settings(
+    path: &Path,
+    changes: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Config, ConfigError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(ConfigError::Read(path.to_owned(), e)),
+    };
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| ConfigError::Parse(e.to_string()))?;
+    for (key, json) in changes {
+        if !EDITABLE.iter().any(|(k, _)| k == key) {
+            return Err(invalid(&format!(
+                "{key} cannot be changed from the interface"
+            )));
+        }
+        let item = match json {
+            serde_json::Value::Bool(b) => value(*b),
+            serde_json::Value::String(t) => value(t.as_str()),
+            serde_json::Value::Number(n) => match n.as_i64() {
+                Some(i) => value(i),
+                None => return Err(invalid(&format!("{key}: a whole number is expected"))),
+            },
+            serde_json::Value::Array(list) => {
+                let mut array = toml_edit::Array::new();
+                for v in list {
+                    match v.as_str() {
+                        Some(t) => array.push(t),
+                        None => {
+                            return Err(invalid(&format!("{key}: a list of texts is expected")));
+                        }
+                    }
+                }
+                value(array)
+            }
+            _ => {
+                return Err(invalid(&format!(
+                    "{key}: this kind of value is not accepted"
+                )));
+            }
+        };
+        match key.split_once('.') {
+            Some((table, name)) => {
+                let t = doc
+                    .entry(table)
+                    .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+                    .as_table_mut()
+                    .ok_or_else(|| invalid(&format!("{table} is not a table in the file")))?;
+                set_keeping(t, name, item);
+            }
+            None => set_keeping(doc.as_table_mut(), key, item),
+        }
+    }
+    let out = doc.to_string();
+    let config = Config::from_toml(&out)?;
+    crate::fsutil::write_private(path, &out).map_err(|e| ConfigError::Write(path.to_owned(), e))?;
+    Ok(config)
+}
+
+/// Sets a value in a table, keeping the comment written after it.
+fn set_keeping(table: &mut toml_edit::Table, key: &str, item: toml_edit::Item) {
+    // the comments before the line belong to the key, the one after it to the value: both stay
+    if let (Some(old), Some(new)) = (
+        table.get_mut(key).and_then(toml_edit::Item::as_value_mut),
+        item.as_value(),
+    ) {
+        let decor = old.decor().clone();
+        *old = new.clone();
+        *old.decor_mut() = decor;
+        return;
+    }
+    table.insert(key, item);
+}
+
+/// Turns the administrator of the file off (`admin_enabled = false`), keeping the rest of the file and its comments.
+///
+/// # Errors
+/// If the file cannot be read, understood or written.
+pub fn store_admin_disabled(path: &Path) -> Result<(), ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))?;
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| ConfigError::Parse(e.to_string()))?;
+    doc["admin_enabled"] = value(false);
+    if let Some(item) = doc
+        .get_mut("admin_enabled")
+        .and_then(toml_edit::Item::as_value_mut)
+    {
+        item.decor_mut().set_suffix(
+            "   # turned off from the interface: set it to true (or remove the line) to log in as admin again",
+        );
+    }
+    crate::fsutil::write_private(path, &doc.to_string())
+        .map_err(|e| ConfigError::Write(path.to_owned(), e))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_are_written_into_the_file_and_checked_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# mine\nbind = \"0.0.0.0:8080\" # the port\npassword = \"long enough\"\n",
+        )
+        .unwrap();
+        let change = |json: serde_json::Value| store_settings(&path, json.as_object().unwrap());
+        let c = change(serde_json::json!({ "bind": "0.0.0.0:9090", "password_min_length": 8, "updates.hour": 4, "updates.command": ["/bin/up", "-q"] })).unwrap();
+        assert_eq!(c.bind, "0.0.0.0:9090");
+        assert_eq!(c.updates.hour, 4);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine") && text.contains("# the port") && text.contains("[updates]"),
+            "{text}"
+        );
+        // refused, and nothing written
+        assert!(change(serde_json::json!({ "updates.hour": 30 })).is_err());
+        assert!(
+            change(serde_json::json!({ "password_min_length": 20 })).is_err(),
+            "longer than the password of the file"
+        );
+        assert!(
+            change(serde_json::json!({ "password": "x" })).is_err(),
+            "not from the interface"
+        );
+        assert!(change(serde_json::json!({ "bind": 3 })).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn the_administrator_can_be_turned_off_and_back_on_by_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# mine\nbind = \"0.0.0.0:8080\"\npassword = \"long enough\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(&path).unwrap().admin_enabled);
+        store_admin_disabled(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine") && text.contains("admin_enabled = false"),
+            "{text}"
+        );
+        assert!(!Config::load(&path).unwrap().admin_enabled);
+        std::fs::write(
+            &path,
+            text.replace("admin_enabled = false", "admin_enabled = true"),
+        )
+        .unwrap();
+        assert!(Config::load(&path).unwrap().admin_enabled);
+    }
 
     #[test]
     fn an_empty_file_gives_the_defaults() {

@@ -49,6 +49,14 @@ fn the_file_is_read_with_its_rights() {
 }
 
 #[test]
+fn the_groups_of_a_user_are_read_from_the_group_file() {
+    let text = "root:x:0:\nfamille:x:60600:anna,bob\nanna:x:60514:\nkids:x:60601:bob\n";
+    assert_eq!(groups_of(text, "anna"), vec!["famille", "anna"]);
+    assert_eq!(groups_of(text, "bob"), vec!["famille", "kids"]);
+    assert!(groups_of(text, "zoe").is_empty());
+}
+
+#[test]
 fn what_is_wrong_in_the_file_is_said() {
     for (text, why) in [
         ("[share.Photos]\n", "path"),

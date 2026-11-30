@@ -1,6 +1,6 @@
 //! What a user of the interface may do.
 //!
-//! A new user has no permission at all: they can log in, change their own password, and nothing else. The account
+//! A new user has the permissions of [`DEFAULTS`]: they see their own shares, and nothing of the machine. The account
 //! called `admin` (its password is in the configuration file) holds `*`, which is every permission. A permission is a
 //! word such as `shares.manage`; `shares.*` stands for all the permissions of a group and `*` for all of them.
 //!
@@ -85,11 +85,37 @@ pub const CATALOG: &[Permission] = &[
         includes: &["updates.view"],
     },
     Permission {
+        id: "settings.manage",
+        group: "settings",
+        includes: &["settings.view"],
+    },
+    Permission {
         id: "system.power",
         group: "system",
         includes: &[],
     },
+    Permission {
+        id: "shares.stats",
+        group: "shares",
+        includes: &[],
+    },
+    Permission {
+        id: "files.browse",
+        group: "files",
+        includes: &[],
+    },
 ];
+
+/// What a new user may do: see how full the shares they may open are, and open them in the file explorer of the
+/// interface (with no more rights than the shares give them).
+pub const DEFAULTS: &[&str] = &["files.browse", "shares.stats"];
+
+/// The permissions that are ticked for a new user, as text.
+#[must_use]
+#[cfg(test)]
+pub fn defaults() -> Vec<String> {
+    DEFAULTS.iter().map(|p| (*p).to_owned()).collect()
+}
 
 /// Every permission.
 pub const ALL: &str = "*";

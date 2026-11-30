@@ -11,8 +11,8 @@ let selectedGroup = null;
 let selectedOther = null;
 
 export async function load() {
-  const [accounts, samba] = await Promise.all([api.accounts(), api.samba()]);
-  return { accounts, samba };
+  const [accounts, samba, settings] = await Promise.all([api.accounts(), api.samba(), can("*") ? api.settings().catch(() => null) : null]);
+  return { accounts, samba, configFile: settings && settings.settings ? settings.settings.config_file : "config.toml" };
 }
 
 function permissionsText(list) {
@@ -31,13 +31,22 @@ function permissionsDialog(target, reload) {
   });
   // words that have no box (a group such as shares.*) stay as they are
   const kept = target.permissions.filter((p) => !rows.some((r) => r.id === p));
+  const defaults = new Set(permissionCatalog().filter((p) => p.default).map((p) => p.id));
+  const reset = button(t("users.permissions_defaults"), {
+    iconName: "refresh",
+    onClick: () =>
+      boxes.forEach((b) => {
+        if (!b.box.input.disabled) b.box.input.checked = defaults.has(b.id);
+      }),
+  });
   openDialog({
     title: t("users.permissions_title", { name: target.name }),
     body: h(
       "div",
       { class: "access" },
       h("p", { class: "help" }, t("users.permissions_help")),
-      ...boxes.map((b) => h("div", { class: "check" }, b.box.input, h("label", { for: b.box.input.id }, b.text))),
+      ...boxes.map((b) => h("div", { class: "check" }, b.box.input, h("label", { for: b.box.input.id }, b.text), defaults.has(b.id) ? h("span", { class: "muted small" }, ` – ${t("users.permission_default")}`) : null)),
+      h("p", {}, reset),
     ),
     actions: [
       {
@@ -260,15 +269,48 @@ function removeGroupDialog(group, cautious, reload) {
   });
 }
 
+/** The account `admin` of the configuration file, shown first in the list. */
+const ADMIN_ROW = { name: "admin", admin: true, uid: null, samba: false, groups: [], web_login: true, permissions: ["*"] };
+
+/** Three windows, one after the other; each says what removing the administrator means. */
+function removeAdminDialog(file, reload) {
+  const steps = ["users.admin_remove_1", "users.admin_remove_2", "users.admin_remove_3"];
+  const ask = (i) =>
+    openDialog({
+      title: t("users.admin_remove_title", { n: i + 1 }),
+      body: h("div", {}, h("p", {}, h("strong", {}, t(steps[i]))), notice("warn", "", t("users.admin_remove_warn", { file }))),
+      actions: [
+        {
+          label: i < 2 ? t("users.admin_remove_next") : t("users.admin_remove_last"),
+          kind: "danger",
+          run: async () => {
+            if (i < 2) {
+              setTimeout(() => ask(i + 1), 0);
+              return;
+            }
+            await api.removeAdmin(3);
+            toast(t("users.admin_removed"));
+            setTimeout(() => location.reload(), 1500);
+          },
+        },
+      ],
+    });
+  ask(0);
+  void reload;
+}
+
 export function render(data, { reload }) {
   const { accounts, samba } = data;
   const status = samba.status;
   const root = h("div", { class: "page" });
   const canChange = status.installed && (status.support === "full" || status.support === "cautious") && can("users.manage");
   const cautious = status.support === "cautious";
-  if (!accounts.users.some((u) => u.name === selectedUser)) selectedUser = null;
+  const rows = can("*") ? [ADMIN_ROW, ...accounts.users] : accounts.users;
+  if (!rows.some((u) => u.name === selectedUser)) selectedUser = null;
   if (!accounts.groups.some((g) => g.name === selectedGroup)) selectedGroup = null;
-  const user = accounts.users.find((u) => u.name === selectedUser) || null;
+  const picked = rows.find((u) => u.name === selectedUser) || null;
+  const isAdmin = Boolean(picked && picked.admin);
+  const user = isAdmin ? null : picked;
   const group = accounts.groups.find((g) => g.name === selectedGroup) || null;
   if (!accounts.others.some((o) => o.name === selectedOther)) selectedOther = null;
   const other = accounts.others.find((o) => o.name === selectedOther) || null;
@@ -278,7 +320,11 @@ export function render(data, { reload }) {
       t("users.title"),
       button(t("users.add"), { iconName: "plus", disabled: !canChange, onClick: () => addUserDialog(accounts, cautious, reload) }),
       button(t("users.password"), { iconName: "gear", disabled: !(canChange && user), onClick: () => passwordDialog(user, cautious, reload) }),
-      button(t("users.remove"), { iconName: "trash", disabled: !(canChange && user), onClick: () => removeUserDialog(user, cautious, reload) }),
+      button(t("users.remove"), {
+        iconName: "trash",
+        disabled: !(isAdmin ? can("*") : canChange && user),
+        onClick: () => (isAdmin ? removeAdminDialog(data.configFile, reload) : removeUserDialog(user, cautious, reload)),
+      }),
       button(t("users.permissions_button"), { iconName: "lock", disabled: !(canChange && user && user.web_login), onClick: () => permissionsDialog(user, reload) }),
       button(t("app.reload"), { iconName: "refresh", onClick: reload }),
     ),
@@ -289,14 +335,14 @@ export function render(data, { reload }) {
   root.append(
     grid(
       [
-        { title: t("users.name"), cell: (u) => h("strong", {}, u.name) },
-        { title: t("users.number"), cell: (u) => String(u.uid), class: "num" },
-        { title: t("users.samba"), cell: (u) => (u.samba === null ? "?" : u.samba ? t("app.yes") : t("app.no")) },
+        { title: t("users.name"), cell: (u) => (u.admin ? h("span", {}, h("strong", {}, u.name), " ", h("span", { class: "muted small" }, t("users.admin_note"))) : h("strong", {}, u.name)) },
+        { title: t("users.number"), cell: (u) => (u.uid === null ? "" : String(u.uid)), class: "num" },
+        { title: t("users.samba"), cell: (u) => (u.admin ? "" : u.samba === null ? "?" : u.samba ? t("app.yes") : t("app.no")) },
         { title: t("users.member_of"), cell: (u) => u.groups.join(", ") },
         { title: t("users.login"), cell: (u) => (u.web_login ? t("users.can_login") : h("span", { class: "muted" }, t("users.no_login"))) },
         { title: t("users.permissions"), cell: (u) => permissionsText(u.permissions) },
       ],
-      accounts.users,
+      rows,
       {
         empty: t("users.none"),
         onSelect: (u) => {
