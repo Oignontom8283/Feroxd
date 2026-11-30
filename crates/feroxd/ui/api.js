@@ -52,6 +52,7 @@ export const api = {
   journalInfo: () => request("GET", "/api/journal/info"),
   tasks: () => request("GET", "/api/tasks"),
   settings: () => request("GET", "/api/settings"),
+  changeSettings: (changes) => request("PUT", "/api/settings", changes),
   metrics: () => request("GET", "/api/metrics"),
   home: () => request("GET", "/api/me/home"),
   setHome: (widgets) => request("PUT", "/api/me/home", { widgets }),

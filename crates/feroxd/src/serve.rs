@@ -106,7 +106,7 @@ pub fn run(config_path: &Path) -> ExitCode {
     if let Some(inner) = Arc::get_mut(&mut state) {
         inner.updates = config.updates.clone();
         inner.state_dir = config.state_dir.clone();
-        inner.policy = config.password_policy();
+        inner.set_policy(config.password_policy());
         inner.set_admin_enabled(config.admin_enabled);
         inner.limiter = crate::auth::LoginLimiter::new(
             config.login_failures_per_address,

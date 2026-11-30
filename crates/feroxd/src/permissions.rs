@@ -85,6 +85,11 @@ pub const CATALOG: &[Permission] = &[
         includes: &["updates.view"],
     },
     Permission {
+        id: "settings.manage",
+        group: "settings",
+        includes: &["settings.view"],
+    },
+    Permission {
         id: "system.power",
         group: "system",
         includes: &[],
@@ -107,6 +112,7 @@ pub const DEFAULTS: &[&str] = &["files.browse", "shares.stats"];
 
 /// The permissions that are ticked for a new user, as text.
 #[must_use]
+#[cfg(test)]
 pub fn defaults() -> Vec<String> {
     DEFAULTS.iter().map(|p| (*p).to_owned()).collect()
 }

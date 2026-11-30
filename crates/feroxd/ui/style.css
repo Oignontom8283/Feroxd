@@ -274,6 +274,11 @@ tr.lvl-warn td { background: var(--msg-warn-bg); }
 .num-input { width: 90px; }
 a.btn { text-decoration: none; }
 
+.settings-form { margin-top: 10px; }
+.settings-form .frow { margin-bottom: 6px; }
+.settings-form input[type=number] { width: 110px; }
+.settings-form input[type=text] { width: 100%; max-width: 320px; }
+
 /* ---- tags: who may use a share */
 .tag-box { position: relative; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 28px; padding: 2px 4px; background: var(--panel); border: 1px solid var(--field-line); cursor: text; }
 .tag-box:focus-within { border-color: var(--accent); }

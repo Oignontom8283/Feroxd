@@ -880,7 +880,7 @@ fn accounts_app_with_policy(policy: auth::PasswordPolicy) -> (Router, Shared, te
         inner.account_files = (passwd(dir.path()), group(dir.path()));
         inner.webusers = crate::webusers::WebUsers::new(dir.path().join("users.toml"));
         inner.shares = crate::shares::ShareFile::new(dir.path().join("shares.toml"));
-        inner.policy = policy;
+        inner.set_policy(policy);
     }
     samba_of(&state).enable(false).unwrap();
     (router(state.clone()), state, dir)

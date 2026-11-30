@@ -318,7 +318,6 @@ impl Journal {
                     kept.push(*line);
                 }
                 kept.reverse();
-                lines += kept.len();
                 parts.push(kept.iter().map(|l| format!("{l}\n")).collect());
                 cut = true;
                 break;

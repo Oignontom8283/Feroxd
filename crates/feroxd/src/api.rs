@@ -43,8 +43,8 @@ pub struct AppState {
     pub sessions: Sessions,
     /// Limit on password guessing.
     pub limiter: LoginLimiter,
-    /// How many characters a password has.
-    pub policy: auth::PasswordPolicy,
+    /// How many characters a password has (it can change on reload).
+    policy: RwLock<auth::PasswordPolicy>,
     /// How logins are checked (the password can be changed while running).
     credentials: RwLock<Credentials>,
     /// The account `admin` of the configuration file can log in.
@@ -103,6 +103,7 @@ impl AppState {
             Ok(config) => match config.credentials() {
                 Ok(c) => {
                     self.set_admin_enabled(config.admin_enabled);
+                    self.set_policy(config.password_policy());
                     if !config.admin_enabled {
                         self.sessions.revoke_user(ADMIN);
                     }
@@ -146,6 +147,23 @@ impl AppState {
         self.journal
             .info("reload", "the configuration files were read again");
         said
+    }
+
+    /// How many characters a password has now.
+    #[must_use]
+    pub fn policy(&self) -> auth::PasswordPolicy {
+        *self
+            .policy
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets the length of passwords.
+    pub fn set_policy(&self, policy: auth::PasswordPolicy) {
+        *self
+            .policy
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
     }
 
     /// Can the account `admin` of the configuration file log in?
@@ -201,7 +219,7 @@ impl AppState {
                 auth::DEFAULT_FAILURES_TOTAL,
                 Duration::from_secs(60),
             ),
-            policy: auth::PasswordPolicy::default(),
+            policy: RwLock::new(auth::PasswordPolicy::default()),
             credentials: RwLock::new(credentials),
             admin_enabled: RwLock::new(true),
             settings,
@@ -234,7 +252,15 @@ impl AppState {
 /// The router with all routes.
 pub fn router(state: Shared) -> Router {
     // what a request may weigh: small, unless the configuration allows very long passwords
-    let limit = usize::try_from(state.policy.request_bytes().max(4096)).unwrap_or(4096);
+    // what a request may weigh: enough for the longest password a configuration can allow
+    let limit = usize::try_from(
+        auth::PasswordPolicy {
+            min: 1,
+            max: u16::MAX,
+        }
+        .request_bytes(),
+    )
+    .unwrap_or(4096);
     Router::new()
         .route("/api/health", get(health))
         .route(
@@ -299,7 +325,12 @@ pub fn router(state: Shared) -> Router {
         .route("/api/updates/run", post(updates_run))
         .route("/api/power", get(power_abilities).post(power_do))
         .route("/api/tasks", get(tasks))
-        .route("/api/settings", get(settings))
+        .route(
+            "/api/settings",
+            get(settings)
+                .put(settings_change)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
         .route("/api/shares/{name}/prepare", post(share_prepare))
@@ -651,8 +682,8 @@ async fn me(State(state): State<Shared>, who: Authed) -> Json<Me> {
     Json(Me {
         permissions: who.permissions(&state),
         admin: who.user == ADMIN,
-        password_min_length: state.policy.min,
-        password_max_length: state.policy.max,
+        password_min_length: state.policy().min,
+        password_max_length: state.policy().max,
         hostname: state
             .source
             .read("/proc/sys/kernel/hostname")
@@ -1038,11 +1069,71 @@ async fn settings(
     who: Authed,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     who.require(&state, "settings.view")?;
+    // what the file says now: it may differ from what runs until the next start
+    let in_file = crate::config::Config::load(&state.config_path)
+        .ok()
+        .map(|c| c.settings(&state.config_path));
+    let shown = in_file.as_ref().unwrap_or(&state.settings);
+    let running = serde_json::to_value(&state.settings).unwrap_or_default();
+    let now = serde_json::to_value(shown).unwrap_or_default();
+    let restart: Vec<&str> = crate::config::EDITABLE
+        .iter()
+        .filter(|(_, at_once)| !at_once)
+        .map(|(k, _)| *k)
+        .filter(|k| {
+            let pick = |v: &serde_json::Value| match k.split_once('.') {
+                Some((a, b)) => v.get(a).and_then(|x| x.get(b)).cloned(),
+                None => v.get(*k).cloned(),
+            };
+            pick(&running) != pick(&now)
+        })
+        .collect();
     let view = SettingsView {
         version: env!("CARGO_PKG_VERSION"),
-        settings: &state.settings,
+        settings: shown,
     };
-    Ok(Json(serde_json::to_value(view).unwrap_or_default()))
+    let mut out = serde_json::to_value(view).unwrap_or_default();
+    out["restart_needed"] = serde_json::json!(restart);
+    out["editable"] = serde_json::json!(
+        crate::config::EDITABLE
+            .iter()
+            .map(|(k, _)| *k)
+            .collect::<Vec<_>>()
+    );
+    Ok(Json(out))
+}
+
+/// Changes settings of the configuration file; what applies at once is applied (a reload), the rest at the next start.
+async fn settings_change(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<serde_json::Map<String, serde_json::Value>>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    blocking(move || {
+        crate::config::store_settings(&state.config_path, &body)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        let keys: Vec<&str> = body.keys().map(String::as_str).collect();
+        state.journal.info(
+            "settings",
+            &format!("{} changed by {}", keys.join(", "), who.user),
+        );
+        let said = state.reload();
+        let restart = keys.iter().any(|k| {
+            crate::config::EDITABLE
+                .iter()
+                .any(|(name, at_once)| name == k && !at_once)
+        });
+        let mut warnings = said;
+        if restart {
+            warnings.push("some changes take effect when Feroxd restarts".to_owned());
+        }
+        Ok(Json(Changed {
+            ok: true,
+            warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+        }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1078,7 +1169,7 @@ async fn change_own_password(
     }
     blocking(move || {
         state
-            .policy
+            .policy()
             .check(&body.password)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
         let current_hash = if who.user == ADMIN {
@@ -1128,7 +1219,7 @@ async fn change_own_password(
                 state.account_files.0.clone(),
                 state.account_files.1.clone(),
             )
-            .with_policy(state.policy)
+            .with_policy(state.policy())
             .with_shares(&state.shares);
             accounts
                 .change_own_password(&who.user, &body.password, false)
@@ -2056,7 +2147,7 @@ async fn account_change(
             state.account_files.0.clone(),
             state.account_files.1.clone(),
         )
-        .with_policy(state.policy)
+        .with_policy(state.policy())
         .with_shares(&state.shares);
         change(&accounts).map_err(|e| {
             state
