@@ -646,6 +646,9 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .fx-extract { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; }
 .fx-dest-row { display: flex; gap: 6px; }
 .fx-form { margin-top: 8px; }
+.fx-lock-note { margin: -4px 0 8px 180px; }
+.fx-pass-row { align-items: center; }
+.fx-pass-row label { flex: none; width: 110px; }
 .fx-form .frow { grid-template-columns: 170px minmax(0, 1fr); margin-bottom: 8px; }
 .fx-form select, .fx-form input[type="password"] { width: 100%; max-width: 320px; }
 .fx-dest { flex: 1; min-width: 0; height: 26px; padding: 0 6px; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--field-line); }

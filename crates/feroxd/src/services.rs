@@ -17,8 +17,8 @@ pub struct Service {
     pub tool: bool,
     /// Its name for people.
     pub label: &'static str,
-    /// The program that shows it is installed.
-    pub program: &'static str,
+    /// The programs that show it is installed (any of them: names differ between versions of Debian).
+    pub programs: &'static [&'static str],
     /// The packages to install it (Debian).
     pub packages: &'static [&'static str],
     /// The units of the service manager that run it.
@@ -31,7 +31,7 @@ pub const SERVICES: &[Service] = &[
         id: "smb",
         tool: false,
         label: "SMB (Samba)",
-        program: "smbd",
+        programs: &["smbd"],
         // with its modules: the recycle bin of the shares is one
         packages: &["samba", "samba-vfs-modules"],
         units: &["smbd"],
@@ -40,7 +40,7 @@ pub const SERVICES: &[Service] = &[
         id: "archives",
         tool: true,
         label: "Archives (libarchive: zip, tar, 7z, rar)",
-        program: "bsdtar",
+        programs: &["bsdtar"],
         packages: &["libarchive-tools"],
         units: &[],
     },
@@ -48,8 +48,17 @@ pub const SERVICES: &[Service] = &[
         id: "previews",
         tool: true,
         label: "PDF previews (poppler)",
-        program: "pdftoppm",
+        programs: &["pdftoppm"],
         packages: &["poppler-utils"],
+        units: &[],
+    },
+    Service {
+        id: "sevenzip",
+        tool: true,
+        label: "7-Zip (7z with a password, encrypted 7z)",
+        // `7z` on Debian 13, `7zz` on Debian 12
+        programs: &["7z", "7zz"],
+        packages: &["7zip"],
         units: &[],
     },
 ];
@@ -95,7 +104,7 @@ pub fn states(runner: &dyn Runner) -> Vec<State> {
     SERVICES
         .iter()
         .map(|s| {
-            let installed = has_program(runner, s.program);
+            let installed = s.programs.iter().any(|p| has_program(runner, p));
             let active = installed
                 && s.units
                     .iter()

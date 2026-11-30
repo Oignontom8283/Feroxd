@@ -158,7 +158,7 @@ export function upload(items) {
 
 /**
  * Follows a task of the server (an archive being made or opened) in the same window: its progress, a button to stop
- * it. `done(ok)` is called at the end.
+ * it. `done(ok, error)` is called at the end; when it answers true, a failure leaves the list.
  */
 export function track({ task, title, done }) {
   const job = { op: true, task, path: title, share: "", file: { size: 100 }, state: "sending", sent: 0, received: 0, speed: 0, error: "", done };
@@ -174,7 +174,8 @@ export function track({ task, title, done }) {
         job.state = st.state === "succeeded" ? "done" : job.state === "cancelled" ? "cancelled" : "failed";
         job.error = st.detail || "";
         if (job.state !== "failed") forget(job);
-        if (done) done(job.state === "done");
+        // a failure the caller takes care of (a password to ask) leaves the list
+        if (done && done(job.state === "done", job.error) === true && job.state === "failed") forget(job);
       }
     } catch (e) {
       job.state = "failed";

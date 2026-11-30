@@ -94,6 +94,7 @@ export const api = {
   restoreFiles: (share, paths) => request("POST", `/api/files/${encodeURIComponent(share)}/restore`, { paths }),
   compress: (share, body) => request("POST", `/api/files/${encodeURIComponent(share)}/compress`, body),
   extract: (share, body) => request("POST", `/api/files/${encodeURIComponent(share)}/extract`, body),
+  archiveTools: () => request("GET", "/api/me/archive-tools"),
   myTask: (id) => request("GET", `/api/me/tasks/${id}`),
   cancelMyTask: (id) => request("POST", `/api/me/tasks/${id}/cancel`),
   search: (share, path, q) => request("GET", `/api/files/${encodeURIComponent(share)}/search?path=${encodeURIComponent(path)}&q=${encodeURIComponent(q)}`),

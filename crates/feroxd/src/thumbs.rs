@@ -9,7 +9,7 @@
 //! show the picture of their first page they hold (LibreOffice always saves one; Word, Excel and PowerPoint only
 //! when asked to): read out of the document, which is a ZIP file, with nothing to install.
 
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -214,66 +214,16 @@ fn office(mut file: std::fs::File) -> Result<Picture, String> {
 /// The first of `wanted` that a ZIP file holds, whole, when it is stored or deflated, not locked, and at most `limit`
 /// bytes. Only the directory at the end of the file and that one member are read.
 fn zip_member<R: Read + Seek>(file: &mut R, wanted: &[&str], limit: usize) -> Option<Vec<u8>> {
-    let u16_at =
-        |b: &[u8], at: usize| Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?));
-    let u32_at =
-        |b: &[u8], at: usize| Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?));
-    let len = file.seek(SeekFrom::End(0)).ok()?;
-    // the end record: 22 bytes, after a comment of at most 65 535
-    let tail_len = len.min(22 + 65_535);
-    file.seek(SeekFrom::Start(len - tail_len)).ok()?;
-    let mut tail = vec![0; usize::try_from(tail_len).ok()?];
-    file.read_exact(&mut tail).ok()?;
-    let end = (0..tail.len().saturating_sub(21))
-        .rev()
-        .find(|&i| tail[i..].starts_with(&[0x50, 0x4b, 0x05, 0x06]))?;
-    let dir_size = u32_at(&tail, end + 12)?;
-    let dir_at = u32_at(&tail, end + 16)?;
-    if dir_size > 16 * 1024 * 1024 || u64::from(dir_at) + u64::from(dir_size) > len {
-        return None;
-    }
-    file.seek(SeekFrom::Start(u64::from(dir_at))).ok()?;
-    let mut dir = vec![0; dir_size as usize];
-    file.read_exact(&mut dir).ok()?;
-    // (name, flags, method, packed size, size, where its header is)
-    let mut members = Vec::new();
-    let mut at = 0;
-    while dir.get(at..at + 4) == Some(&[0x50, 0x4b, 0x01, 0x02]) {
-        let name_len = usize::from(u16_at(&dir, at + 28)?);
-        let next = at
-            + 46
-            + name_len
-            + usize::from(u16_at(&dir, at + 30)?)
-            + usize::from(u16_at(&dir, at + 32)?);
-        let name = dir.get(at + 46..at + 46 + name_len)?;
-        members.push((
-            name.to_vec(),
-            u16_at(&dir, at + 8)?,
-            u16_at(&dir, at + 10)?,
-            u32_at(&dir, at + 20)?,
-            u32_at(&dir, at + 24)?,
-            u32_at(&dir, at + 42)?,
-        ));
-        at = next;
-    }
-    let (_, flags, method, packed, size, header) = wanted
+    let members = crate::zipdir::entries(file)?;
+    let m = wanted
         .iter()
-        .find_map(|w| members.iter().find(|m| m.0 == w.as_bytes()))?;
+        .find_map(|w| members.iter().find(|m| m.name == w.as_bytes()))?;
     // locked, or too big (and the 0xFFFFFFFF of ZIP64)
-    if flags & 1 != 0 || *packed as usize > limit || *size as usize > limit {
+    if m.locked() || m.packed as usize > limit || m.size as usize > limit {
         return None;
     }
-    let mut local = [0u8; 30];
-    file.seek(SeekFrom::Start(u64::from(*header))).ok()?;
-    file.read_exact(&mut local).ok()?;
-    if !local.starts_with(&[0x50, 0x4b, 0x03, 0x04]) {
-        return None;
-    }
-    let skip = i64::from(u16_at(&local, 26)?) + i64::from(u16_at(&local, 28)?);
-    file.seek(SeekFrom::Current(skip)).ok()?;
-    let mut data = vec![0; *packed as usize];
-    file.read_exact(&mut data).ok()?;
-    match method {
+    let data = crate::zipdir::raw_data(file, m)?;
+    match m.method {
         0 => Some(data),
         8 => miniz_oxide::inflate::decompress_to_vec_with_limit(&data, limit).ok(),
         _ => None,
@@ -600,54 +550,6 @@ mod tests {
         );
     }
 
-    /// A ZIP file holding `members` (name, bytes), deflated or stored, as LibreOffice or Word write them.
-    fn zip_of(members: &[(&str, &[u8])], deflate: bool) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut dir = Vec::new();
-        for (name, data) in members {
-            let packed = if deflate {
-                miniz_oxide::deflate::compress_to_vec(data, 6)
-            } else {
-                data.to_vec()
-            };
-            let method: u16 = if deflate { 8 } else { 0 };
-            let at = out.len() as u32;
-            let head = |sig: &[u8], central: bool| {
-                let mut h = sig.to_vec();
-                if central {
-                    h.extend(20u16.to_le_bytes());
-                }
-                h.extend(20u16.to_le_bytes());
-                h.extend(0u16.to_le_bytes());
-                h.extend(method.to_le_bytes());
-                h.extend([0; 8]); // time, date, crc (not checked here)
-                h.extend((packed.len() as u32).to_le_bytes());
-                h.extend((data.len() as u32).to_le_bytes());
-                h.extend((name.len() as u16).to_le_bytes());
-                h.extend(0u16.to_le_bytes());
-                if central {
-                    h.extend([0; 6]); // comment, disk, inner attributes
-                    h.extend(0u32.to_le_bytes());
-                    h.extend(at.to_le_bytes());
-                }
-                h.extend(name.as_bytes());
-                h
-            };
-            out.extend(head(&[0x50, 0x4b, 0x03, 0x04], false));
-            out.extend(&packed);
-            dir.extend(head(&[0x50, 0x4b, 0x01, 0x02], true));
-        }
-        let dir_at = out.len() as u32;
-        out.extend(&dir);
-        out.extend([0x50, 0x4b, 0x05, 0x06, 0, 0, 0, 0]);
-        out.extend((members.len() as u16).to_le_bytes());
-        out.extend((members.len() as u16).to_le_bytes());
-        out.extend((dir.len() as u32).to_le_bytes());
-        out.extend(dir_at.to_le_bytes());
-        out.extend(0u16.to_le_bytes());
-        out
-    }
-
     #[test]
     fn an_office_document_shows_the_picture_it_holds() {
         let mut png = Vec::new();
@@ -655,7 +557,7 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         for deflate in [false, true] {
-            let odt = zip_of(
+            let odt = crate::zipdir::zip_of(
                 &[
                     ("mimetype", b"application/vnd.oasis.opendocument.text"),
                     ("content.xml", b"<office:document-content/>"),
@@ -672,13 +574,13 @@ mod tests {
             assert_eq!((info.width, info.height), (256, 192), "deflated: {deflate}");
         }
         // a Word document saved without its picture: none
-        let docx = zip_of(&[("word/document.xml", b"<w:document/>")], true);
+        let docx = crate::zipdir::zip_of(&[("word/document.xml", b"<w:document/>")], true);
         let (_d, f) = file_with(&docx);
         assert!(make(Kind::Office, f, docx.len() as u64).is_err());
         let (_d, f) = file_with(b"not a zip at all");
         assert!(make(Kind::Office, f, 16).is_err());
         // too big to be read out
-        let big = zip_of(&[("docProps/thumbnail.jpeg", &[0xff; 64])], false);
+        let big = crate::zipdir::zip_of(&[("docProps/thumbnail.jpeg", &[0xff; 64])], false);
         assert_eq!(
             zip_member(&mut std::io::Cursor::new(&big), &OFFICE_PICTURES, 32),
             None
