@@ -1,7 +1,7 @@
 // The interface of the NAS: login window, frame (header bar, navigation, page, log panel) and routing. It only shows
 // what the person logged in may use; the server checks every request anyway.
 
-import { h, icon, clear } from "./dom.js";
+import { h, icon, clear, movable } from "./dom.js";
 import { api, ApiError } from "./api.js";
 import { initLanguage, t, lang, setLanguage } from "./i18n.js";
 import * as fmt from "./format.js";
@@ -198,6 +198,7 @@ function showLogin(message = "") {
     h("footer", {}, submit),
   );
   clear(root).append(h("div", { class: "login-bg" }, form));
+  movable(form, form.querySelector("header"));
   username.focus();
 }
 

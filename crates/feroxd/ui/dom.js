@@ -68,6 +68,41 @@ const ICONS = {
   chevron: "M7 10l5 5 5-5z",
 };
 
+/**
+ * Lets a window be moved by dragging its title bar (`handle`), with the mouse or a finger. The window keeps inside the
+ * page. Buttons in the bar keep working.
+ */
+export function movable(win, handle) {
+  handle.classList.add("drag-handle");
+  let start = null;
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || event.target.closest("button, a, input, select")) return;
+    const box = win.getBoundingClientRect();
+    // from here on the window is placed by its own coordinates, not centred by the browser
+    win.style.margin = "0";
+    win.style.position = "fixed";
+    win.style.left = `${box.left}px`;
+    win.style.top = `${box.top}px`;
+    start = { x: event.clientX - box.left, y: event.clientY - box.top };
+    handle.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  handle.addEventListener("pointermove", (event) => {
+    if (!start || !handle.hasPointerCapture(event.pointerId)) return;
+    const box = win.getBoundingClientRect();
+    const x = Math.min(Math.max(event.clientX - start.x, 0), window.innerWidth - Math.min(box.width, window.innerWidth));
+    const y = Math.min(Math.max(event.clientY - start.y, 0), window.innerHeight - 30);
+    win.style.left = `${x}px`;
+    win.style.top = `${y}px`;
+  });
+  const done = (event) => {
+    if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId);
+    start = null;
+  };
+  handle.addEventListener("pointerup", done);
+  handle.addEventListener("pointercancel", done);
+}
+
 /** An inline icon. Decorative unless a label is given. */
 export function icon(name, label) {
   const svg = document.createElementNS(SVG_NS, "svg");

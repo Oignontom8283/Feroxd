@@ -304,6 +304,8 @@ tr.lvl-warn td { background: var(--msg-warn-bg); }
 .win::backdrop { background: #0005; }
 .win > header { display: flex; align-items: center; justify-content: space-between; padding: 5px 5px 5px 12px; background: var(--bar); border-bottom: 1px solid var(--line); }
 .win > header h2 { font-size: 13px; }
+.drag-handle { cursor: move; user-select: none; touch-action: none; }
+.drag-handle button { cursor: pointer; }
 .win-close { display: grid; place-items: center; width: 22px; height: 22px; color: var(--ink-soft); background: none; border: 1px solid transparent; cursor: pointer; }
 .win-close:hover { border-color: var(--line); background: var(--hover); }
 .win-body { padding: 12px; }

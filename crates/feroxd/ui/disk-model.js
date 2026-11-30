@@ -68,7 +68,7 @@ function blocksOfDisk(disk, summary) {
   for (const p of disk.partitions) {
     pieces.push({ start: p.start_sector, sectors: p.size_sectors, partition: p });
   }
-  for (const r of disk.free_regions) pieces.push({ start: r.start_sector, sectors: r.size_sectors, region: r });
+  for (const r of disk.free_regions || []) pieces.push({ start: r.start_sector, sectors: r.size_sectors, region: r });
   pieces.sort((a, b) => a.start - b.start);
   for (const piece of pieces) {
     if (piece.partition) {
@@ -226,7 +226,7 @@ export function actionsFor(summary, selection, volumes = []) {
   if (!found.length) return [];
 
   const arraysExist = summary.raids.length > 0;
-  const withRoom = summary.disks.filter((d) => d.kind === "disk" && d.free_regions.length && !d.add_partition_blocked);
+  const withRoom = summary.disks.filter((d) => d.kind === "disk" && (d.free_regions || []).length && !d.add_partition_blocked);
   const raidPossible = withRoom.length >= 2;
   const raidReason = "need-two-rooms";
 
@@ -234,7 +234,7 @@ export function actionsFor(summary, selection, volumes = []) {
     // two or more things selected: only an array can be built from them
     const usable = found.every((f) => {
       if (f.row.kind !== "disk") return false;
-      if (!f.block) return f.row.item.free_regions.length > 0 || f.row.blocks.some((b) => b.type === "blank");
+      if (!f.block) return (f.row.item.free_regions || []).length > 0 || f.row.blocks.some((b) => b.type === "blank");
       return f.block.type === "free" || f.block.type === "blank" || (f.block.type === "partition" && !f.block.item.protected);
     });
     return [usable ? ok("createRaid") : no("createRaid", "pick-free")];
@@ -252,7 +252,7 @@ export function actionsFor(summary, selection, volumes = []) {
       ];
     }
     // a disk as a whole: what is done to it is done to its blocks
-    return raidPossible && row.item.free_regions.length ? [ok("createRaid")] : [];
+    return raidPossible && (row.item.free_regions || []).length ? [ok("createRaid")] : [];
   }
   const protectedReason = block.item ? firstReason(block.item) : "";
   const list = [];
@@ -307,6 +307,6 @@ export function actionsFor(summary, selection, volumes = []) {
 /** The disks that have room for an array of partitions of the same size, with the size that fits on all of them. */
 export function raidCandidates(summary) {
   return summary.disks
-    .filter((d) => d.kind === "disk" && !d.add_partition_blocked && d.free_regions.length)
+    .filter((d) => d.kind === "disk" && !d.add_partition_blocked && (d.free_regions || []).length)
     .map((d) => ({ disk: d.name, regions: d.free_regions, largest: Math.max(...d.free_regions.map((r) => r.size_sectors)) }));
 }

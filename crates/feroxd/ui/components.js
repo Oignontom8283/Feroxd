@@ -1,7 +1,7 @@
 // Pieces shared by the pages, in the manner of a classic administration console: panels with a title bar,
 // dense grids, toolbars, progress bars with their text inside, and windows with a title bar.
 
-import { h, icon, clear } from "./dom.js";
+import { h, icon, clear, movable } from "./dom.js";
 import { t } from "./i18n.js";
 
 /**
@@ -260,8 +260,9 @@ export function openDialog({ title, body, actions, onClose }) {
   dialog.addEventListener("cancel", () => setTimeout(close, 0));
   document.body.append(dialog);
   dialog.showModal();
+  movable(dialog, dialog.querySelector("header"));
   const first = dialog.querySelector("input:not([type=checkbox]), select, textarea");
-  (first || dialog.querySelector("footer .btn")).focus();
+  (first || dialog.querySelector("footer .btn") || closeButton).focus();
   return { dialog, close };
 }
 
