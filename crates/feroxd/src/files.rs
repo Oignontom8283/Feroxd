@@ -192,7 +192,7 @@ impl Share {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 kind,
                 size: if ft.is_file() { meta.len() } else { 0 },
-                modified: modified_of(&meta),
+                modified: modified_at(&dir, &entry.file_name()),
             });
         }
         out.sort_by(|a, b| {
@@ -373,11 +373,10 @@ fn rustix_fd_number(fd: &OwnedFd) -> i32 {
     fd.as_raw_fd()
 }
 
-fn modified_of(meta: &std::fs::Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+/// When a thing of a folder was last changed, in seconds since 1970. Read with rustix (`statx`), because the standard
+/// library of Rust reads it as a 32-bit `time_t` on 32-bit musl targets, wrong after January 2038.
+fn modified_at(dir: &OwnedFd, name: &std::ffi::OsStr) -> i64 {
+    rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_or(0, |s| s.st_mtime)
 }
 
 /// Gives what was made to the account of the person (the group is the one of its folder).

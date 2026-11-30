@@ -113,3 +113,27 @@ fn names_and_text_are_checked() {
         Some(60514)
     );
 }
+
+#[test]
+fn big_files_and_dates_after_2038_are_listed_as_they_are() {
+    let (dir, share) = share();
+    let file = std::fs::File::create(dir.path().join("big.bin")).unwrap();
+    // a sparse file of 5 GiB: more than 32 bits can count
+    file.set_len(5 << 30).unwrap();
+    let later = rustix::fs::Timespec {
+        tv_sec: 4_300_000_000,
+        tv_nsec: 0,
+    };
+    rustix::fs::futimens(
+        &file,
+        &rustix::fs::Timestamps {
+            last_access: later,
+            last_modification: later,
+        },
+    )
+    .unwrap();
+    let listed = share.list("").unwrap();
+    let big = listed.iter().find(|e| e.name == "big.bin").unwrap();
+    assert_eq!(big.size, 5 << 30);
+    assert_eq!(big.modified, 4_300_000_000);
+}

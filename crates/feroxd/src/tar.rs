@@ -178,14 +178,9 @@ mod tests {
             std::fs::read_to_string(dir.path().join(&long)).unwrap(),
             "abc"
         );
-        let mtime = std::fs::metadata(dir.path().join(&long))
-            .unwrap()
-            .modified()
-            .unwrap();
-        assert!(
-            mtime > std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_100_000_000),
-            "a date after 2038 survives"
-        );
+        // read with rustix: the standard library gets dates after 2038 wrong on 32-bit musl targets
+        let mtime = rustix::fs::stat(dir.path().join(&long)).unwrap().st_mtime;
+        assert_eq!(mtime, 4_200_000_000, "a date after 2038 survives");
     }
 
     #[test]

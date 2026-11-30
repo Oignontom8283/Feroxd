@@ -3,6 +3,24 @@
 //! Dates use the proleptic Gregorian calendar. The conversions follow Howard Hinnant's
 //! public-domain `days_from_civil` / `civil_from_days` algorithms.
 
+/// Seconds since 1970, right after 2038 too.
+///
+/// On 32-bit Linux the standard library of Rust (musl targets) still reads the clock with a 32-bit `time_t`, which
+/// overflows in January 2038; there the clock is read with `clock_gettime64` (through rustix) instead.
+#[must_use]
+pub fn now() -> i64 {
+    #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+    {
+        rustix::time::clock_gettime(rustix::time::ClockId::Realtime).tv_sec
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "32")))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    }
+}
+
 /// A UTC date and time with one-second precision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UtcTime {

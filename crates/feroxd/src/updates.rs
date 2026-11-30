@@ -26,9 +26,7 @@ const LOG_LINES: usize = 25;
 /// Seconds since 1970.
 #[must_use]
 pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    feroxd_core::time::now()
 }
 
 /// Only one update at a time.

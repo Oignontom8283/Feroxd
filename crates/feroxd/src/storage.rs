@@ -578,9 +578,7 @@ impl<'a> Storage<'a> {
                 ),
             ));
         }
-        let when = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let when = feroxd_core::time::now();
         let file = dir.join(format!("{disk}-{when}.sfdisk"));
         std::fs::create_dir_all(dir)
             .and_then(|()| std::fs::write(&file, &out.stdout))

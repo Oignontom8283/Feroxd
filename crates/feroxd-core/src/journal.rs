@@ -11,7 +11,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const FILE_PREFIX: &str = "feroxd-";
 const FILE_SUFFIX: &str = ".log";
@@ -103,9 +102,7 @@ pub struct Journal {
 }
 
 fn system_clock() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    u64::try_from(crate::time::now()).unwrap_or(0)
 }
 
 fn single_line(text: &str) -> String {

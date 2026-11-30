@@ -13,5 +13,9 @@ workspace = true
 
 [dependencies]
 
+# the standard library reads the clock with a 32-bit time_t there (see time::now)
+[target.'cfg(all(target_os = "linux", target_pointer_width = "32"))'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "time"] }
+
 [dev-dependencies]
 tempfile = "3"
