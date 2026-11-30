@@ -279,6 +279,12 @@ pub fn router(state: Shared) -> Router {
                 .put(home_put)
                 .layer(DefaultBodyLimit::max(limit)),
         )
+        .route(
+            "/api/me/explorer",
+            get(explorer_get)
+                .put(explorer_put)
+                .layer(DefaultBodyLimit::max(limit)),
+        )
         .route("/api/summary", get(summary))
         .route("/api/journal", get(journal_entries))
         .route("/api/journal/info", get(journal_info))
@@ -395,15 +401,16 @@ async fn security_headers(mut response: Response) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    // Only the program's own scripts and styles run; nothing is loaded from elsewhere or embedded in a page.
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
+    // a file of a share sets its own, stricter rules (see api/files.rs): they are kept
+    h.entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
+    // Only the program's own scripts and styles run; nothing is loaded from elsewhere. The windows of the explorer
+    // show files of the shares (PDF, video…) from the same site.
+    h.entry(header::CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(
             "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; \
-             base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-        ),
-    );
+             media-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ));
     h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -746,6 +753,34 @@ async fn home_put(
     state
         .webusers
         .set_home_widgets(&who.user, &body.widgets)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(Changed {
+        ok: true,
+        warning: None,
+    }))
+}
+
+/// How the person left the file explorer (`null` when they never changed anything).
+async fn explorer_get(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<Option<crate::webusers::ExplorerPrefs>>, ApiError> {
+    state
+        .webusers
+        .explorer_prefs(&who.user)
+        .map(Json)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+/// Keeps how the person left the file explorer.
+async fn explorer_put(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(body): Json<crate::webusers::ExplorerPrefs>,
+) -> Result<Json<Changed>, ApiError> {
+    state
+        .webusers
+        .set_explorer_prefs(&who.user, &body)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
     Ok(Json(Changed {
         ok: true,

@@ -8,7 +8,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use serde::{Deserialize, Serialize};
@@ -183,18 +183,126 @@ fn stream(work: impl FnOnce(&mut ChannelWriter) -> std::io::Result<()> + Send + 
     Body::new(ChannelBody { rx })
 }
 
-/// The type of a file to show in the page: only images and plain text are shown, everything else is saved.
-fn inline_type(name: &str) -> Option<&'static str> {
+/// How a file may be shown by the browser (rather than saved), by the end of its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// Images, sound and video: shown by the browser itself, nothing in them runs.
+    Media(&'static str),
+    /// PDF: the reader of the browser (it does not open in a sandboxed page, so it gets its own rules).
+    Pdf,
+    /// Text of any kind, HTML and SVG included: shown as plain text, never as a page (a page from a share would run
+    /// its scripts with the session of the person).
+    Text,
+}
+
+const TEXT_EXTENSIONS: &[&str] = &[
+    "txt",
+    "md",
+    "log",
+    "csv",
+    "tsv",
+    "json",
+    "toml",
+    "yaml",
+    "yml",
+    "ini",
+    "conf",
+    "cfg",
+    "xml",
+    "html",
+    "htm",
+    "svg",
+    "css",
+    "js",
+    "mjs",
+    "ts",
+    "py",
+    "rs",
+    "c",
+    "h",
+    "cpp",
+    "hpp",
+    "java",
+    "go",
+    "rb",
+    "php",
+    "sh",
+    "bash",
+    "bat",
+    "ps1",
+    "sql",
+    "srt",
+    "vtt",
+    "nfo",
+    "properties",
+    "env",
+];
+
+fn shown_as(name: &str) -> Option<Shown> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase())?;
-    Some(match ext.as_str() {
+    let media = match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "m4a" | "aac" => "audio/mp4",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mov" => "video/quicktime",
+        "pdf" => return Some(Shown::Pdf),
+        _ if TEXT_EXTENSIONS.contains(&ext.as_str()) => return Some(Shown::Text),
         _ => return None,
-    })
+    };
+    Some(Shown::Media(media))
+}
+
+/// The part of a file a `Range: bytes=…` header asks for, as (first byte, length); `Err` when it is outside the file.
+/// Several ranges, or anything else than bytes, are answered with the whole file (`Ok(None)`), as HTTP allows.
+fn byte_range(value: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+    let Some(text) = value.and_then(|v| v.to_str().ok()) else {
+        return Ok(None);
+    };
+    let Some(spec) = text.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let Some((first, last)) = spec.split_once('-') else {
+        return Ok(None);
+    };
+    let (first, last) = (first.trim(), last.trim());
+    let (start, end) = if first.is_empty() {
+        // the last N bytes
+        let n: u64 = last.parse().map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        (size.saturating_sub(n), size.saturating_sub(1))
+    } else {
+        let start: u64 = first.parse().map_err(|_| ())?;
+        let end = if last.is_empty() {
+            size.saturating_sub(1)
+        } else {
+            last.parse::<u64>()
+                .map_err(|_| ())?
+                .min(size.saturating_sub(1))
+        };
+        (start, end)
+    };
+    if size == 0 || start >= size || end < start {
+        return Err(());
+    }
+    Ok(Some((start, end - start + 1)))
 }
 
 fn disposition(kind: &str, name: &str) -> HeaderValue {
@@ -225,13 +333,16 @@ fn disposition(kind: &str, name: &str) -> HeaderValue {
     .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
-/// A file, to save (or to show in the page: images; anything else is sent as plain bytes to read).
+/// A file, to save, or to show in the browser (`inline`: images, sound, video, PDF, and any text as plain text), whole
+/// or the part a `Range` header asks for (to move in a video, or to go on with a download that stopped).
 async fn raw(
     State(state): State<Shared>,
     who: Authed,
     Path(name): Path<String>,
     Query(q): Query<PathQuery>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    use std::io::{Read, Seek, SeekFrom};
     who.require(&state, "files.browse")?;
     let (file, size, file_name) = blocking(move || {
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
@@ -241,24 +352,73 @@ async fn raw(
         Ok((file, size, file_name))
     })
     .await?;
-    let shown = inline_type(&file_name);
+    let range = match byte_range(headers.get(header::RANGE), size) {
+        Ok(r) => r,
+        Err(()) => {
+            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                response.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            return Ok(response);
+        }
+    };
+    let (start, length) = range.unwrap_or((0, size));
+    let shown = if q.inline { shown_as(&file_name) } else { None };
     let mut response = stream(move |w| {
         let mut file = file;
-        std::io::copy(&mut file, w).map(|_| ())
+        if start > 0 {
+            file.seek(SeekFrom::Start(start))?;
+        }
+        std::io::copy(&mut file.take(length), w).map(|_| ())
     })
     .into_response();
+    if range.is_some() {
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+        if let Ok(v) =
+            HeaderValue::from_str(&format!("bytes {start}-{}/{size}", start + length - 1))
+        {
+            response.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+    }
     let h = response.headers_mut();
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(size));
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(shown.unwrap_or("application/octet-stream")),
-    );
-    // nothing sent from a share runs in the page: not even an image of the SVG kind, which can carry scripts
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    let (mime, policy) = match shown {
+        // nothing sent from a share runs: the page that shows it is sandboxed, without scripts
+        Some(Shown::Media(mime)) => (
+            mime,
+            "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox",
+        ),
+        Some(Shown::Text) => (
+            "text/plain; charset=utf-8",
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'; sandbox",
+        ),
+        // the reader of PDF files of the browsers does not open in a sandboxed page; it runs apart from the page and
+        // nothing of the file reaches the session
+        Some(Shown::Pdf) => (
+            "application/pdf",
+            "default-src 'none'; frame-ancestors 'self'",
+        ),
+        None => (
+            "application/octet-stream",
+            "default-src 'none'; frame-ancestors 'none'; sandbox",
+        ),
+    };
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; img-src 'self'; sandbox"),
+        HeaderValue::from_static(policy),
     );
-    let kind = if q.inline && shown.is_some() {
+    // shown inside the windows of the interface (same site only)
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static(if shown.is_some() {
+            "SAMEORIGIN"
+        } else {
+            "DENY"
+        }),
+    );
+    let kind = if shown.is_some() {
         "inline"
     } else {
         "attachment"
@@ -571,4 +731,60 @@ async fn paste(
         }))
     })
     .await
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    fn r(text: &str, size: u64) -> Result<Option<(u64, u64)>, ()> {
+        byte_range(
+            Some(&HeaderValue::from_str(text).unwrap_or(HeaderValue::from_static(""))),
+            size,
+        )
+    }
+
+    #[test]
+    fn the_part_of_a_file_a_range_asks_for() {
+        assert_eq!(byte_range(None, 100), Ok(None));
+        assert_eq!(r("bytes=0-9", 100), Ok(Some((0, 10))));
+        assert_eq!(r("bytes=90-", 100), Ok(Some((90, 10))));
+        assert_eq!(r("bytes=-5", 100), Ok(Some((95, 5))));
+        assert_eq!(
+            r("bytes=50-1000", 100),
+            Ok(Some((50, 50))),
+            "the end is cut to the file"
+        );
+        assert_eq!(r("bytes=-500", 100), Ok(Some((0, 100))));
+        assert_eq!(r("bytes=100-", 100), Err(()), "starts after the end");
+        assert_eq!(r("bytes=9-3", 100), Err(()));
+        assert_eq!(
+            r("bytes=0-0", 0),
+            Err(()),
+            "nothing to give in an empty file"
+        );
+        assert_eq!(
+            r("bytes=0-1,5-6", 100),
+            Ok(None),
+            "several parts: the whole file"
+        );
+        assert_eq!(r("items=0-1", 100), Ok(None));
+        assert_eq!(r("bytes=x-1", 100), Err(()));
+        // past 4 GiB (the 32-bit NAS)
+        assert_eq!(
+            r("bytes=5000000000-", 6_000_000_000),
+            Ok(Some((5_000_000_000, 1_000_000_000)))
+        );
+    }
+
+    #[test]
+    fn pages_from_a_share_are_never_shown_as_pages() {
+        assert_eq!(shown_as("a.html"), Some(Shown::Text));
+        assert_eq!(shown_as("logo.SVG"), Some(Shown::Text));
+        assert_eq!(shown_as("x.js"), Some(Shown::Text));
+        assert_eq!(shown_as("doc.pdf"), Some(Shown::Pdf));
+        assert_eq!(shown_as("film.mp4"), Some(Shown::Media("video/mp4")));
+        assert_eq!(shown_as("setup.exe"), None);
+        assert_eq!(shown_as("noextension"), None);
+    }
 }
