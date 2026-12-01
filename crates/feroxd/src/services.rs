@@ -174,6 +174,28 @@ pub enum Action {
     Remove,
 }
 
+/// Only one package operation at a time on the machine: two `apt-get` at once fight over the same lists and caches (one
+/// fails on the lock, and a cache can end up half written).
+static APT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes the turn for a package operation. When another one is running it waits for it to end (`wait` is told once),
+/// and goes on after: nothing fails for having come second.
+pub fn apt_turn(wait: &dyn Fn()) -> std::sync::MutexGuard<'static, ()> {
+    take_turn(&APT, wait)
+}
+
+fn take_turn<'a>(lock: &'a std::sync::Mutex<()>, wait: &dyn Fn()) -> std::sync::MutexGuard<'a, ()> {
+    match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            wait();
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+    }
+}
+
 /// Does `action` to `service`, writing each command and its output with `log`.
 ///
 /// # Errors
@@ -213,37 +235,53 @@ pub fn act(
             service.packages.join(" ")
         ));
     }
-    if !has_program(runner, "systemctl") {
+    if !service.units.is_empty() && !has_program(runner, "systemctl") {
         return Err(
             "this machine has no systemd: start or stop the service with its own service manager"
                 .to_owned(),
         );
     }
-    let mut units: Vec<&str> = service.units.to_vec();
+    // a tool has no unit to start or stop: `systemctl enable --now` with nothing after it is an error
+    let units: Vec<&str> = service.units.to_vec();
+    let systemctl = |verb: &[&str]| -> Result<(), String> {
+        if units.is_empty() {
+            return Ok(());
+        }
+        let mut args = verb.to_vec();
+        args.extend(&units);
+        run("systemctl", &args, SHORT)
+    };
+    let _turn = needs_apt.then(|| {
+        apt_turn(&|| log("another package operation is running: waiting for it to end"))
+    });
+    // the caches of apt are rebuilt from the lists: a half written one is removed and the command tried again once
+    let apt = |args: &[&str]| -> Result<(), String> {
+        run("apt-get", args, LONG).or_else(|e| {
+            if runner.is_real() && e.contains("cache file is corrupted") {
+                log("the cache of apt is corrupted: it is removed and rebuilt");
+                for f in ["pkgcache.bin", "srcpkgcache.bin"] {
+                    let _ = std::fs::remove_file(Path::new("/var/cache/apt").join(f));
+                }
+                run("apt-get", args, LONG)
+            } else {
+                Err(e)
+            }
+        })
+    };
     match action {
         Action::Install => {
-            run("apt-get", &["update"], LONG)?;
+            apt(&["update"])?;
             let mut args = vec!["install", "-y", "--no-install-recommends"];
             args.extend(service.packages);
-            run("apt-get", &args, LONG)?;
-            let mut start = vec!["enable", "--now"];
-            start.append(&mut units);
-            run("systemctl", &start, SHORT)
+            apt(&args)?;
+            systemctl(&["enable", "--now"])
         }
-        Action::Start => {
-            let mut start = vec!["enable", "--now"];
-            start.append(&mut units);
-            run("systemctl", &start, SHORT)
-        }
-        Action::Stop => {
-            let mut stop = vec!["disable", "--now"];
-            stop.append(&mut units);
-            run("systemctl", &stop, SHORT)
-        }
+        Action::Start => systemctl(&["enable", "--now"]),
+        Action::Stop => systemctl(&["disable", "--now"]),
         Action::Remove => {
             let mut args = vec!["remove", "-y"];
             args.extend(service.packages);
-            run("apt-get", &args, LONG)
+            apt(&args)
         }
     }
 }
@@ -253,6 +291,37 @@ pub fn act(
 mod tests {
     use super::*;
     use feroxd_sys::exec::fake::FakeRunner;
+
+    #[test]
+    fn a_tool_without_units_is_installed_without_calling_systemctl_and_only_one_package_operation_runs() {
+        let runner = FakeRunner::new()
+            .on("apt-get --version", 0, "apt 2.6\n", "")
+            .on("apt-get", 0, "", "");
+        let tool = find("sevenzip").unwrap();
+        act(&runner, tool, Action::Install, &|_| {}).unwrap();
+        assert!(
+            !runner.calls().iter().any(|c| c.starts_with("systemctl")),
+            "{:?}",
+            runner.calls()
+        );
+        // the turn is taken: a second operation is told to wait
+        let lock = std::sync::Mutex::new(());
+        let told = std::sync::atomic::AtomicBool::new(false);
+        {
+            let _first = take_turn(&lock, &|| {});
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| {
+                    let _second = take_turn(&lock, &|| told.store(true, std::sync::atomic::Ordering::SeqCst));
+                });
+                while !told.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                // the first lets go: the second goes on
+                drop(_first);
+                waiting.join().unwrap();
+            });
+        }
+    }
 
     #[test]
     fn the_state_is_read_from_the_program_and_the_service_manager() {

@@ -273,6 +273,9 @@ impl<'a> Updater<'a> {
     }
 
     fn run_apt(&self, task: &TaskHandle) -> Result<String, String> {
+        let _turn = crate::services::apt_turn(&|| {
+            task.log("another package operation is running: waiting for it to end");
+        });
         let policy = apt_policy();
         let version = self
             .apt_version()
