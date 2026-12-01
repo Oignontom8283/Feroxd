@@ -2423,6 +2423,12 @@ fn set_password(config_path: &Path) -> ExitCode {
     if let Err(e) = result {
         return fail(&e);
     }
+    // the same password opens the shares (Samba, SFTP)
+    if let Err(e) =
+        crate::accounts::sync_admin_account(&feroxd_sys::exec::RealRunner::new(), &password, false)
+    {
+        eprintln!("the shares keep the old password of the administrator: {e}");
+    }
     let told = Config::load(config_path)
         .ok()
         .and_then(|c| crate::daemon::ask_reload(&c.state_dir).ok());

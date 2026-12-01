@@ -8,6 +8,7 @@ import { api } from "../api.js";
 import { notice, field, checkbox, openDialog, toast, button, grid, pageBar, panel } from "../components.js";
 import { accessTags } from "../access-tags.js";
 import { can } from "../perm.js";
+import { isSystem } from "../disk-model.js";
 
 let selectedName = null;
 /** A share to show at once, asked from elsewhere (the explorer's "Edit the share"): selected and lit up. */
@@ -33,13 +34,13 @@ export async function load() {
   return { samba, summary, accounts };
 }
 
-/** Folders worth suggesting: the volumes of Feroxd and what is mounted. */
+/** Folders worth suggesting: what is mounted, except what carries the system or Feroxd (the server refuses those). */
 function suggestions(summary) {
   const found = new Set();
   if (!summary) return [];
   for (const disk of summary.disks) {
-    disk.mounted_at.forEach((m) => found.add(m));
-    disk.partitions.forEach((p) => p.mounted_at.forEach((m) => found.add(m)));
+    if (!isSystem(disk)) disk.mounted_at.forEach((m) => found.add(m));
+    for (const p of disk.partitions) if (!isSystem(p)) p.mounted_at.forEach((m) => found.add(m));
   }
   return [...found].filter((m) => m !== "/").sort();
 }
@@ -108,6 +109,7 @@ function shareDialog(data, share, reload) {
     return { ...s, box };
   });
   const guest = checkbox("f-guest", t("shares.f.guest"), share ? share.guest : false);
+  guest.row.querySelector(".fcontrol").append(h("p", { class: "help" }, t("shares.f.guest_help")));
   const recycle = checkbox("f-recycle", t("shares.f.recycle"), share ? share.recycle !== false : true);
   const encrypt = checkbox("f-encrypt", t("shares.f.smb_encrypt"), share ? share.smb_encrypt !== false : true);
   // a guest has no key to encrypt with

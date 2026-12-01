@@ -64,7 +64,8 @@ In the web interface: Users, select the user, Permissions.
 Who can open a **share** is set on the share, and is separate from what somebody can do in the interface:
 
 - **Nobody** (the default for a new share): the share is not served until a user, a group or everyone is chosen.
-- **Everyone**: every user who has a password for the shares.
+- **All accounts** (`*`): every user who has a password for the shares. Visitors without a password are another setting of the share (see [shares.md](shares.md)).
+- **The administrator and the users with the permission `*`** open every share that is served, with the right to write, whatever its list says, through every service (SMB, SFTP, WebDAV, the explorer). `admin` gets for this an account of the machine that cannot log in and a password for the shares, the same as the one of the interface (made at its first login, and updated when the password changes).
 - **These users and groups**: only the ones ticked.
 
 A person who can open a share can read, write and delete in it (unless the share is read-only), without any

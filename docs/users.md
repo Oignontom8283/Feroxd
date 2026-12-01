@@ -31,7 +31,7 @@ feroxd user revoke maman          # takes that password back
 ```
 
 This only sets or deletes the **Samba password** of the account. The Linux account, its files and its own password are
-not changed. In the web interface, these accounts are in the last panel of the Users page.
+not changed. These accounts are not shown in the web interface, which lists only what Feroxd manages.
 
 The administrator (`root`) and the accounts of the system (numbers below 1000, and `nobody`) are never offered and
 always refused: a share open to `root` would open the whole machine to the network.

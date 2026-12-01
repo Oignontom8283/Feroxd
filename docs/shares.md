@@ -42,7 +42,7 @@ journal and keeps what was in force. `feroxd reload` checks the file first and s
   someone who listens to it. Clients encrypt by themselves, nothing to set on them.
 - **Signing** (Settings, Samba: Samba as a whole, `[smb] signing`, on by default): every exchange is signed, so that
   nobody on the way can change it. Encryption signs too.
-- A share open to **visitors without a password** (`guest`) cannot be encrypted, and the signing is not mandatory while
+- A share open to **visitors without a password** (`guest`) lets anyone on the network read it, with no account; the list of names then only gives rights (visitors write only where *All accounts* may). It cannot be encrypted, and the signing is not mandatory while
   one is served: a visitor has no password to make a key from.
 - Both cost processor time. Measured on a QNAP TS-219P+ (ARMv5 at 1.2 GHz, no AES instructions), reading a file:
 

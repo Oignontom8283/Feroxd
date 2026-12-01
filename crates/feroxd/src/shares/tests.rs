@@ -498,3 +498,40 @@ fn the_settings_of_samba_are_kept_beside_the_shares() {
         "the default is not written: {text}"
     );
 }
+
+#[test]
+fn the_administrator_and_the_users_with_every_permission_open_every_share() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.toml"), "bind = \"0.0.0.0:80\"\n").unwrap();
+    std::fs::write(
+        dir.path().join("users.toml"),
+        "[users.boss]\npermissions = [\"*\"]\n[users.ann]\npermissions = [\"files.browse\"]\n",
+    )
+    .unwrap();
+    let file = ShareFile::new(dir.path().join("shares.toml"));
+    let passwd = "admin:x:995:100::/:/usr/sbin/nologin\nboss:x:1001:1001::/:/bin/false\nann:x:1002:1002::/:/bin/false\n";
+    assert_eq!(file.superusers_among(passwd), ["admin", "boss"]);
+    // an account the machine does not have cannot be let in
+    assert_eq!(file.superusers_among("boss:x:1001:1::/:/bin/false\n"), ["boss"]);
+    // the administrator turned off
+    std::fs::write(dir.path().join("config.toml"), "admin_enabled = false\n").unwrap();
+    assert_eq!(file.superusers_among(passwd), ["boss"]);
+
+    let mut open = share("S", &[("ann", Right::Read)]);
+    open.let_in(&["boss".to_owned()]);
+    assert_eq!(open.right_of("boss", &[]), Some(Right::Write));
+    assert_eq!(open.right_of("ann", &[]), Some(Right::Read));
+    // a share nobody may use stays closed
+    let mut closed = share("C", &[]);
+    closed.let_in(&["boss".to_owned()]);
+    assert!(closed.access.is_empty());
+}
+
+#[test]
+fn a_share_open_to_visitors_is_read_only_for_them_and_the_list_names_who_writes() {
+    let mut s = share("V", &[("ann", Right::Write), ("bob", Right::Read)]);
+    s.guest = true;
+    let text = samba_section(&s).params.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
+    assert!(!text.contains("valid users"), "{text}");
+    assert!(text.contains("read only=yes") && text.contains("write list=ann"), "{text}");
+}

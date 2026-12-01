@@ -867,6 +867,7 @@ async fn login(
             .filter(|h| !h.is_empty())
     };
     let password = body.password;
+    let for_shares = (username == ADMIN).then(|| password.clone());
     let ok = tokio::task::spawn_blocking(move || {
         let known = hash.is_some();
         let hash = hash.unwrap_or_else(|| {
@@ -885,6 +886,16 @@ async fn login(
         return Err(ApiError::unauthorized());
     }
     state.limiter.success(ip);
+    // the administrator opens the shares with the same password: its account is made the first time it comes in
+    if let Some(password) = for_shares.filter(|_| state.runner.is_real()) {
+        let runner = state.runner.clone();
+        let journal = state.journal.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = crate::accounts::sync_admin_account(runner.as_ref(), &password, true) {
+                journal.warn("login", &format!("the account of the administrator for the shares: {e}"));
+            }
+        });
+    }
     let token = state.sessions.create(&username).map_err(|e| {
         state.journal.error("login", &e.to_string());
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "cannot open a session")
@@ -1724,6 +1735,14 @@ async fn change_own_password(
                 .credentials
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Credentials::Password(hash);
+            if let Err(e) =
+                crate::accounts::sync_admin_account(state.runner.as_ref(), &body.password, false)
+            {
+                state.journal.warn(
+                    "settings",
+                    &format!("the password of the administrator for the shares: {e}"),
+                );
+            }
         } else {
             let samba = samba_of(&state);
             let accounts = Accounts::new(

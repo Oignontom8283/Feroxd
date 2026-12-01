@@ -8,11 +8,13 @@ import { t } from "./i18n.js";
 
 const EVERYONE = "*";
 
-/** The names worth suggesting: the users, the other accounts that may open shares, the groups, everybody. */
+/** The names worth suggesting: the administrator, the users Feroxd manages, the groups, every account. */
 function candidates(accounts) {
   const list = [{ key: EVERYONE, label: t("access.everyone"), kind: "everyone" }];
-  for (const u of (accounts && accounts.users) || []) list.push({ key: u.name, label: u.name, kind: "user" });
-  for (const o of (accounts && accounts.others) || []) if (o.samba) list.push({ key: o.name, label: o.name, kind: "user" });
+  const users = ((accounts && accounts.users) || []).map((u) => u.name);
+  // the administrator is a user like the others: it has every permission, so it opens every share anyway, but it may be named
+  if (accounts && !users.includes("admin")) users.unshift("admin");
+  for (const name of users) list.push({ key: name, label: name, kind: "user" });
   for (const g of (accounts && accounts.groups) || []) list.push({ key: `@${g.name}`, label: `@${g.name}`, kind: "group" });
   return list;
 }

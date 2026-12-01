@@ -9,7 +9,6 @@ import { keysEditor } from "../sshkeys.js";
 
 let selectedUser = null;
 let selectedGroup = null;
-let selectedOther = null;
 
 export async function load() {
   const [accounts, samba, settings] = await Promise.all([api.accounts(), api.samba(), can("*") ? api.settings().catch(() => null) : null]);
@@ -127,54 +126,6 @@ function passwordDialog(user, cautious, reload) {
           if (first.value !== second.value) throw new Error(t("users.f.differ"));
           await api.setUserPassword(user.name, first.value, confirm ? confirm.input.checked : false);
           toast(t("users.password_changed", { name: user.name }));
-        },
-      },
-    ],
-  });
-}
-
-function grantDialog(other, cautious, reload) {
-  const first = h("input", { id: "o-pw1", type: "password", autocomplete: "new-password", "aria-describedby": "o-pw1-help" });
-  const second = h("input", { id: "o-pw2", type: "password", autocomplete: "new-password" });
-  const confirm = confirmRow(cautious, "o-confirm");
-  openDialog({
-    title: t("others.grant_title", { name: other.name }),
-    body: h(
-      "form",
-      { onsubmit: (e) => e.preventDefault() },
-      h("p", {}, t("others.grant_text")),
-      field("o-pw1", t("users.f.password"), first, t("users.f.password_help", passwordLimits())),
-      field("o-pw2", t("users.f.repeat"), second),
-      confirm ? confirm.row : null,
-    ),
-    actions: [
-      {
-        label: t("others.grant"),
-        kind: "primary",
-        run: async () => {
-          if (first.value !== second.value) throw new Error(t("users.f.differ"));
-          await api.grantAccess(other.name, first.value, confirm ? confirm.input.checked : false);
-          toast(t("others.granted", { name: other.name }));
-          reload();
-        },
-      },
-    ],
-  });
-}
-
-function revokeDialog(other, cautious, reload) {
-  const confirm = confirmRow(cautious, "or-confirm");
-  openDialog({
-    title: t("others.revoke_title", { name: other.name }),
-    body: h("div", {}, h("p", {}, t("others.revoke_text")), confirm ? confirm.row : null),
-    actions: [
-      {
-        label: t("others.revoke"),
-        kind: "danger",
-        run: async () => {
-          await api.revokeAccess(other.name, confirm ? confirm.input.checked : false);
-          toast(t("others.revoked", { name: other.name }));
-          reload();
         },
       },
     ],
@@ -312,8 +263,6 @@ export function render(data, { reload }) {
   const isAdmin = Boolean(picked && picked.admin);
   const user = isAdmin ? null : picked;
   const group = accounts.groups.find((g) => g.name === selectedGroup) || null;
-  if (!accounts.others.some((o) => o.name === selectedOther)) selectedOther = null;
-  const other = accounts.others.find((o) => o.name === selectedOther) || null;
 
   root.append(
     pageBar(
@@ -401,41 +350,6 @@ export function render(data, { reload }) {
       ),
     ),
   );
-  if (accounts.others.length) {
-    root.append(
-      panel(
-        t("others.title"),
-        toolbar(
-          button(t("others.grant"), { iconName: "plus", disabled: !(canChange && other), onClick: () => grantDialog(other, cautious, reload) }),
-          button(t("others.revoke"), { iconName: "trash", disabled: !(canChange && other && other.samba), onClick: () => revokeDialog(other, cautious, reload) }),
-          button(t("users.permissions_button"), { iconName: "lock", disabled: !(canChange && other && other.web_login), onClick: () => permissionsDialog(other, reload) }),
-        ),
-        grid(
-          [
-            { title: t("users.name"), cell: (o) => h("strong", {}, o.name) },
-            { title: t("users.number"), cell: (o) => String(o.uid), class: "num" },
-            { title: t("others.login"), cell: (o) => (o.login ? t("app.yes") : t("app.no")) },
-            { title: t("others.can_open"), cell: (o) => (o.samba === null ? "?" : o.samba ? t("app.yes") : t("app.no")) },
-            { title: t("users.permissions"), cell: (o) => (o.web_login ? permissionsText(o.permissions) : "") },
-          ],
-          accounts.others,
-          {
-            label: t("others.title"),
-            onSelect: (o) => {
-              selectedOther = o.name;
-              reload();
-            },
-            isSelected: (o) => o.name === selectedOther,
-            menu: (o) => [
-              { label: t("others.grant"), iconName: "plus", disabled: !canChange, reason: t("app.not_allowed"), onClick: () => grantDialog(o, cautious, reload) },
-              { label: t("others.revoke"), iconName: "trash", disabled: !(canChange && o.samba), reason: canChange ? "" : t("app.not_allowed"), onClick: () => revokeDialog(o, cautious, reload) },
-              { label: t("users.permissions_button"), iconName: "lock", disabled: !(canChange && o.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => permissionsDialog(o, reload) },
-            ],
-          },
-        ),
-      ),
-    );
-  }
   return root;
 }
 

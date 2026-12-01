@@ -270,6 +270,68 @@ pub fn validate_name(name: &str) -> Result<(), AccountError> {
     }
 }
 
+/// Gives the administrator of the interface a place among the accounts of the shares: a Linux account that cannot log
+/// in (made when the machine has none called `admin`) and a Samba password, the same as the one of the interface, so
+/// that it opens the shares like anybody else. With `only_if_missing`, nothing is done when Samba already knows it.
+///
+/// # Errors
+/// What a tool of the system refuses (Samba not installed, for one).
+pub fn sync_admin_account(
+    runner: &dyn Runner,
+    password: &str,
+    only_if_missing: bool,
+) -> Result<(), String> {
+    let run = |program: &str, args: &[&str], input: Option<&str>| -> Result<(), String> {
+        match runner.run_with_input(program, args, input, TIMEOUT) {
+            Ok(out) if out.success() => Ok(()),
+            Ok(out) => Err(format!("{program} refused: {}", out.explanation())),
+            Err(e) => Err(format!("{program}: {e}")),
+        }
+    };
+    if only_if_missing
+        && runner
+            .run("pdbedit", &["-L", "-u", ADMIN], TIMEOUT)
+            .is_ok_and(|o| o.success())
+    {
+        return Ok(());
+    }
+    let exists = fs::read_to_string(DEFAULT_PASSWD)
+        .map_err(|e| format!("{DEFAULT_PASSWD}: {e}"))?
+        .lines()
+        .any(|l| l.split(':').next() == Some(ADMIN));
+    if !exists {
+        let shell = NO_LOGIN_SHELLS
+            .iter()
+            .find(|s| std::path::Path::new(s).exists())
+            .copied()
+            .unwrap_or(NO_LOGIN_SHELLS[0]);
+        run(
+            "useradd",
+            &[
+                "--system",
+                "-U",
+                "-M",
+                "-d",
+                "/nonexistent",
+                "-s",
+                shell,
+                "-c",
+                "Feroxd administrator",
+                ADMIN,
+            ],
+            None,
+        )?;
+    }
+    run(
+        "smbpasswd",
+        &["-a", "-s", ADMIN],
+        Some(&format!("{password}\n{password}\n")),
+    )?;
+    run("smbpasswd", &["-e", ADMIN], None)?;
+    // the same password for SFTP (the account has no shell)
+    run("chpasswd", &[], Some(&format!("{ADMIN}:{password}\n")))
+}
+
 /// The name of the administrator is not a name for a user.
 fn reject_admin(name: &str) -> Result<(), AccountError> {
     if name == ADMIN {

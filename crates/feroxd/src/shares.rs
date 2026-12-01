@@ -144,6 +144,15 @@ impl ShareDef {
         self.services.iter().any(|s| s == service)
     }
 
+    /// Lets accounts that may open everything in, with the right to write. A share that nobody may use stays closed.
+    pub fn let_in(&mut self, supers: &[String]) {
+        if !self.access.is_empty() {
+            for name in supers {
+                self.access.insert(name.clone(), Right::Write);
+            }
+        }
+    }
+
     /// What `user`, member of `groups`, may do here: the most of what their name, their groups and `*` give.
     #[must_use]
     pub fn right_of(&self, user: &str, groups: &[String]) -> Option<Right> {
@@ -418,9 +427,18 @@ pub fn samba_section_in(share: &ShareDef, prepared: bool, recycle: bool) -> Sect
                 }
             }
             None => {
-                let all: Vec<String> = share.access.keys().cloned().collect();
-                add("valid users", all.join(" "));
-                if writers.is_empty() {
+                // a share open to visitors does not keep them out with a list of names: the list gives the rights
+                if !share.guest {
+                    let all: Vec<String> = share.access.keys().cloned().collect();
+                    add("valid users", all.join(" "));
+                }
+                if share.guest {
+                    // the visitors read; only those named in the write list write
+                    add("read only", "yes".to_owned());
+                    if !writers.is_empty() {
+                        add("write list", writers.join(" "));
+                    }
+                } else if writers.is_empty() {
                     add("read only", "yes".to_owned());
                 } else {
                     add("read only", "no".to_owned());
@@ -526,6 +544,50 @@ impl ShareFile {
             path: path.into(),
             shares: Mutex::new(None),
         }
+    }
+
+    /// The accounts that may open every share, whatever its list says: the administrator of the interface (unless it is
+    /// turned off) and the users that have the permission `*`, read from `config.toml` and `users.toml` beside this
+    /// file. Only those that exist on the machine as accounts can be let in.
+    #[must_use]
+    pub fn superusers(&self) -> Vec<String> {
+        self.superusers_among(
+            &std::fs::read_to_string(crate::accounts::DEFAULT_PASSWD).unwrap_or_default(),
+        )
+    }
+
+    /// [`ShareFile::superusers`], with the accounts of the machine given as the text of `/etc/passwd`.
+    #[must_use]
+    pub fn superusers_among(&self, passwd: &str) -> Vec<String> {
+        let Some(dir) = self.path.parent() else {
+            return Vec::new();
+        };
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .ok()
+                .and_then(|t| t.parse::<toml::Table>().ok())
+        };
+        let mut out = Vec::new();
+        if read("config.toml")
+            .is_some_and(|c| c.get("admin_enabled").and_then(toml::Value::as_bool) != Some(false))
+        {
+            out.push(crate::webusers::ADMIN.to_owned());
+        }
+        if let Some(users) = read("users.toml")
+            && let Some(table) = users.get("users").and_then(toml::Value::as_table)
+        {
+            for (name, record) in table {
+                let all = record
+                    .get("permissions")
+                    .and_then(toml::Value::as_array)
+                    .is_some_and(|p| p.iter().any(|x| x.as_str() == Some("*")));
+                if all && !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+        }
+        out.retain(|n| passwd.lines().any(|l| l.split(':').next() == Some(n.as_str())));
+        out
     }
 
     /// The file that goes with a configuration file: `shares.toml` in the same folder.
@@ -836,13 +898,15 @@ impl<'a> Manager<'a> {
             );
         }
         let mut any_guest = false;
-        self.sync_sftp(shares, &mut outcome);
+        let supers = self.file.superusers();
+        self.sync_sftp(shares, &supers, &mut outcome);
         for share in shares.iter().filter(|s| s.served_by("smb")) {
             match (self.check_folder)(&share.path) {
                 Ok(path) => {
                     let mut kept = share.clone();
                     let prepared = folder_prepared(&path);
                     kept.path = path;
+                    kept.let_in(&supers);
                     sections.push(samba_section_in(&kept, prepared, recycle));
                     any_guest |= share.guest;
                 }
@@ -883,7 +947,7 @@ impl<'a> Manager<'a> {
     }
 
     /// SFTP follows the shares too (only when a share uses it, or used it: else nothing is looked at).
-    fn sync_sftp(&self, shares: &[ShareDef], outcome: &mut Outcome) {
+    fn sync_sftp(&self, shares: &[ShareDef], supers: &[String], outcome: &mut Outcome) {
         let wanted = shares.iter().any(|s| s.served_by("sftp"));
         if !wanted && !Path::new(crate::sftp::DROP_IN).exists() {
             return;
@@ -894,6 +958,7 @@ impl<'a> Manager<'a> {
                 Ok(path) => {
                     let mut kept = share.clone();
                     kept.path = path;
+                    kept.let_in(supers);
                     checked.push(kept);
                 }
                 Err(why) => outcome.warnings.push(format!(
@@ -907,6 +972,15 @@ impl<'a> Manager<'a> {
             .zip(std::fs::read_to_string(crate::accounts::DEFAULT_GROUP).ok())
             .and_then(|(p, g)| crate::accounts::feroxd_accounts(&p, &g).ok())
             .unwrap_or_default();
+        // the accounts that open everything have their folder too (their account is the one of the system)
+        let mut users = users;
+        if let Ok(groups) = std::fs::read_to_string(crate::accounts::DEFAULT_GROUP) {
+            for name in supers {
+                if !users.iter().any(|(n, _)| n == name) {
+                    users.push((name.clone(), groups_of(&groups, name)));
+                }
+            }
+        }
         let settings = self.file.sftp().unwrap_or_default();
         match crate::sftp::sync(self.samba.runner(), settings, &users, &checked) {
             Ok(said) => outcome.warnings.extend(said),
