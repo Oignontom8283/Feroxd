@@ -1251,13 +1251,17 @@ impl<'a> Storage<'a> {
     }
 
     /// Makes a file system on a free disk or partition and mounts it, now and at every boot, in a folder of its own.
+    /// With `keep`, the ext4 (or ext2, ext3) file system it already holds is mounted as it is: nothing is erased (a
+    /// volume removed before comes back with its files).
     ///
     /// # Errors
-    /// If the name is not acceptable or already used, a tool is missing, or a step fails (what was done is undone).
+    /// If the name is not acceptable or already used, a tool is missing, `keep` finds no ext file system, or a step
+    /// fails (what was done is undone).
     pub fn volume_create(
         &self,
         name: &str,
         device: &Free,
+        keep: bool,
         task: &TaskHandle,
     ) -> Result<PathBuf, StorageError> {
         if !valid_label(name, 16) {
@@ -1282,7 +1286,33 @@ impl<'a> Storage<'a> {
                 format!("{} already exists", mount_point.display()),
             ));
         }
-        self.format(device, name, task)?;
+        if keep {
+            let kind = self
+                .runner
+                .run(
+                    "blkid",
+                    &["-s", "TYPE", "-o", "value", &device.path()],
+                    SHORT,
+                )
+                .map_err(|e| StorageError::new(ErrorKind::Failed, format!("blkid: {e}")))?;
+            let kind = kind.stdout.trim().to_owned();
+            if !matches!(kind.as_str(), "ext2" | "ext3" | "ext4") {
+                return Err(StorageError::new(
+                    ErrorKind::Invalid,
+                    if kind.is_empty() {
+                        format!("{} holds no file system to keep", device.name())
+                    } else {
+                        format!(
+                            "{} holds a {kind} file system: only ext4 (or ext2, ext3) is kept as a volume",
+                            device.name()
+                        )
+                    },
+                ));
+            }
+            task.log(&format!("{} keeps its {kind} file system and its files", device.name()));
+        } else {
+            self.format(device, name, task)?;
+        }
         let blkid = self
             .runner
             .run(
@@ -1298,7 +1328,7 @@ impl<'a> Storage<'a> {
         {
             return Err(StorageError::new(
                 ErrorKind::Failed,
-                "the new file system has no identifier",
+                "the file system has no identifier",
             ));
         }
         std::fs::create_dir_all(&mount_point).map_err(|e| {

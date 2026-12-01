@@ -119,7 +119,7 @@ export const api = {
   deletePartition: (name, confirm) => request("POST", `/api/partitions/${encodeURIComponent(name)}/delete`, { confirm }),
   dissolveRaid: (array, confirm) => request("POST", `/api/raid/${encodeURIComponent(array)}/dissolve`, { confirm }),
   stopRaid: (array) => request("POST", `/api/raid/${encodeURIComponent(array)}/stop`, {}),
-  createVolume: (name, device, confirm) => request("POST", "/api/volumes", { name, device, confirm }),
+  createVolume: (name, device, confirm, keep = false) => request("POST", "/api/volumes", { name, device, confirm, keep }),
   removeVolume: (name) => request("DELETE", `/api/volumes/${encodeURIComponent(name)}`),
   accounts: () => request("GET", "/api/accounts"),
   addUser: (body) => request("POST", "/api/users", body),

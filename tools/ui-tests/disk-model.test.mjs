@@ -208,3 +208,17 @@ test("the table lists every device and what is on it, like lsblk, with the ids o
   m.raids = [{ name: "md0", level: "raid1", state: "clean", degraded: 0, members: [{ device: "vda" }, { device: "vdb" }], activity: null }];
   assert.ok(treeRows(m).some((r) => r.id === "d:vda" && r.block === null));
 });
+
+test("a partitioned array shows its partitions inside, and a file system nothing mounts can be changed or kept as a volume", () => {
+  const m = machine();
+  m.disks.push(disk("md1", 4096, [part("md1p1", 1, 2048, 4000 * MIB, { holds: "fs:ext2/3/4" })], { kind: "raid" }));
+  m.disks.push(disk("vdf", 1024, [part("vdf1", 1, 2048, 1000 * MIB, { holds: "raid:md9", protected: true, protected_reasons: ["it holds a member of the RAID array md9, which this system does not use"] })]));
+  m.raids.push({ name: "md1", level: "raid1", state: "clean", degraded: 0, members: [{ device: "vdc" }], activity: null });
+  const row = diskRows(m).find((r) => r.id === "a:md1");
+  assert.deepEqual(row.blocks.map((b) => [b.name, b.state]), [["md1p1", "dormant"]]);
+  const a = Object.fromEntries(actionsFor(m, ["p:md1p1"]).map((x) => [x.id, x]));
+  for (const id of ["newVolume", "format", "deletePartition", "resize"]) assert.equal(a[id].enabled, true, id);
+  assert.equal(findBlock(m, "p:vdf1").block.state, "held", "the member of an array of another system stays locked");
+  const b = Object.fromEntries(actionsFor(m, ["p:vdf1"]).map((x) => [x.id, x]));
+  assert.equal(b.deletePartition.enabled, false);
+});

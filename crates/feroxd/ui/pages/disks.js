@@ -95,7 +95,7 @@ function blockLines(block) {
     return [head, `${size}${fs}`, `${layoutName(a ? layoutOfArray(a) : "simple")} – ${status}`];
   }
   if (block.state === "member") status = t("disks.st.member", { array: (block.holders || []).join(", ") });
-  else if (block.state === "held") status = holdsText(block.item.holds);
+  else if (block.state === "held" || block.state === "dormant") status = holdsText(block.item.holds);
   else if (block.state === "system") status = t("disks.st.system");
   else if (block.state === "mounted") status = t("disks.st.mounted");
   else status = t("disks.st.unused");

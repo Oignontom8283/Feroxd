@@ -352,7 +352,7 @@ fn a_volume_is_formatted_mounted_now_and_listed_for_the_next_boot() {
     )
     .unwrap();
     let st = storage(&runner, dir.path());
-    let mount = st.volume_create("data", &free("sdc"), &t).unwrap();
+    let mount = st.volume_create("data", &free("sdc"), false, &t).unwrap();
     assert_eq!(mount, dir.path().join("volumes").join("data"));
     assert!(mount.is_dir());
     let fstab = std::fs::read_to_string(dir.path().join("fstab")).unwrap();
@@ -388,12 +388,40 @@ fn a_volume_is_formatted_mounted_now_and_listed_for_the_next_boot() {
     );
     // the same name twice, or a bad name
     assert_eq!(
-        st.volume_create("data", &free("sdd"), &t).unwrap_err().kind,
+        st.volume_create("data", &free("sdd"), false, &t).unwrap_err().kind,
         ErrorKind::Conflict
     );
     for bad in ["", "a b", "x;y", "../x", "-x"] {
-        assert!(st.volume_create(bad, &free("sdd"), &t).is_err(), "{bad:?}");
+        assert!(st.volume_create(bad, &free("sdd"), false, &t).is_err(), "{bad:?}");
     }
+}
+
+#[test]
+fn a_volume_can_keep_the_file_system_a_partition_holds_and_nothing_is_formatted() {
+    let (_r, t) = task();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fstab"), "# system\n").unwrap();
+    let runner = FakeRunner::new()
+        .on("blkid -s TYPE", 0, "ext4\n", "")
+        .on("blkid", 0, "1c3d6b8e-0a52-4d58-9f1b-3c7a1f0e9d11\n", "")
+        .on("mount", 0, "", "");
+    let st = storage(&runner, dir.path());
+    st.volume_create("data", &free("sdc"), true, &t).unwrap();
+    assert!(
+        !runner.calls().iter().any(|c| c.starts_with("mkfs") || c.starts_with("wipefs")),
+        "{:?}",
+        runner.calls()
+    );
+    assert!(std::fs::read_to_string(dir.path().join("fstab")).unwrap().contains("# feroxd:volume data\n"));
+    // something else than ext: refused, nothing written
+    for (kind, said) in [("xfs\n", "xfs"), ("", "no file system")] {
+        let other = FakeRunner::new().on("blkid -s TYPE", 0, kind, "");
+        let e = storage(&other, dir.path())
+            .volume_create("other", &free("sdd"), true, &t)
+            .unwrap_err();
+        assert!(e.message.contains(said), "{e}");
+    }
+    assert!(!dir.path().join("volumes").join("other").exists());
 }
 
 #[test]
@@ -408,7 +436,7 @@ fn a_volume_that_cannot_be_mounted_leaves_nothing_behind() {
         .on("umount", 0, "", "")
         .on("mount", 32, "", "mount: wrong fs type\n");
     let e = storage(&runner, dir.path())
-        .volume_create("data", &free("sdc"), &t)
+        .volume_create("data", &free("sdc"), false, &t)
         .unwrap_err();
     assert!(e.message.contains("nothing is left half done"), "{e}");
     assert_eq!(
@@ -425,7 +453,7 @@ fn a_volume_that_cannot_be_mounted_leaves_nothing_behind() {
         .on("blkid", 2, "", "");
     assert!(
         storage(&no_uuid, dir.path())
-            .volume_create("data", &free("sdc"), &t)
+            .volume_create("data", &free("sdc"), false, &t)
             .is_err()
     );
     assert_eq!(
@@ -447,8 +475,8 @@ fn removing_a_volume_unmounts_it_and_forgets_it_but_keeps_the_data_and_the_other
     )
     .unwrap();
     let st = storage(&runner, dir.path());
-    st.volume_create("data", &free("sdc"), &t).unwrap();
-    st.volume_create("backup", &free("sdd"), &t).unwrap();
+    st.volume_create("data", &free("sdc"), false, &t).unwrap();
+    st.volume_create("backup", &free("sdd"), false, &t).unwrap();
     st.volume_remove("data", &t).unwrap();
     assert!(
         runner

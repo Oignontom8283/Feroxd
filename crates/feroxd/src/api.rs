@@ -2181,6 +2181,9 @@ async fn volumes_list(
 struct VolumeBody {
     name: String,
     device: String,
+    /// Mount the file system it holds instead of making a new one.
+    #[serde(default)]
+    keep: bool,
     confirm: String,
 }
 
@@ -2195,12 +2198,12 @@ async fn volume_create(
         crate::storage::check_volume_name(&body.name).map_err(storage_error)?;
         let device = crate::storage::free_device(&fresh_summary(&state), &body.device)
             .map_err(storage_error)?;
-        let name = body.name;
+        let (name, keep) = (body.name, body.keep);
         Ok(start_storage_task(
             &state,
             &who,
             format!("Create volume {name}"),
-            move |s, t| s.volume_create(&name, &device, t).map(|_| ()),
+            move |s, t| s.volume_create(&name, &device, keep, t).map(|_| ()),
         ))
     })
     .await

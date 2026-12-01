@@ -325,8 +325,10 @@ pub fn collect_summary(
                     if !mounts_known {
                         reasons.push(unreadable.to_owned());
                     }
-                    // nothing uses it here, but it holds something (the RAID arrays of another system, a file
-                    // system of another machine): never free
+                    // nothing uses it here, but it holds something. A member of the arrays of another system, an
+                    // LVM or an encrypted volume may be what makes something else work (the boot zones of an old
+                    // system live in such arrays): never free. A file system or swap space that nothing mounts
+                    // is only data: it can be changed, the confirmation by its name says what is erased.
                     let mut holds = None;
                     if reasons.is_empty()
                         && let Some(sig) = feroxd_sys::signature::probe(
@@ -335,7 +337,13 @@ pub fn collect_summary(
                             p.size_sectors.saturating_mul(512),
                         )
                     {
-                        reasons.push(format!("it holds {sig}, which this system does not use"));
+                        if !matches!(
+                            sig,
+                            feroxd_sys::signature::Signature::FileSystem(_)
+                                | feroxd_sys::signature::Signature::Swap
+                        ) {
+                            reasons.push(format!("it holds {sig}, which this system does not use"));
+                        }
                         holds = Some(sig.code());
                     }
                     dedup(&mut reasons);

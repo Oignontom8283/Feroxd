@@ -9,6 +9,14 @@ import * as fmt from "../format.js";
 import { notice, field, openDialog, toast, button } from "../components.js";
 
 /** A note that says what is unmounted first, when something is mounted from the device (`device.mounted`). */
+/** What a device holds that nothing uses (`fs:ext2/3/4`, `swap`), said before it is erased. */
+export function holdsNotice(device) {
+  if (!device || !device.holds) return null;
+  const [kind, what] = device.holds.split(/:(.*)/);
+  const text = kind === "fs" ? t("disks.st.held_fs", { kind: what }) : kind === "raid" ? t("disks.st.held_raid", { array: what }) : t(`disks.st.held_${kind}`);
+  return notice("warn", "", t("storage.holds_warn", { name: device.name, what: text.toLowerCase() }));
+}
+
 export function unmountNotice(device) {
   return device && device.mounted && device.mounted.length ? notice("info", "", t("storage.will_unmount", { paths: device.mounted.join(", ") })) : null;
 }
@@ -96,7 +104,7 @@ export function formatDialog(device, reload) {
   const label = h("input", { id: "fmt-label", type: "text", maxlength: "16", autocomplete: "off" });
   openDialog({
     title: t("storage.format_title", { name: device.name }),
-    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.format_warn", { name: device.name })), unmountNotice(device), field("fmt-label", t("storage.label"), label, t("storage.label_help")), confirm.row),
+    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.format_warn", { name: device.name })), holdsNotice(device), unmountNotice(device), field("fmt-label", t("storage.label"), label, t("storage.label_help")), confirm.row),
     actions: [{ label: t("storage.format"), kind: "danger", run: async () => { confirm.check(); await api.formatDevice(device.name, label.value.trim(), confirm.value()); started(reload); } }],
   });
 }
@@ -147,7 +155,7 @@ export function raidAddDialog(summary, device, reload) {
   const array = h("select", { id: "add-array" }, summary.raids.map((r) => h("option", { value: r.name }, `${r.name} (${r.level || "?"})`)));
   openDialog({
     title: t("storage.raid_add_title", { name: device.name }),
-    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.raid_add_warn", { name: device.name })), unmountNotice(device), field("add-array", t("storage.array"), array), confirm.row),
+    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.raid_add_warn", { name: device.name })), holdsNotice(device), unmountNotice(device), field("add-array", t("storage.array"), array), confirm.row),
     actions: [{ label: t("storage.raid_add"), kind: "danger", run: async () => { confirm.check(); await api.addToRaid(array.value, device.name, confirm.value()); started(reload); } }],
   });
 }
@@ -163,9 +171,25 @@ export function raidStopDialog(array, reload) {
 export function volumeDialog(device, reload) {
   const confirm = confirmField(device.name);
   const name = h("input", { id: "vol-name", type: "text", maxlength: "16", autocomplete: "off" });
+  // an ext file system nothing mounts (a volume removed before): it can come back with its files
+  const canKeep = Boolean(device.holds && /^fs:ext/.test(device.holds));
+  const keep = h("input", { id: "vol-keep", type: "checkbox" });
+  keep.checked = canKeep;
+  const erases = h("div", {}, notice("warn", "", t("storage.format_warn", { name: device.name })), holdsNotice(device));
+  const sync = () => (erases.hidden = keep.checked);
+  keep.addEventListener("change", sync);
+  sync();
   openDialog({
     title: t("storage.volume_title", { name: device.name }),
-    body: h("form", { onsubmit: (e) => e.preventDefault() }, notice("warn", "", t("storage.format_warn", { name: device.name })), unmountNotice(device), field("vol-name", t("storage.volume_name"), name, t("storage.volume_help")), confirm.row),
-    actions: [{ label: t("storage.volume_create"), kind: "danger", run: async () => { confirm.check(); await api.createVolume(name.value.trim(), device.name, confirm.value()); started(reload); } }],
+    body: h(
+      "form",
+      { onsubmit: (e) => e.preventDefault() },
+      canKeep ? h("label", { class: "check" }, keep, " ", t("storage.keep_files")) : null,
+      erases,
+      unmountNotice(device),
+      field("vol-name", t("storage.volume_name"), name, t("storage.volume_help")),
+      confirm.row,
+    ),
+    actions: [{ label: t("storage.volume_create"), kind: "danger", run: async () => { confirm.check(); await api.createVolume(name.value.trim(), device.name, confirm.value(), keep.checked); started(reload); } }],
   });
 }

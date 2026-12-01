@@ -29,8 +29,9 @@ export function isSystem(item) {
 
 function stateOfPartition(p) {
   if (p.held_by.length) return "member";
-  // something nothing here uses (the RAID arrays of another system): protected, never free
-  if (p.holds) return "held";
+  // something nothing here uses: the RAID arrays of another system are protected (`held`); a file system or swap
+  // space nothing mounts can be changed (`dormant`), what it holds is said before it is erased
+  if (p.holds) return p.protected ? "held" : "dormant";
   if (isSystem(p)) return "system";
   if (p.protected || p.mounted_at.length) return "mounted";
   return "free";

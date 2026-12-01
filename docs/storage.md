@@ -5,7 +5,10 @@ it is given, so it is guarded in several ways:
 
 - Only what carries the system or Feroxd is protected: the partition or array the running system lives on, the one that
   holds the Feroxd program, its configuration, its state or its journal, a partition that is part of a RAID array
-  (stop or undo the array first), and swap space. `feroxd disks` shows them as `PROTECTED`, with the reasons. Everything
+  (stop or undo the array first), swap space in use, and a member of a RAID array, an LVM or an encrypted volume of
+  another system that this one does not use (it may be what another system needs to start). `feroxd disks` shows them
+  as `PROTECTED`, with the reasons. A file system or swap space that nothing uses is not protected: the interface tells
+  what it holds before it is erased. Everything
   else can be changed, **including what is mounted**: it is unmounted first (a volume of Feroxd is removed from the
   list; a mount you wrote in `/etc/fstab` yourself is only unmounted and its line stays). This is checked again by the
   server, whatever the interface or the command line says.
@@ -76,6 +79,13 @@ feroxd volume remove data
 `/etc/fstab` (by UUID, with `nofail` so a missing disk never stops the machine from starting) and mounts it.
 `volume remove` unmounts it and deletes that line only: the data stays on the disk. A volume that is in use cannot be
 removed, and an array that holds a volume cannot be stopped.
+
+To bring back a volume that was removed, or to use a disk that already holds an ext4 file system, add `--keep`: its
+file system is mounted as it is, with its files, and nothing is formatted (the interface ticks **Keep its files**).
+
+```
+feroxd volume create data md1p1 --keep --confirm md1p1
+```
 
 ## Arrays are disks too
 

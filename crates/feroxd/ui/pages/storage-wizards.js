@@ -10,7 +10,7 @@ import * as fmt from "../format.js";
 import { notice, field, openDialog, toast, properties, checkbox } from "../components.js";
 import { raidCard } from "../widgets.js";
 import { findBlock, raidCandidates, resizeLimits, SECTOR, MIB } from "../disk-model.js";
-import { partitionDialog, formatDialog, raidAddDialog, raidStopDialog, volumeDialog, confirmField, freeDevices, unmountNotice } from "./storage-actions.js";
+import { partitionDialog, formatDialog, raidAddDialog, raidStopDialog, volumeDialog, confirmField, freeDevices, unmountNotice, holdsNotice } from "./storage-actions.js";
 
 export const ACTION_ICON = {
   newVolume: "folder",
@@ -387,6 +387,7 @@ function deletePartitionDialog(block, ctx) {
       "form",
       { onsubmit: (e) => e.preventDefault() },
       notice("warn", "", t("wiz.delete_warn", { name: block.name, disk: block.disk })),
+      holdsNotice({ name: block.name, holds: block.item.holds }),
       unmountNotice({ mounted: block.item.mounted_at }),
       confirm.row,
     ),
@@ -470,7 +471,7 @@ export function runAction(id, ctx) {
   const found = ctx.selection.map((x) => findBlock(ctx.summary, x, ctx.volumes)).filter(Boolean);
   if (found.length !== 1 || !found[0].block) return undefined;
   const { block } = found[0];
-  const device = { name: block.name, size_bytes: block.sizeSectors * SECTOR, mounted: block.item && block.item.mounted_at ? block.item.mounted_at : [] };
+  const device = { name: block.name, size_bytes: block.sizeSectors * SECTOR, mounted: block.item && block.item.mounted_at ? block.item.mounted_at : [], holds: (block.item && block.item.holds) || null };
   switch (id) {
     case "newVolume":
       if (block.type === "free") return roomWizard(block, ctx, "feroxd");

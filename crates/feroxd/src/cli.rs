@@ -343,7 +343,10 @@ pub enum VolumeAction {
         name: String,
         /// The disk or partition
         device: String,
-        /// Type the name of the device to confirm that it is erased
+        /// Keep the ext4 file system it holds and its files (a volume removed before): nothing is formatted
+        #[arg(long)]
+        keep: bool,
+        /// Type the name of the device to confirm
         #[arg(long, value_name = "NAME")]
         confirm: String,
     },
@@ -742,13 +745,14 @@ pub fn main() -> ExitCode {
             VolumeAction::Create {
                 name,
                 device,
+                keep,
                 confirm,
             } => storage_command(
                 &cli,
                 &format!("Create volume {name}"),
                 device,
                 confirm,
-                |s, free, t| s.volume_create(name, free, t).map(|_| ()),
+                |s, free, t| s.volume_create(name, free, *keep, t).map(|_| ()),
             ),
             VolumeAction::Remove { name } => volume_remove(&cli, name),
         },
