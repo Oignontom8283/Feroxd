@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 /// The services a share can be served by.
-pub const SERVICES: &[&str] = &["smb"];
+pub const SERVICES: &[&str] = &["smb", "sftp"];
 
 /// Everybody who has an account for the shares.
 pub const EVERYONE: &str = "*";
@@ -38,7 +38,7 @@ const HEADER: &str = "\
 # [share.NAME]
 # path = \"/srv/volumes/data/photos\"   # an existing folder
 # description = \"\"                   # optional
-# services = [\"smb\"]                  # smb
+# services = [\"smb\"]                  # smb, sftp
 # guest = false                       # true: no password needed (Samba)
 # smb_encrypt = true                  # Samba: the traffic is encrypted (slow on an old processor)
 #
@@ -176,6 +176,8 @@ struct FileContent {
     share: BTreeMap<String, ShareDef>,
     #[serde(default)]
     smb: SmbSettings,
+    #[serde(default)]
+    sftp: crate::sftp::SftpSettings,
 }
 
 /// Checks the name of a share: what Samba accepts, and what is safe in a file name.
@@ -586,11 +588,42 @@ impl ShareFile {
         }
     }
 
-    /// Writes the settings of Samba as a whole (`[smb]`), keeping the rest of the file.
+    /// The settings of SFTP (`[sftp]`), read from the file now.
+    ///
+    /// # Errors
+    /// What is wrong with the file.
+    pub fn sftp(&self) -> Result<crate::sftp::SftpSettings, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => toml::from_str::<FileContent>(&text)
+                .map(|c| c.sftp)
+                .map_err(|e| format!("{}: {e}", self.path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(crate::sftp::SftpSettings::default())
+            }
+            Err(e) => Err(format!("cannot read {}: {e}", self.path.display())),
+        }
+    }
+
+    /// Writes the settings of SFTP (`[sftp]`), keeping the rest of the file.
     ///
     /// # Errors
     /// If the file cannot be read or written.
-    pub fn set_smb(&self, settings: SmbSettings) -> Result<(), String> {
+    pub fn set_sftp(&self, settings: crate::sftp::SftpSettings) -> Result<(), String> {
+        self.edit_table(
+            "sftp",
+            settings == crate::sftp::SftpSettings::default(),
+            |t| {
+                t["passwords"] = value(settings.passwords);
+            },
+        )
+    }
+
+    fn edit_table(
+        &self,
+        name: &str,
+        default: bool,
+        fill: impl FnOnce(&mut Table),
+    ) -> Result<(), String> {
         let text = match std::fs::read_to_string(&self.path) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HEADER.to_owned(),
@@ -599,15 +632,25 @@ impl ShareFile {
         let mut doc: DocumentMut = text
             .parse()
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
-        if settings == SmbSettings::default() {
-            doc.remove("smb");
+        if default {
+            doc.remove(name);
         } else {
             let mut t = Table::new();
-            t["signing"] = value(settings.signing);
-            doc["smb"] = Item::Table(t);
+            fill(&mut t);
+            doc[name] = Item::Table(t);
         }
         crate::fsutil::write_atomic(&self.path, &doc.to_string(), 0o644)
             .map_err(|e| format!("cannot write {}: {e}", self.path.display()))
+    }
+
+    /// Writes the settings of Samba as a whole (`[smb]`), keeping the rest of the file.
+    ///
+    /// # Errors
+    /// If the file cannot be read or written.
+    pub fn set_smb(&self, settings: SmbSettings) -> Result<(), String> {
+        self.edit_table("smb", settings == SmbSettings::default(), |t| {
+            t["signing"] = value(settings.signing);
+        })
     }
 
     /// Reads the file again. When it is not acceptable, what was in memory stays.
@@ -793,6 +836,7 @@ impl<'a> Manager<'a> {
             );
         }
         let mut any_guest = false;
+        self.sync_sftp(shares, &mut outcome);
         for share in shares.iter().filter(|s| s.served_by("smb")) {
             match (self.check_folder)(&share.path) {
                 Ok(path) => {
@@ -836,6 +880,38 @@ impl<'a> Manager<'a> {
         let applied = self.samba.apply_generated(&globals, &sections, confirmed)?;
         outcome.warnings.extend(applied.warning);
         Ok(outcome)
+    }
+
+    /// SFTP follows the shares too (only when a share uses it, or used it: else nothing is looked at).
+    fn sync_sftp(&self, shares: &[ShareDef], outcome: &mut Outcome) {
+        let wanted = shares.iter().any(|s| s.served_by("sftp"));
+        if !wanted && !Path::new(crate::sftp::DROP_IN).exists() {
+            return;
+        }
+        let mut checked = Vec::new();
+        for share in shares.iter().filter(|s| s.served_by("sftp")) {
+            match (self.check_folder)(&share.path) {
+                Ok(path) => {
+                    let mut kept = share.clone();
+                    kept.path = path;
+                    checked.push(kept);
+                }
+                Err(why) => outcome.warnings.push(format!(
+                    "share {:?} is not served by SFTP: {why}",
+                    share.name
+                )),
+            }
+        }
+        let users = std::fs::read_to_string(crate::accounts::DEFAULT_PASSWD)
+            .ok()
+            .zip(std::fs::read_to_string(crate::accounts::DEFAULT_GROUP).ok())
+            .and_then(|(p, g)| crate::accounts::feroxd_accounts(&p, &g).ok())
+            .unwrap_or_default();
+        let settings = self.file.sftp().unwrap_or_default();
+        match crate::sftp::sync(self.samba.runner(), settings, &users, &checked) {
+            Ok(said) => outcome.warnings.extend(said),
+            Err(e) => outcome.warnings.push(e),
+        }
     }
 
     /// Applies what the file says now (after it was read again, or when Feroxd starts).

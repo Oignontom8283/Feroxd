@@ -69,6 +69,11 @@ pub enum Command {
         #[command(subcommand)]
         action: SambaAction,
     },
+    /// SFTP: the accounts of the shares reach their shares through OpenSSH
+    Sftp {
+        #[command(subcommand)]
+        action: SftpAction,
+    },
     /// The shares Samba serves
     Share {
         #[command(subcommand)]
@@ -369,6 +374,31 @@ pub enum SambaAction {
     },
 }
 
+/// What to do with SFTP.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum SftpAction {
+    /// Show whether OpenSSH is there, how accounts log in, and the keys of this machine (to check a first connection)
+    Status,
+    /// Change how the accounts log in
+    Set {
+        /// With their password or a key
+        #[arg(long, conflicts_with = "no_passwords")]
+        passwords: bool,
+        /// With a key only
+        #[arg(long)]
+        no_passwords: bool,
+    },
+    /// Show the SSH keys of a user, or replace them (with --set: the lines of an authorized_keys file, on the
+    /// standard input; nothing removes them all)
+    Keys {
+        /// The user
+        name: String,
+        /// Replace the keys by the ones read on the standard input
+        #[arg(long)]
+        set: bool,
+    },
+}
+
 /// What to do with shares.
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum ShareAction {
@@ -526,6 +556,14 @@ pub fn main() -> ExitCode {
                 (*signing || *no_signing).then_some(*signing),
                 *confirm,
             ),
+        },
+        Command::Sftp { action } => match action {
+            SftpAction::Status => sftp_status(&cli),
+            SftpAction::Set {
+                passwords,
+                no_passwords,
+            } => sftp_set(&cli, (*passwords || *no_passwords).then_some(*passwords)),
+            SftpAction::Keys { name, set } => sftp_keys(&cli, name, *set),
         },
         Command::Share { action } => match action {
             ShareAction::List => share_list(&cli),
@@ -1044,6 +1082,109 @@ fn samba_set(cli: &Cli, signing: Option<bool>, confirm: bool) -> ExitCode {
         "Samba signs only when the client wants it"
     };
     change_shares(cli, done, confirm, |_| Ok(()))
+}
+
+fn sftp_status(cli: &Cli) -> ExitCode {
+    let settings = match share_file(cli).sftp() {
+        Ok(s) => s,
+        Err(e) => return report_error(cli, &e),
+    };
+    let o = crate::sftp::overview(settings);
+    if cli.json {
+        print_json(&o);
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "OpenSSH:   {}",
+        if o.installed {
+            "installed"
+        } else {
+            "not installed (package openssh-server)"
+        }
+    );
+    println!(
+        "Log in:    {}",
+        if o.settings.passwords {
+            "password or key"
+        } else {
+            "key only"
+        }
+    );
+    for k in &o.host_keys {
+        println!("Host key:  {} {}", k.fingerprint, k.kind);
+    }
+    if let Some(p) = &o.problem {
+        println!("Problem:   {p}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn sftp_set(cli: &Cli, passwords: Option<bool>) -> ExitCode {
+    let Some(passwords) = passwords else {
+        return report_error(cli, "nothing to change: give --passwords or --no-passwords");
+    };
+    if let Err(e) = share_file(cli).set_sftp(crate::sftp::SftpSettings { passwords }) {
+        return report_error(cli, &e);
+    }
+    let done = if passwords {
+        "SFTP accepts passwords and keys"
+    } else {
+        "SFTP accepts keys only"
+    };
+    change_shares(cli, done, false, |_| Ok(()))
+}
+
+fn sftp_keys(cli: &Cli, name: &str, set: bool) -> ExitCode {
+    let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+    let known = crate::accounts::feroxd_accounts(
+        &read(crate::accounts::DEFAULT_PASSWD),
+        &read(crate::accounts::DEFAULT_GROUP),
+    )
+    .is_ok_and(|l| l.iter().any(|(n, _)| n == name));
+    if !known {
+        return report_error(
+            cli,
+            &format!("{name} is not a user created by Feroxd: SFTP keys are for those only"),
+        );
+    }
+    if set {
+        let mut text = String::new();
+        if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text) {
+            return report_error(cli, &format!("cannot read the standard input: {e}"));
+        }
+        return match crate::sftp::set_keys(name, &text) {
+            Ok(n) => {
+                if let Some(journal) = journal_of(cli) {
+                    journal.info(
+                        "sftp",
+                        &format!("{n} SSH key(s) of {name} set from the command line"),
+                    );
+                }
+                print_applied(
+                    cli,
+                    &format!("{n} key(s) of {name} kept"),
+                    None,
+                    serde_json::json!({ "keys": n }),
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(cli, &e),
+        };
+    }
+    let keys: Vec<crate::sftp::PublicKey> = crate::sftp::keys_of(name)
+        .lines()
+        .filter_map(|l| crate::sftp::read_key(l).ok())
+        .collect();
+    if cli.json {
+        print_json(&keys);
+    } else if keys.is_empty() {
+        println!("{name} has no SSH key");
+    } else {
+        for k in keys {
+            println!("{} {} {}", k.fingerprint, k.kind, k.comment);
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn share_file(cli: &Cli) -> crate::shares::ShareFile {

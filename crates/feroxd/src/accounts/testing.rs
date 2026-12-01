@@ -1,7 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 //! A pretend system for the tests: `/etc/passwd`, `/etc/group` and a Samba password list in a folder, and the
-//! tools that change them (`useradd`, `groupadd`, `gpasswd`, `userdel`, `groupdel`, `smbpasswd`, `pdbedit`).
+//! tools that change them (`useradd`, `groupadd`, `gpasswd`, `userdel`, `groupdel`, `smbpasswd`, `pdbedit`,
+//! `chpasswd`).
 
 use crate::samba::testing::{SMB_CONF, main_in, samba_runner};
 use feroxd_sys::exec::Output;
@@ -204,6 +205,8 @@ pub fn fake(version: &str) -> Fake {
             write_lines(&samba_db(&d6), &db);
             ok()
         })
+        // the Linux password (for SFTP): read on the standard input, nothing to keep here
+        .on_with("chpasswd", move |_| ok())
         .on_with("pdbedit -L", move |_| {
             let db = read_lines(&samba_db(&d7));
             Output {

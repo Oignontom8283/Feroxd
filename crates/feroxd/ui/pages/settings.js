@@ -8,13 +8,14 @@ import { panel, properties, notice, pageBar, button, toast, field, openDialog, c
 import { can } from "../perm.js";
 
 export async function load() {
-  const [settings, samba, updates, services] = await Promise.all([
+  const [settings, samba, updates, services, sftp] = await Promise.all([
     api.settings(),
     api.samba(),
     can("updates.view") ? api.updates().catch(() => null) : Promise.resolve(null),
     api.services().catch(() => []),
+    api.sftp().catch(() => null),
   ]);
-  return { settings, samba, updates, services };
+  return { settings, samba, updates, services, sftp };
 }
 
 /** The settings that can be changed, as the form shows them: [key, kind, label, help]. */
@@ -158,7 +159,7 @@ function servicesPanel(services, reload) {
     } else {
       buttons.push(button(t("services.start"), { iconName: "power", disabled: !manage, onClick: () => act(svc, "start", t("services.start_title", { name: svc.label }), t("services.start_text"), false) }));
     }
-    if (svc.installed) {
+    if (svc.installed && svc.removable) {
       const bin = button("", { iconName: "trash", disabled: !manage || !svc.can_install, onClick: () => act(svc, "remove", t("services.remove_title", { name: svc.label }), t("services.remove_text"), true) });
       bin.title = t("services.remove");
       bin.setAttribute("aria-label", t("services.remove"));
@@ -202,6 +203,31 @@ function sambaPanel(samba, reload) {
   );
 }
 
+/** SFTP: how the accounts log in, and the keys of this machine to check the first connection. */
+function sftpPanel(sftp, reload) {
+  if (!sftp || !sftp.installed) return null;
+  const passwords = checkbox("sftp-passwords", t("settings.sftp.passwords"), sftp.settings.passwords);
+  passwords.input.disabled = !can("shares.manage");
+  passwords.input.addEventListener("change", async () => {
+    passwords.input.disabled = true;
+    try {
+      const answer = await api.setSftpSettings({ passwords: passwords.input.checked });
+      if (answer && answer.warning) toast(answer.warning, "error");
+      else toast(t("settings.saved"));
+    } catch (e) {
+      toast(e.message, "error");
+      passwords.input.checked = !passwords.input.checked;
+    }
+    reload();
+  });
+  return panel(
+    "SFTP",
+    sftp.problem ? notice("warn", t("settings.sftp.problem"), h("p", {}, sftp.problem)) : null,
+    properties(sftp.host_keys.map((k) => [k.kind, h("code", {}, k.fingerprint)])),
+    h("div", { class: "settings-form" }, passwords.row),
+  );
+}
+
 function updatesPanel(updates, reload) {
   if (!updates) return null;
   const last = updates.last;
@@ -241,7 +267,7 @@ export function render(data, { reload }) {
       "div",
       { class: "cols" },
       h("div", { class: "col" }, configPanel(data.settings, reload)),
-      h("div", { class: "col" }, servicesPanel(data.services, reload), sambaPanel(data.samba, reload), updatesPanel(data.updates, reload)),
+      h("div", { class: "col" }, servicesPanel(data.services, reload), sambaPanel(data.samba, reload), sftpPanel(data.sftp, reload), updatesPanel(data.updates, reload)),
     ),
   );
   return root;

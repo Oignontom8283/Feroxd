@@ -203,6 +203,31 @@ fn parse_group(text: &str) -> Result<Vec<GroupLine>, AccountError> {
     Ok(out)
 }
 
+/// The accounts Feroxd created, each with the names of its groups (from the texts of `/etc/passwd` and
+/// `/etc/group`): the ones SFTP locks in their folder.
+///
+/// # Errors
+/// A line of either file that cannot be read.
+pub fn feroxd_accounts(
+    passwd: &str,
+    group: &str,
+) -> Result<Vec<(String, Vec<String>)>, AccountError> {
+    let users = parse_passwd(passwd)?;
+    let groups = parse_group(group)?;
+    Ok(users
+        .iter()
+        .filter(|u| owned(u))
+        .map(|u| {
+            let mine = groups
+                .iter()
+                .filter(|g| g.gid == u.gid || g.members.iter().any(|m| m == &u.name))
+                .map(|g| g.name.clone())
+                .collect();
+            (u.name.clone(), mine)
+        })
+        .collect())
+}
+
 fn in_range(id: u32) -> bool {
     (ID_START..=ID_END).contains(&id)
 }
@@ -601,6 +626,8 @@ impl<'a> Accounts<'a> {
                     Some(&format!("{password}\n{password}\n")),
                 )
             })
+            // the same password for SFTP (the account still has no shell)
+            .and_then(|()| self.run("chpasswd", &[], Some(&format!("{name}:{password}\n"))))
             .and_then(|()| {
                 for g in groups {
                     self.run("gpasswd", &["-a", name, g], None)?;
@@ -745,6 +772,8 @@ impl<'a> Accounts<'a> {
             Some(&format!("{password}\n{password}\n")),
         )?;
         self.run("smbpasswd", &["-e", name], None)?;
+        // the same password for SFTP (the account still has no shell)
+        self.run("chpasswd", &[], Some(&format!("{name}:{password}\n")))?;
         self.keep_login(name, &hash)
     }
 

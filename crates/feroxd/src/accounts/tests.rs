@@ -81,9 +81,12 @@ fn the_password_goes_to_the_standard_input_and_never_to_the_arguments() {
         f.runner.calls()
     );
     let inputs = f.runner.inputs();
-    assert_eq!(inputs.len(), 1, "{inputs:?}");
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
     assert!(inputs[0].0.starts_with("smbpasswd -a -s anna"));
     assert_eq!(inputs[0].1, format!("{PW}\n{PW}\n"));
+    // the same password for SFTP, on the standard input too
+    assert!(inputs[1].0.starts_with("chpasswd"));
+    assert_eq!(inputs[1].1, format!("anna:{PW}\n"));
 }
 
 #[test]

@@ -350,6 +350,20 @@ pub fn router(state: Shared) -> Router {
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
         .route("/api/samba/settings", put(samba_settings))
+        .route("/api/sftp", get(sftp_overview))
+        .route("/api/sftp/settings", put(sftp_settings))
+        .route(
+            "/api/me/ssh-keys",
+            get(own_keys)
+                .put(set_own_keys)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/users/{name}/ssh-keys",
+            get(user_keys)
+                .put(set_user_keys)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route("/api/shares/{name}/prepare", post(share_prepare))
         .route(
             "/api/admin",
@@ -734,6 +748,8 @@ struct Me {
     /// How many characters a password has, for the forms.
     password_min_length: u16,
     password_max_length: u16,
+    /// An account of the shares created by Feroxd: it can have SSH keys for SFTP.
+    sftp: bool,
 }
 
 /// Who is logged in, and what they may do. The interface shows only what they can use.
@@ -741,6 +757,7 @@ async fn me(State(state): State<Shared>, who: Authed) -> Json<Me> {
     Json(Me {
         permissions: who.permissions(&state),
         admin: who.user == ADMIN,
+        sftp: who.user != ADMIN && sftp_account(&state, &who.user).is_ok(),
         password_min_length: state.policy().min,
         password_max_length: state.policy().max,
         hostname: state
@@ -2541,12 +2558,181 @@ async fn account_change(
             samba_error(e)
         })?;
         state.journal.info("accounts", &done);
+        // what an account sees over SFTP follows its groups (and a new account gets its folder)
+        let check = folder_check(&state);
+        match crate::shares::Manager::new(&state.shares, &samba, &check).apply_file(false) {
+            Ok(o) => {
+                for w in &o.warnings {
+                    state.journal.warn("shares", w);
+                }
+            }
+            Err(e) => state.journal.warn("shares", &e),
+        }
         Ok(Json(Changed {
             ok: true,
             warning: None,
         }))
     })
     .await
+}
+
+// --------------------------------------------------------------------------------------------------------- SFTP
+
+async fn sftp_overview(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<crate::sftp::Overview>, ApiError> {
+    who.require(&state, "shares.view")?;
+    blocking(move || {
+        let settings = state.shares.sftp().unwrap_or_default();
+        Ok(Json(crate::sftp::overview(settings)))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SftpSettingsBody {
+    passwords: bool,
+}
+
+/// Changes how the accounts log in over SFTP, and applies it.
+async fn sftp_settings(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(b): Json<SftpSettingsBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "shares.manage")?;
+    blocking(move || {
+        state
+            .shares
+            .set_sftp(crate::sftp::SftpSettings {
+                passwords: b.passwords,
+            })
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        state.journal.info(
+            "sftp",
+            &format!(
+                "{} made SFTP accept {}",
+                who.user,
+                if b.passwords {
+                    "passwords and keys"
+                } else {
+                    "keys only"
+                }
+            ),
+        );
+        let samba = samba_of(&state);
+        let check = folder_check(&state);
+        let warnings =
+            match crate::shares::Manager::new(&state.shares, &samba, &check).apply_file(false) {
+                Ok(o) => o.warnings,
+                Err(e) => vec![e],
+            };
+        Ok(Json(Changed {
+            ok: true,
+            warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+        }))
+    })
+    .await
+}
+
+#[derive(Serialize)]
+struct KeysView {
+    keys: String,
+    parsed: Vec<crate::sftp::PublicKey>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeysBody {
+    keys: String,
+}
+
+/// Whether `name` is an account Feroxd created (the only ones SFTP serves).
+fn sftp_account(state: &AppState, name: &str) -> Result<(), ApiError> {
+    let read = |p: &PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+    let accounts = crate::accounts::feroxd_accounts(
+        &read(&state.account_files.0),
+        &read(&state.account_files.1),
+    )
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.message))?;
+    if accounts.iter().any(|(n, _)| n == name) {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            format!(
+                "{name} is not a user of the shares created by Feroxd: SFTP keys are for those only"
+            ),
+        ))
+    }
+}
+
+fn keys_view(name: &str) -> KeysView {
+    let keys = crate::sftp::keys_of(name);
+    let parsed = keys
+        .lines()
+        .filter_map(|l| crate::sftp::read_key(l).ok())
+        .collect();
+    KeysView { keys, parsed }
+}
+
+fn store_keys(
+    state: &AppState,
+    by: &str,
+    name: &str,
+    keys: &str,
+) -> Result<Json<Changed>, ApiError> {
+    sftp_account(state, name)?;
+    let n =
+        crate::sftp::set_keys(name, keys).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+    state
+        .journal
+        .info("sftp", &format!("{by} set {n} SSH key(s) of {name}"));
+    Ok(Json(Changed {
+        ok: true,
+        warning: None,
+    }))
+}
+
+async fn own_keys(State(state): State<Shared>, who: Authed) -> Result<Json<KeysView>, ApiError> {
+    blocking(move || {
+        sftp_account(&state, &who.user)?;
+        Ok(Json(keys_view(&who.user)))
+    })
+    .await
+}
+
+async fn set_own_keys(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(b): Json<KeysBody>,
+) -> Result<Json<Changed>, ApiError> {
+    blocking(move || store_keys(&state, &who.user, &who.user, &b.keys)).await
+}
+
+async fn user_keys(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<KeysView>, ApiError> {
+    who.require(&state, "users.view")?;
+    blocking(move || {
+        sftp_account(&state, &name)?;
+        Ok(Json(keys_view(&name)))
+    })
+    .await
+}
+
+async fn set_user_keys(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(b): Json<KeysBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
+    blocking(move || store_keys(&state, &who.user, &name, &b.keys)).await
 }
 
 async fn accounts_overview(

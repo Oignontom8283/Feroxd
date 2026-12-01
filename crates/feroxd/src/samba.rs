@@ -348,6 +348,12 @@ impl<'a> Samba<'a> {
         )
     }
 
+    /// The runner of the tools of the system Samba uses.
+    #[must_use]
+    pub fn runner(&self) -> &'a dyn Runner {
+        self.runner
+    }
+
     fn run(&self, program: &str, args: &[&str]) -> io::Result<feroxd_sys::exec::Output> {
         self.runner.run(program, args, TIMEOUT)
     }
