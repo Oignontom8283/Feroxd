@@ -94,26 +94,42 @@ impl AppState {
             .clone()
     }
 
-    /// Reads the files again, as `feroxd reload` (or `SIGHUP`) asks: the login of the administrator, the users of the
+    /// The login of the administrator, from the configuration read again.
+    fn reload_credentials(&self, config: &crate::config::Config, said: &mut Vec<String>) {
+        match config.credentials() {
+            Ok(c) => {
+                self.set_admin_enabled(config.admin_enabled);
+                self.set_policy(config.password_policy());
+                if !config.admin_enabled {
+                    self.sessions.revoke_user(ADMIN);
+                }
+                *self
+                    .credentials
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = c;
+            }
+            Err(e) => said.push(format!("{}: {e}", self.config_path.display())),
+        }
+    }
+
+    /// Reads the files again, as `feroxd reload` (or `SIGHUP`) asks: the login of the administrator, the certificate, the users of the
     /// interface, the shares (and what Samba serves). A file that is not acceptable is said and the memory keeps the
     /// last good one. Some settings (the address, the folders, the limits) take a restart: they are said too.
     pub fn reload(&self) -> Vec<String> {
         let mut said = Vec::new();
         match crate::config::Config::load(&self.config_path) {
-            Ok(config) => match config.credentials() {
-                Ok(c) => {
-                    self.set_admin_enabled(config.admin_enabled);
-                    self.set_policy(config.password_policy());
-                    if !config.admin_enabled {
-                        self.sessions.revoke_user(ADMIN);
-                    }
-                    *self
-                        .credentials
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = c;
+            Ok(config) => {
+                crate::limits::set_proxies(config.proxies());
+                // a certificate changed or renewed: served from the next connection (starting HTTPS needs a restart)
+                if let Some((cert, key)) = config.cert_files(&self.config_path)
+                    && let Err(e) = crate::tls::load_into_slot(&cert, &key)
+                {
+                    said.push(format!(
+                        "the certificate cannot be used: {e} (the one in force is kept)"
+                    ));
                 }
-                Err(e) => said.push(format!("{}: {e}", self.config_path.display())),
-            },
+                self.reload_credentials(&config, &mut said);
+            }
             Err(e) => said.push(format!(
                 "{}: {e} (the settings in force are kept)",
                 self.config_path.display()
@@ -249,6 +265,31 @@ impl AppState {
     }
 }
 
+/// Makes again the certificates made here that end within a month, and serves the new one when it is the one of
+/// HTTPS (once an hour).
+pub fn renew_certificates(state: &AppState) {
+    let store = crate::certs::Store::new(crate::certs::dir_beside(&state.config_path));
+    let now = feroxd_core::time::now();
+    for name in store.due(now) {
+        match store.renew(&name, now) {
+            Ok(_) => state
+                .journal
+                .info("certificates", &format!("{name} renewed")),
+            Err(e) => state
+                .journal
+                .warn("certificates", &format!("{name} could not be renewed: {e}")),
+        }
+    }
+    if let Ok(config) = crate::config::Config::load(&state.config_path)
+        && let Some((cert, key)) = config.cert_files(&state.config_path)
+        && let Err(e) = crate::tls::load_into_slot(&cert, &key)
+    {
+        state
+            .journal
+            .warn("certificates", &format!("the certificate of HTTPS: {e}"));
+    }
+}
+
 /// The router with all routes.
 pub fn router(state: Shared) -> Router {
     // what a request may weigh: enough for the longest password a configuration can allow
@@ -350,6 +391,17 @@ pub fn router(state: Shared) -> Router {
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
         .route("/api/samba/settings", put(samba_settings))
+        .route("/api/certs", get(certs_list))
+        .route("/api/certs/authority", post(cert_authority))
+        .route("/api/certs/certificate", post(cert_create))
+        .route(
+            "/api/certs/import",
+            post(cert_import).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/api/certs/use", put(cert_use))
+        .route("/api/certs/{name}", delete(cert_remove))
+        .route("/api/certs/{name}/renew", post(cert_renew))
+        .route("/api/certs/{name}/download", get(cert_download))
         .route("/api/sftp", get(sftp_overview))
         .route("/api/sftp/settings", put(sftp_settings))
         .route(
@@ -451,10 +503,17 @@ async fn webdav(state: Shared, request: axum::extract::Request) -> Response {
     if !served {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let ip = request
+    let peer = request
         .extensions()
-        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map_or(std::net::IpAddr::from([0, 0, 0, 0]), |c| c.0.ip());
+        .get::<ConnectInfo<crate::limits::Peer>>()
+        .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |c| c.0.0);
+    let ip = crate::limits::client_of(
+        peer,
+        request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok()),
+    );
     let Some((name, password)) = crate::webdav::basic(
         request
             .headers()
@@ -640,12 +699,15 @@ impl<S: Send + Sync> FromRequestParts<S> for Client {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            parts
-                .extensions
-                .get::<ConnectInfo<crate::limits::Peer>>()
-                .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |c| c.0.0),
-        ))
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<crate::limits::Peer>>()
+            .map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |c| c.0.0);
+        let forwarded = parts
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok());
+        Ok(Self(crate::limits::client_of(peer, forwarded)))
     }
 }
 
@@ -3029,3 +3091,279 @@ pub(crate) mod files;
 
 #[cfg(test)]
 mod tests;
+
+// -------------------------------------------------------------------------------------------------- certificates
+
+fn cert_store(state: &AppState) -> crate::certs::Store {
+    crate::certs::Store::new(crate::certs::dir_beside(&state.config_path))
+}
+
+#[derive(Serialize)]
+struct CertsView {
+    certs: Vec<crate::certs::Info>,
+    /// The certificate HTTPS is served with (a name of the list), if one is chosen there.
+    in_use: Option<String>,
+    /// HTTPS is served now (it starts with the service).
+    https_running: bool,
+    https_bind: String,
+    http: crate::config::HttpMode,
+}
+
+async fn certs_list(State(state): State<Shared>, who: Authed) -> Result<Json<CertsView>, ApiError> {
+    who.require(&state, "settings.view")?;
+    blocking(move || {
+        let config = crate::config::Config::load(&state.config_path)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok(Json(CertsView {
+            certs: cert_store(&state).list(),
+            in_use: config.certificate.clone(),
+            https_running: crate::tls::slot().is_set(),
+            https_bind: config.https_bind,
+            http: config.http,
+        }))
+    })
+    .await
+}
+
+fn cert_done(
+    state: &AppState,
+    who: &str,
+    what: &str,
+    r: Result<crate::certs::Info, String>,
+) -> Result<Json<crate::certs::Info>, ApiError> {
+    match r {
+        Ok(info) => {
+            state
+                .journal
+                .info("certificates", &format!("{who}: {what} {}", info.name));
+            Ok(Json(info))
+        }
+        Err(e) => Err(ApiError::new(StatusCode::BAD_REQUEST, e)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityBody {
+    name: String,
+    common_name: String,
+    #[serde(default = "ten")]
+    years: u32,
+}
+
+const fn ten() -> u32 {
+    10
+}
+
+async fn cert_authority(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(b): Json<AuthorityBody>,
+) -> Result<Json<crate::certs::Info>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    blocking(move || {
+        let r = cert_store(&state).create_authority(
+            &b.name,
+            b.common_name.trim(),
+            b.years,
+            feroxd_core::time::now(),
+        );
+        cert_done(&state, &who.user, "made the certificate authority", r)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CertificateBody {
+    name: String,
+    authority: String,
+    names: Vec<String>,
+    #[serde(default = "most_days")]
+    days: u32,
+}
+
+const fn most_days() -> u32 {
+    crate::certs::MAX_DAYS
+}
+
+async fn cert_create(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(b): Json<CertificateBody>,
+) -> Result<Json<crate::certs::Info>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    blocking(move || {
+        let names: Vec<String> = b
+            .names
+            .iter()
+            .map(|n| n.trim().to_owned())
+            .filter(|n| !n.is_empty())
+            .collect();
+        let r = cert_store(&state).create_certificate(
+            &b.name,
+            &b.authority,
+            &names,
+            b.days,
+            feroxd_core::time::now(),
+        );
+        cert_done(&state, &who.user, "made the certificate", r)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportBody {
+    name: String,
+    cert: String,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+async fn cert_import(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(b): Json<ImportBody>,
+) -> Result<Json<crate::certs::Info>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    blocking(move || {
+        let key = b.key.as_deref().filter(|k| !k.trim().is_empty());
+        let r = cert_store(&state).import(&b.name, &b.cert, key);
+        cert_done(&state, &who.user, "imported the certificate", r)
+    })
+    .await
+}
+
+async fn cert_renew(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<crate::certs::Info>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    blocking(move || {
+        let r = cert_store(&state).renew(&name, feroxd_core::time::now());
+        let out = cert_done(&state, &who.user, "renewed the certificate", r);
+        let _ = state.reload();
+        out
+    })
+    .await
+}
+
+async fn cert_remove(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    blocking(move || {
+        let in_use = crate::config::Config::load(&state.config_path)
+            .ok()
+            .and_then(|c| c.certificate)
+            .is_some_and(|n| n == name);
+        if in_use {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("{name} is the certificate of HTTPS: choose another one first"),
+            ));
+        }
+        cert_store(&state)
+            .remove(&name)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        state.journal.info(
+            "certificates",
+            &format!("{}: removed the certificate {name}", who.user),
+        );
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UseBody {
+    name: Option<String>,
+}
+
+/// Chooses the certificate of HTTPS (none: plain HTTP only, after a restart).
+async fn cert_use(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(b): Json<UseBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    blocking(move || {
+        if let Some(n) = &b.name {
+            let info = cert_store(&state)
+                .info(n)
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+            if info.authority || !info.has_key {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    format!("{n} cannot be shown by a service: choose a certificate with its key"),
+                ));
+            }
+        }
+        let was_running = crate::tls::slot().is_set();
+        let mut change = serde_json::Map::new();
+        change.insert(
+            "certificate".to_owned(),
+            b.name
+                .clone()
+                .map_or(serde_json::Value::Null, serde_json::Value::String),
+        );
+        crate::config::store_settings(&state.config_path, &change)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+        state.journal.info(
+            "certificates",
+            &format!(
+                "{}: HTTPS uses {}",
+                who.user,
+                b.name.as_deref().unwrap_or("no certificate")
+            ),
+        );
+        let mut warnings = state.reload();
+        if b.name.is_some() != was_running {
+            warnings.push("restart Feroxd to start or stop HTTPS".to_owned());
+        }
+        Ok(Json(Changed {
+            ok: true,
+            warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+        }))
+    })
+    .await
+}
+
+/// The certificate itself (public), to install on a computer: `NAME.crt`, in PEM.
+async fn cert_download(
+    State(state): State<Shared>,
+    _who: Authed,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    blocking(move || {
+        crate::certs::check_name(&name).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        let (cert, _) = cert_store(&state).paths(&name);
+        let pem = std::fs::read_to_string(&cert)
+            .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "no such certificate"))?;
+        // only the first one: a certificate made here carries the one of its authority after it
+        let first = pem
+            .split_inclusive("-----END CERTIFICATE-----\n")
+            .next()
+            .unwrap_or(&pem)
+            .to_owned();
+        let mut r = first.into_response();
+        let h = r.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-x509-ca-cert"),
+        );
+        if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}.crt\"")) {
+            h.insert(header::CONTENT_DISPOSITION, v);
+        }
+        Ok(r)
+    })
+    .await
+}

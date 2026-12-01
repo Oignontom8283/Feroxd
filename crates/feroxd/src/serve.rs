@@ -54,12 +54,30 @@ pub fn run(config_path: &Path) -> ExitCode {
         Ok(c) => c,
         Err(e) => return fail(&e.to_string()),
     };
-    if config.wants_https() {
-        return fail(
-            "cert and cert_key are set but HTTPS is not available yet: remove them to serve plain HTTP",
-        );
-    }
     let journal = open_journal(&config);
+    crate::limits::set_proxies(config.proxies());
+    // HTTPS when a certificate is given and can be read; else plain HTTP only, said in the journal (the interface must
+    // stay reachable to choose another one)
+    let https = match config.cert_files(config_path) {
+        Some((cert, key)) => match (crate::tls::load_into_slot(&cert, &key), config.https_addr()) {
+            (Ok(()), Ok(addr)) => Some(addr),
+            (Err(e), _) | (_, Err(crate::config::ConfigError::Invalid(e))) => {
+                journal.error("web", &format!("HTTPS not served: {e}"));
+                eprintln!("feroxd: HTTPS not served: {e}");
+                None
+            }
+            (_, Err(e)) => {
+                journal.error("web", &format!("HTTPS not served: {e}"));
+                None
+            }
+        },
+        None => None,
+    };
+    let http_mode = if https.is_some() {
+        config.http
+    } else {
+        crate::config::HttpMode::Serve
+    };
     journal.info(
         "feroxd",
         &format!("starting version {}", env!("CARGO_PKG_VERSION")),
@@ -200,6 +218,7 @@ pub fn run(config_path: &Path) -> ExitCode {
                     crate::api::files::sweep_uploads(&shared);
                     crate::api::files::purge_bins(&shared);
                     crate::api::files::sweep_thumbs(&shared);
+                    crate::api::renew_certificates(&shared);
                 })
                 .await;
                 tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -220,20 +239,63 @@ pub fn run(config_path: &Path) -> ExitCode {
             shutdown_signal().await;
             return Ok(());
         }
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        journal.info("web", &format!("listening on http://{addr}"));
-        let listener = crate::limits::Limited::new(
-            listener,
-            crate::limits::MAX_CONNECTIONS,
-            crate::limits::MAX_PER_ADDRESS,
-            crate::limits::IDLE_TIMEOUT,
-        );
-        axum::serve(
-            listener,
-            api::router(state).into_make_service_with_connect_info::<crate::limits::Peer>(),
-        )
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+        let limited = |l| {
+            crate::limits::Limited::new(
+                l,
+                crate::limits::MAX_CONNECTIONS,
+                crate::limits::MAX_PER_ADDRESS,
+                crate::limits::IDLE_TIMEOUT,
+            )
+        };
+        let app = api::router(state);
+        let plain = async {
+            match http_mode {
+                crate::config::HttpMode::Off => std::future::pending().await,
+                crate::config::HttpMode::Serve => {
+                    let l = tokio::net::TcpListener::bind(addr).await?;
+                    journal.info("web", &format!("listening on http://{addr}"));
+                    axum::serve(
+                        limited(l),
+                        app.clone()
+                            .into_make_service_with_connect_info::<crate::limits::Peer>(),
+                    )
+                    .with_graceful_shutdown(shutdown_signal())
+                    .await
+                }
+                crate::config::HttpMode::Redirect => {
+                    let l = tokio::net::TcpListener::bind(addr).await?;
+                    let port = https.map_or(443, |a| a.port());
+                    journal.info(
+                        "web",
+                        &format!("http://{addr} sends every request to HTTPS"),
+                    );
+                    axum::serve(limited(l), redirect_to_https(port).into_make_service())
+                        .with_graceful_shutdown(shutdown_signal())
+                        .await
+                }
+            }
+        };
+        let secure = async {
+            let Some(at) = https else {
+                return std::future::pending().await;
+            };
+            let config =
+                crate::tls::server_config(crate::tls::slot()).map_err(std::io::Error::other)?;
+            let l = tokio::net::TcpListener::bind(at).await?;
+            journal.info("web", &format!("listening on https://{at}"));
+            let l = crate::tls::TlsListener::new(limited(l), Arc::new(config))?;
+            axum::serve(
+                l,
+                app.clone()
+                    .into_make_service_with_connect_info::<crate::limits::Peer>(),
+            )
+            .with_graceful_shutdown(shutdown_signal())
+            .await
+        };
+        tokio::select! {
+            r = plain => r,
+            r = secure => r,
+        }
     });
     crate::daemon::forget_pid(&config.state_dir);
     match result {
@@ -246,6 +308,32 @@ pub fn run(config_path: &Path) -> ExitCode {
             fail(&format!("the web server stopped: {e}"))
         }
     }
+}
+
+/// A server that answers every request with the same page over HTTPS (the host of the request, the port of HTTPS).
+fn redirect_to_https(port: u16) -> axum::Router {
+    axum::Router::new().fallback(
+        move |headers: axum::http::HeaderMap, uri: axum::http::Uri| async move {
+            let host = headers
+                .get(axum::http::header::HOST)
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("localhost");
+            // without its port: "[::1]:8080" → "[::1]", "nas:8080" → "nas"
+            let name = match host.strip_prefix('[') {
+                Some(rest) => format!("[{}]", rest.split(']').next().unwrap_or("")),
+                None => host.split(':').next().unwrap_or(host).to_owned(),
+            };
+            let path = uri
+                .path_and_query()
+                .map_or("/", axum::http::uri::PathAndQuery::as_str);
+            let target = if port == 443 {
+                format!("https://{name}{path}")
+            } else {
+                format!("https://{name}:{port}{path}")
+            };
+            axum::response::Redirect::permanent(&target)
+        },
+    )
 }
 
 async fn shutdown_signal() {

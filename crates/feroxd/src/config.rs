@@ -82,6 +82,19 @@ impl Default for UpdatesConfig {
     }
 }
 
+/// What plain HTTP does once HTTPS is served.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HttpMode {
+    /// The interface on both.
+    #[default]
+    Serve,
+    /// Every request sent to the same page over HTTPS.
+    Redirect,
+    /// Nothing listens on `bind`.
+    Off,
+}
+
 /// All settings.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -100,10 +113,19 @@ pub struct Config {
     pub password: Option<Secret>,
     /// The administrator password as an Argon2id hash (`$argon2id$...`), written by `feroxd set-password`.
     pub hashed_password: Option<String>,
-    /// Certificate (PEM) for HTTPS. Needs `cert_key`.
+    /// A certificate of the Certificates page (`certs/NAME` beside this file) to serve HTTPS with.
+    pub certificate: Option<String>,
+    /// Or the files of a certificate (PEM, the chain after it) and of its private key made elsewhere (certbot...).
     pub cert: Option<PathBuf>,
-    /// Private key (PEM) of the certificate.
+    /// Private key (PEM) of `cert`.
     pub cert_key: Option<PathBuf>,
+    /// Where HTTPS is served, when there is a certificate.
+    pub https_bind: String,
+    /// What plain HTTP does once HTTPS is served: `serve` the interface too, `redirect` to HTTPS, or `off`.
+    pub http: HttpMode,
+    /// Addresses of reverse proxies (Cloudflare tunnel, nginx, Caddy) whose `X-Forwarded-For` tells the address of
+    /// the client; without them, every request seems to come from the proxy.
+    pub trusted_proxies: Vec<String>,
     /// A login stays valid this many hours.
     pub session_hours: u32,
     /// Fewest characters in a password (at least 1).
@@ -137,8 +159,12 @@ impl Default for Config {
             admin_enabled: true,
             password: None,
             hashed_password: None,
+            certificate: None,
             cert: None,
             cert_key: None,
+            https_bind: "0.0.0.0:8443".to_owned(),
+            http: HttpMode::Serve,
+            trusted_proxies: Vec::new(),
             session_hours: 12,
             password_min_length: auth::DEFAULT_PASSWORD_MIN,
             password_max_length: auth::DEFAULT_PASSWORD_MAX,
@@ -238,7 +264,41 @@ impl Config {
     /// Whether HTTPS was asked for.
     #[must_use]
     pub fn wants_https(&self) -> bool {
-        self.cert.is_some()
+        self.cert.is_some() || self.certificate.is_some()
+    }
+
+    /// The files of the certificate to serve, if any: `certificate` (in `certs/` beside `path`) or `cert`/`cert_key`.
+    #[must_use]
+    pub fn cert_files(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        match (&self.certificate, &self.cert, &self.cert_key) {
+            (Some(name), _, _) => {
+                Some(crate::certs::Store::new(crate::certs::dir_beside(path)).paths(name))
+            }
+            (None, Some(c), Some(k)) => Some((c.clone(), k.clone())),
+            _ => None,
+        }
+    }
+
+    /// The address of HTTPS.
+    ///
+    /// # Errors
+    /// If `https_bind` is not an address and a port.
+    pub fn https_addr(&self) -> Result<SocketAddr, ConfigError> {
+        self.https_bind.parse().map_err(|_| {
+            ConfigError::Invalid(format!(
+                "https_bind = {:?} is not an address:port such as \"0.0.0.0:8443\"",
+                self.https_bind
+            ))
+        })
+    }
+
+    /// The reverse proxies trusted to tell the address of the client.
+    #[must_use]
+    pub fn proxies(&self) -> Vec<std::net::IpAddr> {
+        self.trusted_proxies
+            .iter()
+            .filter_map(|p| p.trim().parse().ok())
+            .collect()
     }
 
     /// The paths of the files that belong to Feroxd and are named in the configuration.
@@ -290,6 +350,27 @@ impl Config {
         }
         if self.cert.is_some() != self.cert_key.is_some() {
             return Err(invalid("cert and cert_key must be given together"));
+        }
+        if self.certificate.is_some() && self.cert.is_some() {
+            return Err(invalid(
+                "give either certificate or cert and cert_key, not both",
+            ));
+        }
+        if let Some(name) = &self.certificate {
+            crate::certs::check_name(name).map_err(|e| invalid(&format!("certificate: {e}")))?;
+        }
+        self.https_addr()?;
+        if self.wants_https() && self.https_addr().ok() == self.bind_addr().ok() {
+            return Err(invalid("https_bind and bind must be different addresses"));
+        }
+        if let Some(bad) = self
+            .trusted_proxies
+            .iter()
+            .find(|p| p.trim().parse::<std::net::IpAddr>().is_err())
+        {
+            return Err(invalid(&format!(
+                "trusted_proxies: {bad:?} is not an IP address"
+            )));
         }
         if self.own_files().iter().any(|p| !is_absolute(p)) {
             return Err(invalid("cert and cert_key must be absolute paths"));
@@ -384,6 +465,11 @@ pub struct Settings {
     pub cert: Option<String>,
     /// Key of the certificate.
     pub cert_key: Option<String>,
+    /// The certificate of the Certificates page served over HTTPS.
+    pub certificate: Option<String>,
+    pub https_bind: String,
+    pub http: HttpMode,
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Config {
@@ -409,6 +495,10 @@ impl Config {
             recycle_days: self.recycle_days,
             cert: self.cert.as_ref().map(|p| p.display().to_string()),
             cert_key: self.cert_key.as_ref().map(|p| p.display().to_string()),
+            certificate: self.certificate.clone(),
+            https_bind: self.https_bind.clone(),
+            http: self.http,
+            trusted_proxies: self.trusted_proxies.clone(),
         }
     }
 }
@@ -433,9 +523,16 @@ auth = \"password\"
 # hashed_password line, or write another one here.
 password = \"{password}\"
 
-# HTTPS (a certificate and its private key, both in PEM format). Not available yet.
-# cert = \"/etc/feroxd/cert.pem\"
-# cert_key = \"/etc/feroxd/key.pem\"
+# HTTPS, with a certificate of the Certificates page (certs/NAME beside this file)...
+# certificate = \"nas\"
+# ...or with files made elsewhere (PEM: the certificate then its chain, and its private key):
+# cert = \"/etc/letsencrypt/live/nas.example.org/fullchain.pem\"
+# cert_key = \"/etc/letsencrypt/live/nas.example.org/privkey.pem\"
+# https_bind = \"0.0.0.0:8443\"
+# What plain HTTP (bind) does once HTTPS is served: \"serve\", \"redirect\" or \"off\".
+# http = \"serve\"
+# Reverse proxies (Cloudflare tunnel, nginx...) whose X-Forwarded-For gives the address of the client.
+# trusted_proxies = [\"127.0.0.1\"]
 
 # A login stays valid this many hours.
 # session_hours = 12
@@ -520,6 +617,11 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("log_retention_days", false),
     ("log_max_megabytes", false),
     ("recycle_days", false),
+    // the certificate is replaced at once while HTTPS runs; starting or stopping HTTPS needs a restart
+    ("certificate", true),
+    ("https_bind", false),
+    ("http", false),
+    ("trusted_proxies", true),
     ("state_dir", false),
     ("updates.enabled", false),
     ("updates.interval_days", false),
@@ -553,6 +655,21 @@ pub fn store_settings(
             )));
         }
         let item = match json {
+            serde_json::Value::Null => {
+                // a setting taken away: its default
+                match key.split_once('.') {
+                    Some((table, name)) => {
+                        if let Some(t) = doc.get_mut(table).and_then(toml_edit::Item::as_table_mut)
+                        {
+                            t.remove(name);
+                        }
+                    }
+                    None => {
+                        doc.remove(key);
+                    }
+                }
+                continue;
+            }
             serde_json::Value::Bool(b) => value(*b),
             serde_json::Value::String(t) => value(t.as_str()),
             serde_json::Value::Number(n) => match n.as_i64() {

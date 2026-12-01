@@ -132,6 +132,26 @@ impl ResolvesServerCert for Slot {
     }
 }
 
+/// The certificate of the service, shared by the listener and what renews or changes it.
+#[must_use]
+pub fn slot() -> Arc<Slot> {
+    static S: std::sync::OnceLock<Arc<Slot>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Arc::new(Slot::default())).clone()
+}
+
+/// Reads the certificate and the key of these files into the slot of the service.
+///
+/// # Errors
+/// What is wrong with the files.
+pub fn load_into_slot(cert: &std::path::Path, key: &std::path::Path) -> Result<(), String> {
+    let read = |p: &std::path::Path| {
+        std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
+    };
+    let ck = certified_key(&read(cert)?, &read(key)?)?;
+    slot().set(Some(ck));
+    Ok(())
+}
+
 /// The configuration of rustls for the service.
 ///
 /// # Errors

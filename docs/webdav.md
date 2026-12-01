@@ -19,7 +19,8 @@ for five minutes, so that a small processor does not check it again at each requ
 ## Windows needs HTTPS
 
 Windows connects a WebDAV drive only over HTTPS, with a certificate it trusts: one that is not self-signed, or one made
-by a certificate authority installed on the computer. Over plain HTTP, or with a certificate it does not trust, the
+by a certificate authority installed on the computer (see [certificates.md](certificates.md): the NAS makes its own
+authority, whose certificate is installed once on each computer). Over plain HTTP, or with a certificate it does not trust, the
 connection fails. (A registry setting, `BasicAuthLevel` of the WebClient service, lets it send a password over plain
 HTTP; it is not advised.)
 
@@ -35,4 +36,4 @@ WebClient service raises it (4 GB at most).
 - Moving between two shares is a copy then a deletion, done by the client.
 - Locks (LOCK, UNLOCK) are accepted so that Windows and Office write, but they do not keep anyone else out.
 
-Measured on a QNAP TS-219P+ (ARMv5), over plain HTTP: 27 MB/s to the NAS, 31 MB/s from it.
+Measured on a QNAP TS-219P+ (ARMv5): over HTTPS 11 MB/s to the NAS and 10.5 MB/s from it; over plain HTTP 27 and 31 MB/s.

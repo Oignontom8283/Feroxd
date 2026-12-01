@@ -28,6 +28,41 @@ pub const MAX_PER_ADDRESS: usize = 64;
 /// A connection that does nothing for this long is closed.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// The reverse proxies trusted to tell the address of the client (`trusted_proxies` of the configuration).
+static PROXIES: std::sync::RwLock<Vec<IpAddr>> = std::sync::RwLock::new(Vec::new());
+
+/// Sets the reverse proxies trusted to tell the address of the client.
+pub fn set_proxies(list: Vec<IpAddr>) {
+    *PROXIES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = list;
+}
+
+/// Whether an address is a trusted reverse proxy.
+#[must_use]
+pub fn is_proxy(ip: IpAddr) -> bool {
+    PROXIES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&ip)
+}
+
+/// The address of the client: the connection's, or behind a trusted proxy the last address of `X-Forwarded-For`
+/// that is not a trusted proxy (what a client writes before it is not believed).
+#[must_use]
+pub fn client_of(peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
+    if !is_proxy(peer) {
+        return peer;
+    }
+    forwarded_for
+        .and_then(|list| {
+            list.rsplit(',')
+                .filter_map(|a| a.trim().parse::<IpAddr>().ok())
+                .find(|a| !is_proxy(*a))
+        })
+        .unwrap_or(peer)
+}
+
 /// The address a request comes from: the one of the connection itself, never a header that a client could write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Peer(pub IpAddr);
@@ -108,8 +143,13 @@ impl Listener for Limited {
             };
             match self.inner.accept().await {
                 Ok((stream, addr)) => {
-                    let Some(counted) = Counted::take(&self.counts, addr.ip(), self.per_address)
-                    else {
+                    // a proxy carries the connections of many clients: it is not held to the limit of one address
+                    let max = if is_proxy(addr.ip()) {
+                        usize::MAX
+                    } else {
+                        self.per_address
+                    };
+                    let Some(counted) = Counted::take(&self.counts, addr.ip(), max) else {
                         continue; // this address holds enough: the connection is closed (dropped), the place is free
                     };
                     return (Guarded::new(stream, permit, counted, self.idle), addr);
@@ -276,5 +316,35 @@ mod tests {
         let (_second, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
             .await
             .expect("the place is free again");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod proxy_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_trusted_proxy_is_believed() {
+        let lan: IpAddr = "192.168.1.20".parse().unwrap();
+        let proxy: IpAddr = "127.0.0.1".parse().unwrap();
+        set_proxies(vec![proxy]);
+        assert_eq!(
+            client_of(lan, Some("6.6.6.6")),
+            lan,
+            "not a proxy: the header is ignored"
+        );
+        assert_eq!(
+            client_of(proxy, Some("1.2.3.4")),
+            "1.2.3.4".parse::<IpAddr>().unwrap()
+        );
+        // what the client wrote first is not believed: the last address before the proxy is
+        assert_eq!(
+            client_of(proxy, Some("6.6.6.6, 1.2.3.4")),
+            "1.2.3.4".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(client_of(proxy, Some("garbage")), proxy);
+        assert_eq!(client_of(proxy, None), proxy);
+        set_proxies(Vec::new());
     }
 }
