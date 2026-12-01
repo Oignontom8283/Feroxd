@@ -57,7 +57,15 @@ pub fn read_sensors(src: &(impl Source + ?Sized)) -> Sensors {
     let mut sensors = Sensors::default();
     for hwmon in src.list("/sys/class/hwmon").unwrap_or_default() {
         let base = format!("/sys/class/hwmon/{hwmon}");
-        let chip = read_text(src, &format!("{base}/name")).unwrap_or_else(|| hwmon.clone());
+        let mut chip = read_text(src, &format!("{base}/name")).unwrap_or_else(|| hwmon.clone());
+        // the temperature of a disk (`drivetemp`) is named after the disk
+        let disk = (chip == "drivetemp")
+            .then(|| src.list(&format!("{base}/device/block")).ok())
+            .flatten()
+            .and_then(|names| names.into_iter().next());
+        if disk.is_some() {
+            "disk".clone_into(&mut chip);
+        }
         let files = src.list(&base).unwrap_or_default();
         let mut temps: Vec<u32> = files.iter().filter_map(|f| index_of(f, "temp")).collect();
         temps.sort_unstable();
@@ -70,7 +78,7 @@ pub fn read_sensors(src: &(impl Source + ?Sized)) -> Sensors {
             #[allow(clippy::cast_precision_loss)]
             let celsius = milli as f64 / 1000.0;
             if SANE_CELSIUS.contains(&celsius) {
-                let label = read_text(src, &format!("{base}/temp{n}_label"))
+                let label = disk.clone().or_else(|| read_text(src, &format!("{base}/temp{n}_label")))
                     .unwrap_or_else(|| format!("temp{n}"));
                 sensors.temperatures.push(Temperature {
                     chip: chip.clone(),
@@ -96,7 +104,8 @@ pub fn read_sensors(src: &(impl Source + ?Sized)) -> Sensors {
             });
         }
     }
-    if sensors.temperatures.is_empty() {
+    // the thermal zones stand for the processor when nothing but the disks gave a temperature
+    if sensors.temperatures.iter().all(|t| t.chip == "disk") {
         for zone in src.list("/sys/class/thermal").unwrap_or_default() {
             if !zone.starts_with("thermal_zone") {
                 continue;
@@ -126,6 +135,16 @@ pub fn read_sensors(src: &(impl Source + ?Sized)) -> Sensors {
 mod tests {
     use super::*;
     use crate::source::FakeFs;
+
+    #[test]
+    fn the_temperature_of_a_disk_is_named_after_the_disk() {
+        let fs = FakeFs::new()
+            .with("/sys/class/hwmon/hwmon1/name", "drivetemp\n")
+            .with("/sys/class/hwmon/hwmon1/temp1_input", "30000\n")
+            .with("/sys/class/hwmon/hwmon1/device/block/sda", "");
+        let s = read_sensors(&fs);
+        assert_eq!((s.temperatures[0].chip.as_str(), s.temperatures[0].label.as_str()), ("disk", "sda"));
+    }
 
     #[test]
     fn temperatures_and_fans_are_read_with_their_labels() {

@@ -156,13 +156,21 @@ export function raidWidget(summary) {
   return summary.raids.length ? h("div", { class: "widget-stack" }, summary.raids.map(raidCard)) : panel(t("w.raid"), h("p", { class: "muted" }, t("raid.none")));
 }
 
+/** What a sensor measures, in words: the board, a disk, the processor, or the chip and its label. */
+function sensorName(x) {
+  if (x.chip === "board") return t("sensors.board");
+  if (x.chip === "disk") return t("sensors.disk", { name: x.label });
+  if (x.chip === "thermal") return t("sensors.cpu");
+  return `${x.chip} – ${x.label}`;
+}
+
 export function temperaturesWidget(metrics) {
   if (!metrics.temperatures.length) return panel(t("w.temperatures"), h("p", { class: "muted" }, t("home.no_sensors")));
   return panel(
     t("w.temperatures"),
     grid(
       [
-        { title: t("sensors.sensor"), cell: (x) => `${x.chip} – ${x.label}` },
+        { title: t("sensors.sensor"), cell: sensorName },
         { title: t("sensors.temperature"), cell: (x) => h("span", { class: x.celsius >= 70 ? "lvl error" : x.celsius >= 55 ? "lvl warn" : "" }, `${fmt.number(x.celsius, 1)} °C`), class: "num" },
       ],
       metrics.temperatures,
@@ -171,6 +179,13 @@ export function temperaturesWidget(metrics) {
 }
 
 export function fansWidget(metrics) {
+  // a fan the kernel cannot read (QNAP): a regulator sets its speed, and says which
+  const r = metrics.fan_regulation;
+  if (!metrics.fans.length && r) {
+    if (!r.running) return panel(t("w.fans"), notice("error", t("fans.stopped_title"), h("p", {}, t("fans.stopped"))));
+    const level = r.level ? t(`fans.level.${r.level}`) : "—";
+    return panel(t("w.fans"), h("p", {}, icon("check"), " ", t("fans.regulated", { level })));
+  }
   if (!metrics.fans.length) return panel(t("w.fans"), h("p", { class: "muted" }, t("home.no_sensors")));
   return panel(
     t("w.fans"),

@@ -226,6 +226,30 @@ pub fn run(config_path: &Path) -> ExitCode {
                 tokio::time::sleep(Duration::from_secs(3600)).await;
             }
         });
+        // the fan of a machine that only a regulator drives: if it stopped, it is started again and the journal says so
+        let fan_watch = state.clone();
+        tokio::spawn(async move {
+            let mut was_down = false;
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let shared = fan_watch.clone();
+                let told = tokio::task::spawn_blocking(move || {
+                    let told = crate::fans::watch(shared.source.as_ref(), shared.runner.as_ref(), &mut was_down);
+                    (told, was_down)
+                })
+                .await;
+                if let Ok((told, down)) = told {
+                    was_down = down;
+                    if let Some(message) = told {
+                        if down {
+                            fan_watch.journal.error("fans", &message);
+                        } else {
+                            fan_watch.journal.warn("fans", &message);
+                        }
+                    }
+                }
+            }
+        });
         // a point of the history every few seconds, for as long as the service runs
         tokio::spawn(async move {
             loop {

@@ -293,6 +293,12 @@ pub fn renew_certificates(state: &AppState) {
 /// Asks Samba once what it is and serves, right after the start: the first page that needs it does not wait for it
 /// (seconds on a small processor).
 pub fn warm_up(state: &AppState) {
+    // the temperature of the disks comes from the kernel when this module is there
+    if state.runner.is_real() && !std::path::Path::new("/sys/module/drivetemp").exists() {
+        let _ = state
+            .runner
+            .run("modprobe", &["drivetemp"], Duration::from_secs(10));
+    }
     let samba = samba_of(state);
     let _ = samba.status();
     let _ = samba.foreign_shares();
@@ -1084,6 +1090,8 @@ struct MetricsView {
     history: crate::metrics::Snapshot,
     temperatures: Vec<feroxd_sys::sensors::Temperature>,
     fans: Vec<feroxd_sys::sensors::Fan>,
+    /// The regulator of a fan the kernel cannot read (QNAP boards): is it running, what it set.
+    fan_regulation: Option<crate::fans::Regulation>,
     /// The last warning or error of the journal, if there is one.
     last_alert: Option<JournalRow>,
 }
@@ -1092,6 +1100,22 @@ struct MetricsView {
 async fn metrics(State(state): State<Shared>, who: Authed) -> Result<Json<MetricsView>, ApiError> {
     who.require(&state, "home.view")?;
     let sensors = feroxd_sys::sensors::read_sensors(state.source.as_ref());
+    let regulation = {
+        let state = state.clone();
+        blocking(move || Ok(crate::fans::regulation(state.source.as_ref(), state.runner.as_ref()))).await?
+    };
+    let mut temperatures = sensors.temperatures;
+    // the temperature the regulator goes by is the one of the board
+    if let Some(t) = regulation.as_ref().and_then(|r| r.temperature) {
+        temperatures.insert(
+            0,
+            feroxd_sys::sensors::Temperature {
+                chip: "board".to_owned(),
+                label: "regulator".to_owned(),
+                celsius: f64::from(t),
+            },
+        );
+    }
     let last_alert = state
         .journal
         .recent(MAX_JOURNAL_ROWS)
@@ -1106,8 +1130,9 @@ async fn metrics(State(state): State<Shared>, who: Authed) -> Result<Json<Metric
         });
     Ok(Json(MetricsView {
         history: state.metrics.snapshot(),
-        temperatures: sensors.temperatures,
+        temperatures,
         fans: sensors.fans,
+        fan_regulation: regulation,
         last_alert,
     }))
 }

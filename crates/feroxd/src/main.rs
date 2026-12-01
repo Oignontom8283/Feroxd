@@ -10,6 +10,7 @@ mod cli;
 mod config;
 mod daemon;
 mod files;
+mod fans;
 mod fsutil;
 mod limits;
 mod machine;
