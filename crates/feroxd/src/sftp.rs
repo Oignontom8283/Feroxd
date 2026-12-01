@@ -201,6 +201,17 @@ pub fn sync(
         Vec::new()
     };
     sync_mounts(&mounts, &mut said);
+    // the folders of accounts that are gone (left only when something is still in them)
+    if let Ok(dirs) = std::fs::read_dir(ROOT) {
+        for d in dirs.flatten() {
+            if !users
+                .iter()
+                .any(|(n, _)| d.file_name().to_string_lossy() == n.as_str())
+            {
+                let _ = std::fs::remove_dir(d.path());
+            }
+        }
+    }
     if !wanted {
         if Path::new(DROP_IN).exists() {
             std::fs::remove_file(DROP_IN).map_err(|e| format!("cannot remove {DROP_IN}: {e}"))?;
@@ -383,6 +394,180 @@ fn sync_mounts(wanted: &[Mount], said: &mut Vec<String>) {
     }
 }
 
+// ------------------------------------------------------------------------------------------------- the keys
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = u32::try_from(B64.iter().position(|&b| b == c)?).ok()?;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((acc >> bits) & 0xff).ok()?);
+        }
+    }
+    Some(out)
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().fold(0u32, |a, &b| (a << 8) | u32::from(b)) << (8 * (3 - chunk.len()));
+        for i in 0..=chunk.len() {
+            out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// The kinds of public keys accepted (what current OpenSSH accepts by default).
+const KEY_TYPES: [&str; 6] = [
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "ssh-rsa",
+    "sk-ssh-ed25519@openssh.com",
+];
+
+/// A public key: its kind, its SHA-256 fingerprint as OpenSSH writes it, its comment.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PublicKey {
+    pub kind: String,
+    pub fingerprint: String,
+    pub comment: String,
+}
+
+/// Reads one line of `authorized_keys` (without options): `KIND BASE64 [COMMENT]`, the kind written inside the key
+/// matching the one in front of it.
+///
+/// # Errors
+/// What is wrong with the line.
+pub fn read_key(line: &str) -> Result<PublicKey, String> {
+    use sha2::Digest;
+    let mut words = line.split_whitespace();
+    let kind = words.next().ok_or("an empty line")?;
+    if !KEY_TYPES.contains(&kind) {
+        return Err(format!(
+            "{kind:?} is not a kind of public key OpenSSH accepts ({})",
+            KEY_TYPES.join(", ")
+        ));
+    }
+    let blob = words
+        .next()
+        .and_then(base64_decode)
+        .ok_or("the key is not readable (it is written in base64 after its kind)")?;
+    let inner_len = blob
+        .get(..4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        .ok_or("the key is too short")?;
+    if blob.get(4..4 + inner_len) != Some(kind.as_bytes()) {
+        return Err("the key does not say the kind written in front of it".to_owned());
+    }
+    let digest = sha2::Sha256::digest(&blob);
+    Ok(PublicKey {
+        kind: kind.to_owned(),
+        fingerprint: format!("SHA256:{}", base64_encode(&digest)),
+        comment: words.collect::<Vec<_>>().join(" "),
+    })
+}
+
+/// Checks a list of public keys (one a line, `#` comments and empty lines kept out) and gives it back clean.
+///
+/// # Errors
+/// The first line that is not a key, with its number.
+pub fn clean_keys(text: &str) -> Result<String, String> {
+    let mut out = String::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        read_key(line).map_err(|e| format!("line {}: {e}", i + 1))?;
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// The public keys of an account (empty when it has none).
+#[must_use]
+pub fn keys_of(name: &str) -> String {
+    std::fs::read_to_string(Path::new(KEYS_DIR).join(name)).unwrap_or_default()
+}
+
+/// Replaces the public keys of an account (checked first). An empty list removes the file.
+///
+/// # Errors
+/// A line that is not a key, or the file cannot be written.
+pub fn set_keys(name: &str, text: &str) -> Result<usize, String> {
+    let clean = clean_keys(text)?;
+    let path = Path::new(KEYS_DIR).join(name);
+    if clean.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot remove {}: {e}", path.display())),
+        }
+        return Ok(0);
+    }
+    make_root_dir(Path::new(KEYS_DIR))?;
+    crate::fsutil::write_atomic(&path, &clean, 0o644)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(clean.lines().count())
+}
+
+/// The keys of this machine, to check the first connection of a client.
+#[must_use]
+pub fn host_keys() -> Vec<PublicKey> {
+    let mut out: Vec<PublicKey> = std::fs::read_dir("/etc/ssh")
+        .map(|d| {
+            d.flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.starts_with("ssh_host_") && n.ends_with("_key.pub")
+                })
+                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                .filter_map(|t| read_key(t.trim()).ok())
+                .map(|mut k| {
+                    k.comment.clear();
+                    k
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.kind.cmp(&b.kind));
+    out
+}
+
+/// What the interface shows of SFTP.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Overview {
+    pub installed: bool,
+    pub settings: SftpSettings,
+    pub host_keys: Vec<PublicKey>,
+    /// Why the accounts could not log in, if the main configuration keeps them out.
+    pub problem: Option<String>,
+}
+
+/// SFTP as it is on this machine.
+#[must_use]
+pub fn overview(settings: SftpSettings) -> Overview {
+    Overview {
+        installed: Path::new("/usr/sbin/sshd").exists(),
+        settings,
+        host_keys: host_keys(),
+        problem: std::fs::read_to_string(MAIN_CONFIG)
+            .ok()
+            .and_then(|t| shut_out_by(&t)),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -490,5 +675,36 @@ mod tests {
                 (PathBuf::from("/srv/feroxd-sftp/anna/Mes photos"), true),
             ]
         );
+    }
+
+    #[test]
+    fn a_public_key_is_checked_and_its_fingerprint_is_the_one_of_openssh() {
+        // what ssh-keygen -lf says of this key
+        let line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOxPJkrSwOMfLs2X7DxbTyqv3sSrc6Hp6S6RuXJqFlaj anna@pc";
+        let k = read_key(line).unwrap();
+        assert_eq!(k.kind, "ssh-ed25519");
+        assert_eq!(k.comment, "anna@pc");
+        assert_eq!(
+            k.fingerprint,
+            "SHA256:c5d8hlG1mneGRGUuiYX8jk+t7ivWIfy2qRn+NPaCySI"
+        );
+        assert!(
+            read_key(
+                "ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIOxPJkrSwOMfLs2X7DxbTyqv3sSrc6Hp6S6RuXJqFlaj"
+            )
+            .is_err(),
+            "kind inside differs"
+        );
+        assert!(read_key("ssh-dss AAAA").is_err());
+        assert!(read_key("ssh-ed25519 !!!").is_err());
+        let clean = clean_keys(&format!("# mine\n\n  {line}  \n")).unwrap();
+        assert_eq!(clean, format!("{line}\n"));
+        assert!(
+            clean_keys("ssh-ed25519 AAAA\n")
+                .unwrap_err()
+                .starts_with("line 1")
+        );
+        assert_eq!(base64_encode(b"Man"), "TWFu");
+        assert_eq!(base64_decode("TWE=").unwrap(), b"Ma");
     }
 }

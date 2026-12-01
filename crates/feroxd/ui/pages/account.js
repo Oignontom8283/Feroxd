@@ -5,6 +5,7 @@ import { t } from "../i18n.js";
 import { api } from "../api.js";
 import { panel, properties, field, button, toast, pageBar } from "../components.js";
 import { passwordLimits, permissionCatalog } from "../perm.js";
+import { keysEditor } from "../sshkeys.js";
 
 export async function load() {
   const [me, health] = await Promise.all([api.me(), api.health()]);
@@ -81,7 +82,12 @@ export function render({ me, health }) {
           ]),
         ),
       ),
-      h("div", { class: "col" }, health.auth === "none" ? panel(t("account.password"), h("p", { class: "muted" }, t("account.password.none"))) : passwordPanel()),
+      h(
+        "div",
+        { class: "col" },
+        health.auth === "none" ? panel(t("account.password"), h("p", { class: "muted" }, t("account.password.none"))) : passwordPanel(),
+        me.sftp ? panel(t("keys.title"), keysEditor({ load: api.ownKeys, save: api.setOwnKeys })) : null,
+      ),
     ),
   );
   return root;

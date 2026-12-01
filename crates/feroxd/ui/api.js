@@ -140,6 +140,12 @@ export const api = {
   prepareShare: (name) => request("POST", `/api/shares/${encodeURIComponent(name)}/prepare`),
   samba: () => request("GET", "/api/samba"),
   setSambaSettings: (body) => request("PUT", "/api/samba/settings", body),
+  sftp: () => request("GET", "/api/sftp"),
+  setSftpSettings: (body) => request("PUT", "/api/sftp/settings", body),
+  ownKeys: () => request("GET", "/api/me/ssh-keys"),
+  setOwnKeys: (keys) => request("PUT", "/api/me/ssh-keys", { keys }),
+  userKeys: (name) => request("GET", `/api/users/${encodeURIComponent(name)}/ssh-keys`),
+  setUserKeys: (name, keys) => request("PUT", `/api/users/${encodeURIComponent(name)}/ssh-keys`, { keys }),
   enableSamba: (confirm) => request("POST", `/api/samba/enable?confirm=${confirm ? "true" : "false"}`),
   addShare: (share) => request("POST", "/api/shares", share),
   removeShare: (name, confirm) =>

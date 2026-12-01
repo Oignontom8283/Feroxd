@@ -20,11 +20,15 @@ export function focusShare(name) {
 }
 
 /** The services a share can have, in the order they are shown. */
-const SERVICES = [{ id: "smb", label: "SMB", icon: "smb" }];
+const SERVICES = [
+  { id: "smb", label: "SMB", icon: "smb", byDefault: true },
+  { id: "sftp", label: "SFTP", icon: "lock", byDefault: false },
+];
 
 export async function load() {
   // the folders worth suggesting come from the summary, which not everybody may see
-  const [samba, summary, accounts] = await Promise.all([api.samba(), api.summary().catch(() => null), api.accounts().catch(() => null)]);
+  const [samba, summary, accounts, sftp] = await Promise.all([api.samba(), api.summary().catch(() => null), api.accounts().catch(() => null), api.sftp().catch(() => null)]);
+  samba.status.sftp_installed = Boolean(sftp && sftp.installed);
   return { samba, summary, accounts };
 }
 
@@ -42,6 +46,7 @@ function suggestions(summary) {
 /** Is this service there and ready on the machine? */
 function serviceReady(status, id) {
   if (id === "smb") return status.installed && status.include_enabled && (status.support === "full" || status.support === "cautious");
+  if (id === "sftp") return status.sftp_installed;
   return false;
 }
 
@@ -94,7 +99,7 @@ function shareDialog(data, share, reload) {
   }
   const access = accessTags(data.accounts, share ? share.access : {}, { id: "f-access" });
   const services = SERVICES.map((s) => {
-    const box = checkbox(`f-svc-${s.id}`, s.label, share ? share.services.includes(s.id) : true);
+    const box = checkbox(`f-svc-${s.id}`, s.label, share ? share.services.includes(s.id) : s.byDefault);
     const ready = serviceReady(status, s.id);
     if (!ready) box.row.querySelector(".fcontrol").append(h("p", { class: "help" }, t("shares.svc_not_ready", { service: s.label })));
     return { ...s, box };

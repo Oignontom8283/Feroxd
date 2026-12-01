@@ -23,6 +23,8 @@ pub struct Service {
     pub packages: &'static [&'static str],
     /// The units of the service manager that run it.
     pub units: &'static [&'static str],
+    /// Feroxd may remove it (not OpenSSH: the administrator reaches the machine through it).
+    pub removable: bool,
 }
 
 /// The services Feroxd knows.
@@ -35,6 +37,7 @@ pub const SERVICES: &[Service] = &[
         // with its modules: the recycle bin of the shares is one
         packages: &["samba", "samba-vfs-modules"],
         units: &["smbd"],
+        removable: true,
     },
     Service {
         id: "archives",
@@ -43,6 +46,7 @@ pub const SERVICES: &[Service] = &[
         programs: &["bsdtar"],
         packages: &["libarchive-tools"],
         units: &[],
+        removable: true,
     },
     Service {
         id: "previews",
@@ -51,6 +55,7 @@ pub const SERVICES: &[Service] = &[
         programs: &["pdftoppm"],
         packages: &["poppler-utils"],
         units: &[],
+        removable: true,
     },
     Service {
         id: "sevenzip",
@@ -60,6 +65,17 @@ pub const SERVICES: &[Service] = &[
         programs: &["7z", "7zz"],
         packages: &["7zip"],
         units: &[],
+        removable: true,
+    },
+    Service {
+        id: "sftp",
+        // installed only: SFTP is served as soon as a share uses it, and OpenSSH is never stopped by Feroxd
+        tool: true,
+        label: "SFTP (OpenSSH)",
+        programs: &["sshd", "/usr/sbin/sshd"],
+        packages: &["openssh-server"],
+        units: &[],
+        removable: false,
     },
 ];
 
@@ -80,6 +96,8 @@ pub struct State {
     pub enabled: bool,
     /// Can Feroxd install and remove it here (apt is there)?
     pub can_install: bool,
+    /// May Feroxd remove it at all?
+    pub removable: bool,
 }
 
 /// The service of this word.
@@ -121,6 +139,7 @@ pub fn states(runner: &dyn Runner) -> Vec<State> {
                 active,
                 enabled,
                 can_install,
+                removable: s.removable,
             }
         })
         .collect()
@@ -166,6 +185,12 @@ pub fn act(
             Err(format!("{program} failed: {}", out.explanation()))
         }
     };
+    if !service.removable && matches!(action, Action::Remove | Action::Stop) {
+        return Err(format!(
+            "{} is not removed or stopped by Feroxd: the machine is reached through it",
+            service.label
+        ));
+    }
     let needs_apt = matches!(action, Action::Install | Action::Remove);
     if needs_apt && !has_program(runner, "apt-get") {
         return Err(format!(

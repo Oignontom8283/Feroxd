@@ -3,8 +3,9 @@
 import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { notice, field, checkbox, openDialog, toast, toolbar, button, grid, panel, pageBar } from "../components.js";
+import { notice, field, checkbox, openDialog, openFloating, toast, toolbar, button, grid, panel, pageBar } from "../components.js";
 import { can, passwordLimits, permissionCatalog } from "../perm.js";
+import { keysEditor } from "../sshkeys.js";
 
 let selectedUser = null;
 let selectedGroup = null;
@@ -355,6 +356,7 @@ export function render(data, { reload }) {
             : [
                 { label: t("users.password"), iconName: "gear", disabled: !canChange, reason: t("app.not_allowed"), onClick: () => passwordDialog(u, cautious, reload) },
                 { label: t("users.permissions_button"), iconName: "lock", disabled: !(canChange && u.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => permissionsDialog(u, reload) },
+                { label: t("keys.edit"), iconName: "lock", onClick: () => keysDialog(u, canChange) },
                 { separator: true },
                 { label: t("users.remove"), iconName: "trash", danger: true, disabled: !canChange, reason: t("app.not_allowed"), onClick: () => removeUserDialog(u, cautious, reload) },
               ],
@@ -435,4 +437,14 @@ export function render(data, { reload }) {
     );
   }
   return root;
+}
+
+/** The SSH keys of a user, for SFTP. */
+function keysDialog(user, canChange) {
+  openFloating({
+    title: `${t("keys.title")} · ${user.name}`,
+    width: 640,
+    height: 380,
+    body: h("div", { class: "pad" }, keysEditor({ load: () => api.userKeys(user.name), save: (text) => api.setUserKeys(user.name, text), readOnly: !canChange })),
+  });
 }
