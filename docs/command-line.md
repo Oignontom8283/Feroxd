@@ -31,6 +31,7 @@ feroxd [--config FILE] [--json] COMMAND
 | `config init` | Creates the file with a random administrator password if it does not exist. An existing file is left alone. |
 | `samba status` | The version of Samba found, what Feroxd allows with it, and whether Samba is prepared for Feroxd. |
 | `samba enable` | Prepares Samba once: `smb.conf` includes the file of the shares Feroxd manages. |
+| `samba set --signing` / `--no-signing` | Every exchange of Samba signed, or only when the client wants it (SMB 3 is always asked). |
 | `share list` | The shares of `shares.toml`, and the ones written in `smb.conf` by hand. |
 | `share add NAME PATH` | Shares a folder. |
 | `share set NAME` | Changes who may read or write, the folder, the description or the services. |

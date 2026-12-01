@@ -213,12 +213,16 @@ pub fn parse_conf(text: &str) -> Result<Vec<Section>, SambaError> {
                 params: Vec::new(),
             });
         } else if let Some((key, value)) = line.split_once('=') {
-            let section = sections.last_mut().ok_or_else(|| {
-                SambaError::failed(format!(
-                    "line {}: a parameter comes before any section",
-                    index + 1
-                ))
-            })?;
+            // before any section: global (the file Feroxd writes is included inside [global])
+            if sections.is_empty() {
+                sections.push(Section {
+                    name: "global".to_owned(),
+                    params: Vec::new(),
+                });
+            }
+            let Some(section) = sections.last_mut() else {
+                continue;
+            };
             section
                 .params
                 .push((normalize_key(key), value.trim().to_owned()));
@@ -297,10 +301,14 @@ fn share_of(section: &Section, managed: bool) -> Option<Share> {
 
 // -------------------------------------------------------------------------------------------- validation
 
-/// The text of the managed file.
+/// The text of the managed file: `globals` first (the file is included at the end of `[global]`, so what comes
+/// before its first section is global), then the shares.
 #[must_use]
-pub fn render(sections: &[Section]) -> String {
+pub fn render(globals: &[(String, String)], sections: &[Section]) -> String {
     let mut out = String::from(FILE_HEADER);
+    for (key, value) in globals {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
     for s in sections {
         out.push_str(&format!("\n[{}]\n", s.name));
         for (key, value) in &s.params {
@@ -453,7 +461,7 @@ impl<'a> Samba<'a> {
     pub fn shares(&self) -> Result<Vec<Share>, SambaError> {
         self.support()?;
         let managed: Vec<String> = self
-            .read_managed()?
+            .read_managed_shares()?
             .into_iter()
             .map(|s| s.name.to_lowercase())
             .collect();
@@ -531,7 +539,7 @@ impl<'a> Samba<'a> {
         }
         // The managed file must exist before Samba reads the line that includes it.
         if !self.include.exists() {
-            crate::fsutil::write_atomic(&self.include, &render(&[]), 0o644).map_err(|e| {
+            crate::fsutil::write_atomic(&self.include, &render(&[], &[]), 0o644).map_err(|e| {
                 SambaError::failed(format!("cannot write {}: {e}", self.include.display()))
             })?;
         }
@@ -561,6 +569,7 @@ impl<'a> Samba<'a> {
     /// refuses the result.
     pub fn apply_generated(
         &self,
+        globals: &[(String, String)],
         sections: &[Section],
         confirmed: bool,
     ) -> Result<Applied, SambaError> {
@@ -569,12 +578,12 @@ impl<'a> Samba<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.require_changes(confirmed)?;
         self.require_enabled()?;
-        let text = render(sections);
+        let text = render(globals, sections);
         if std::fs::read_to_string(&self.include).is_ok_and(|now| now == text) {
             return Ok(Applied::default());
         }
         let managed: Vec<String> = self
-            .read_managed()?
+            .read_managed_shares()?
             .into_iter()
             .map(|s| s.name.to_lowercase())
             .collect();
@@ -634,7 +643,15 @@ impl<'a> Samba<'a> {
     /// # Errors
     /// If the file exists and cannot be read.
     pub fn managed_sections(&self) -> Result<Vec<Section>, SambaError> {
-        self.read_managed()
+        self.read_managed_shares()
+    }
+
+    fn read_managed_shares(&self) -> Result<Vec<Section>, SambaError> {
+        Ok(self
+            .read_managed()?
+            .into_iter()
+            .filter(|s| !s.name.eq_ignore_ascii_case("global"))
+            .collect())
     }
 
     /// The shares written in `smb.conf` by someone else: Feroxd shows them and leaves them alone.

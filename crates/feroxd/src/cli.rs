@@ -355,6 +355,18 @@ pub enum SambaAction {
         #[arg(long)]
         confirm: bool,
     },
+    /// Change how Samba as a whole works (it always asks for SMB 3 at least)
+    Set {
+        /// Every exchange signed (about 40 % slower on an old processor; not while a guest share is served)
+        #[arg(long, conflicts_with = "no_signing")]
+        signing: bool,
+        /// Exchanges not signed unless the client wants it
+        #[arg(long)]
+        no_signing: bool,
+        /// Accept to change a Samba newer than the tested versions
+        #[arg(long)]
+        confirm: bool,
+    },
 }
 
 /// What to do with shares.
@@ -380,6 +392,9 @@ pub enum ShareAction {
         /// No password needed (Samba's guest access)
         #[arg(long)]
         guest: bool,
+        /// SMB traffic not encrypted (faster on an old processor)
+        #[arg(long)]
+        no_smb_encrypt: bool,
         /// Accept to change a Samba newer than the tested versions
         #[arg(long)]
         confirm: bool,
@@ -412,6 +427,12 @@ pub enum ShareAction {
         /// A password is needed
         #[arg(long)]
         no_guest: bool,
+        /// SMB traffic encrypted (slow on an old processor)
+        #[arg(long, conflicts_with = "no_smb_encrypt")]
+        smb_encrypt: bool,
+        /// SMB traffic not encrypted
+        #[arg(long)]
+        no_smb_encrypt: bool,
         /// Accept to change a Samba newer than the tested versions
         #[arg(long)]
         confirm: bool,
@@ -496,6 +517,15 @@ pub fn main() -> ExitCode {
         Command::Samba { action } => match action {
             SambaAction::Status => samba_status(&cli),
             SambaAction::Enable { confirm } => samba_enable(&cli, *confirm),
+            SambaAction::Set {
+                signing,
+                no_signing,
+                confirm,
+            } => samba_set(
+                &cli,
+                (*signing || *no_signing).then_some(*signing),
+                *confirm,
+            ),
         },
         Command::Share { action } => match action {
             ShareAction::List => share_list(&cli),
@@ -506,6 +536,7 @@ pub fn main() -> ExitCode {
                 allow,
                 services,
                 guest,
+                no_smb_encrypt,
                 confirm,
             } => share_add(
                 &cli,
@@ -514,7 +545,7 @@ pub fn main() -> ExitCode {
                 description.as_deref(),
                 allow,
                 services,
-                *guest,
+                (*guest, !*no_smb_encrypt),
                 *confirm,
             ),
             ShareAction::Set {
@@ -527,6 +558,8 @@ pub fn main() -> ExitCode {
                 services,
                 guest,
                 no_guest,
+                smb_encrypt,
+                no_smb_encrypt,
                 confirm,
             } => {
                 let change = ShareEdit {
@@ -537,6 +570,7 @@ pub fn main() -> ExitCode {
                     nobody: *nobody,
                     services: services.clone(),
                     guest: (*guest || *no_guest).then_some(*guest),
+                    smb_encrypt: (*smb_encrypt || *no_smb_encrypt).then_some(*smb_encrypt),
                 };
                 share_set(&cli, name, &change, *confirm)
             }
@@ -991,6 +1025,27 @@ fn samba_enable(cli: &Cli, confirm: bool) -> ExitCode {
     }
 }
 
+fn samba_set(cli: &Cli, signing: Option<bool>, confirm: bool) -> ExitCode {
+    let Some(signing) = signing else {
+        return report_error(cli, "nothing to change: give --signing or --no-signing");
+    };
+    let file = share_file(cli);
+    let mut settings = match file.smb() {
+        Ok(s) => s,
+        Err(e) => return report_error(cli, &e),
+    };
+    settings.signing = signing;
+    if let Err(e) = file.set_smb(settings) {
+        return report_error(cli, &e);
+    }
+    let done = if signing {
+        "Samba signs every exchange"
+    } else {
+        "Samba signs only when the client wants it"
+    };
+    change_shares(cli, done, confirm, |_| Ok(()))
+}
+
 fn share_file(cli: &Cli) -> crate::shares::ShareFile {
     crate::shares::ShareFile::new(crate::shares::ShareFile::beside(&cli.config))
 }
@@ -1185,7 +1240,7 @@ fn share_add(
     description: Option<&str>,
     allow: &[String],
     services: &[String],
-    guest: bool,
+    (guest, smb_encrypt): (bool, bool),
     confirm: bool,
 ) -> ExitCode {
     let mut access = std::collections::BTreeMap::new();
@@ -1218,6 +1273,7 @@ fn share_add(
         guest,
         access,
         recycle: true,
+        smb_encrypt,
     };
     let done = format!("share {} created on {}", def.name, def.path);
     change_shares(cli, &done, confirm, move |list| {
@@ -1242,6 +1298,7 @@ pub struct ShareEdit {
     nobody: bool,
     services: Vec<String>,
     guest: Option<bool>,
+    smb_encrypt: Option<bool>,
 }
 
 fn share_prepare(cli: &Cli, name: &str) -> ExitCode {
@@ -1919,7 +1976,7 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
     if *change == ShareEdit::default() {
         return report_error(
             cli,
-            "nothing to change: give --path, --description, --allow, --deny, --nobody, --service, --guest or --no-guest",
+            "nothing to change: give --path, --description, --allow, --deny, --nobody, --service, --guest, --no-guest, --smb-encrypt or --no-smb-encrypt",
         );
     }
     let mut grants = Vec::new();
@@ -1978,6 +2035,9 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
             }
             if let Some(g) = change.guest {
                 share.guest = g;
+            }
+            if let Some(e) = change.smb_encrypt {
+                share.smb_encrypt = e;
             }
             Ok(())
         },
@@ -2246,6 +2306,7 @@ mod tests {
                     allow: vec!["maman=rw".to_owned(), "@family=r".to_owned()],
                     services: vec![],
                     guest: false,
+                    no_smb_encrypt: false,
                     confirm: false,
                 }
             }
@@ -2285,6 +2346,7 @@ mod tests {
             .into_iter()
             .collect(),
             recycle: true,
+            smb_encrypt: true,
         };
         let public = Share {
             name: "Public".to_owned(),

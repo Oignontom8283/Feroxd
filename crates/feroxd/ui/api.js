@@ -139,6 +139,7 @@ export const api = {
   updateShare: (name, share) => request("PUT", `/api/shares/${encodeURIComponent(name)}`, share),
   prepareShare: (name) => request("POST", `/api/shares/${encodeURIComponent(name)}/prepare`),
   samba: () => request("GET", "/api/samba"),
+  setSambaSettings: (body) => request("PUT", "/api/samba/settings", body),
   enableSamba: (confirm) => request("POST", `/api/samba/enable?confirm=${confirm ? "true" : "false"}`),
   addShare: (share) => request("POST", "/api/shares", share),
   removeShare: (name, confirm) =>

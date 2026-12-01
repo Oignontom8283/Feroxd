@@ -349,6 +349,7 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
+        .route("/api/samba/settings", put(samba_settings))
         .route("/api/shares/{name}/prepare", post(share_prepare))
         .route(
             "/api/admin",
@@ -393,7 +394,47 @@ pub fn router(state: Shared) -> Router {
         .merge(files::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
+        .layer(axum::middleware::from_fn(same_site_only))
         .with_state(state)
+}
+
+/// Refuses what changes something when a browser says it comes from another site: a page elsewhere, or a page of a
+/// share (on another port of the NAS, or shown in a sandbox) that would act with the session of whoever opens it. The
+/// cookie of the session is `SameSite=Strict`, but another port of the same machine is the same "site" for it.
+async fn same_site_only(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if !request.method().is_safe() && from_elsewhere(request.headers()) {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "refused: this request comes from another site",
+        )
+        .into_response();
+    }
+    next.run(request).await
+}
+
+/// Whether the headers a browser adds say the request comes from another origin. `Sec-Fetch-Site` (every browser of
+/// the last years) is the browser's own word; without it, `Origin` is compared with the address asked (`Host`, or
+/// `X-Forwarded-Host` behind a proxy). A request without either (a command, a script) is not from a browser page.
+fn from_elsewhere(h: &HeaderMap) -> bool {
+    let text = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    if let Some(site) = text("sec-fetch-site") {
+        // "none": typed by the person (an address, a bookmark)
+        return !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"));
+    }
+    let Some(origin) = text("origin") else {
+        return false;
+    };
+    let Some(authority) = origin
+        .split_once("://")
+        .map(|(_, a)| a.trim_end_matches('/'))
+    else {
+        // "null": a sandbox, a file
+        return true;
+    };
+    ![text("host"), text("x-forwarded-host")]
+        .into_iter()
+        .flatten()
+        .any(|asked| asked.eq_ignore_ascii_case(authority))
 }
 
 async fn security_headers(mut response: Response) -> Response {
@@ -2022,6 +2063,8 @@ fn samba_of(state: &AppState) -> Samba<'_> {
 
 #[derive(Serialize)]
 struct SambaOverview {
+    /// How Samba as a whole works (`[smb]` of shares.toml).
+    smb: crate::shares::SmbSettings,
     status: SambaStatus,
     /// The shares of `shares.toml`.
     shares: Vec<crate::shares::ShareDef>,
@@ -2032,6 +2075,55 @@ struct SambaOverview {
     file: String,
     /// The shares whose folder is prepared (see `shares::prepare_folder`).
     prepared: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SambaSettingsBody {
+    signing: bool,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Changes how Samba as a whole works (`[smb]` of shares.toml), and serves the shares again with it.
+async fn samba_settings(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(b): Json<SambaSettingsBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "shares.manage")?;
+    blocking(move || {
+        let mut settings = state
+            .shares
+            .smb()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        settings.signing = b.signing;
+        state
+            .shares
+            .set_smb(settings)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        state.journal.info(
+            "samba",
+            &format!(
+                "{} made signing {}",
+                who.user,
+                if b.signing { "mandatory" } else { "optional" }
+            ),
+        );
+        let samba = samba_of(&state);
+        let check = folder_check(&state);
+        let outcome =
+            crate::shares::Manager::new(&state.shares, &samba, &check).apply_file(b.confirm);
+        let warnings = match outcome {
+            Ok(o) => o.warnings,
+            Err(e) => vec![e],
+        };
+        Ok(Json(Changed {
+            ok: true,
+            warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+        }))
+    })
+    .await
 }
 
 async fn samba_overview(
@@ -2059,7 +2151,9 @@ async fn samba_overview(
             .filter(|s| crate::shares::folder_prepared(&s.path))
             .map(|s| s.name.clone())
             .collect();
+        let smb = state.shares.smb().unwrap_or_default();
         Ok(Json(SambaOverview {
+            smb,
             status,
             shares,
             foreign,
@@ -2088,6 +2182,9 @@ struct ShareBody {
     /// What is deleted goes to the recycle bin.
     #[serde(default = "yes")]
     recycle: bool,
+    /// Samba: the traffic is encrypted.
+    #[serde(default = "yes")]
+    smb_encrypt: bool,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
@@ -2112,6 +2209,7 @@ impl ShareBody {
                 guest: self.guest,
                 access: self.access,
                 recycle: self.recycle,
+                smb_encrypt: self.smb_encrypt,
             },
             self.confirm,
         )

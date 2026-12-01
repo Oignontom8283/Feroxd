@@ -101,6 +101,14 @@ function shareDialog(data, share, reload) {
   });
   const guest = checkbox("f-guest", t("shares.f.guest"), share ? share.guest : false);
   const recycle = checkbox("f-recycle", t("shares.f.recycle"), share ? share.recycle !== false : true);
+  const encrypt = checkbox("f-encrypt", t("shares.f.smb_encrypt"), share ? share.smb_encrypt !== false : true);
+  // a guest has no key to encrypt with
+  const fitEncrypt = () => {
+    encrypt.input.disabled = guest.input.checked;
+    encrypt.row.title = guest.input.checked ? t("shares.f.smb_encrypt_guest") : "";
+  };
+  guest.input.addEventListener("change", fitEncrypt);
+  fitEncrypt();
   const prepare = isNew ? checkbox("f-prepare", t("shares.f.prepare"), true) : null;
   const confirm = cautious ? checkbox("f-confirm", t("shares.f.confirm"), false) : null;
 
@@ -117,6 +125,7 @@ function shareDialog(data, share, reload) {
     ...services.map((s) => s.box.row),
     h("h4", { class: "form-h" }, "SMB"),
     guest.row,
+    encrypt.row,
     recycle.row,
     confirm ? confirm.row : null,
   );
@@ -136,6 +145,7 @@ function shareDialog(data, share, reload) {
             services: services.filter((s) => s.box.input.checked).map((s) => s.id),
             guest: guest.input.checked,
             recycle: recycle.input.checked,
+            smb_encrypt: encrypt.input.checked,
             access: access.value(),
             confirm: confirm ? confirm.input.checked : false,
           };

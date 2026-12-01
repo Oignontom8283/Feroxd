@@ -53,10 +53,11 @@ fn continued_lines_and_comments_are_understood() {
 
 #[test]
 fn a_file_that_cannot_be_read_is_an_error_not_a_guess() {
-    assert!(
-        parse_conf("path = /x\n").is_err(),
-        "parameter before any section"
-    );
+    // before any section: global (the file of Feroxd is included inside [global])
+    let g = parse_conf("server min protocol = SMB3\n[Photos]\npath = /x\n").unwrap();
+    assert_eq!(g[0].name, "global");
+    assert_eq!(g[0].get("server min protocol"), Some("SMB3"));
+    assert_eq!(g[1].name, "Photos");
     assert!(parse_conf("[open\npath = /x\n").is_err());
     assert!(parse_conf("[a]\nthis is nonsense\n").is_err());
     assert!(parse_conf("").unwrap().is_empty());
@@ -91,12 +92,12 @@ fn shares_are_extracted_with_samba_defaults() {
 #[test]
 fn the_managed_file_is_written_and_read_back_identically() {
     let section = photos_section();
-    let text = render(std::slice::from_ref(&section));
+    let text = render(&[], std::slice::from_ref(&section));
     assert!(text.starts_with("# Shares managed by Feroxd"));
     assert!(text.contains("[Photos]\n\tpath = /srv/photos\n"));
     assert!(text.contains("\tvalid users = maman @family\n"));
     assert_eq!(parse_conf(&text).unwrap(), vec![section]);
-    assert_eq!(parse_conf(&render(&[])).unwrap(), Vec::new());
+    assert_eq!(parse_conf(&render(&[], &[])).unwrap(), Vec::new());
 }
 
 #[test]
@@ -258,7 +259,9 @@ fn the_version_decides_what_is_allowed() {
         &include_in(s.dir.path())
     ));
     samba.enable(true).unwrap();
-    samba.apply_generated(&[photos_section()], true).unwrap();
+    samba
+        .apply_generated(&[], &[photos_section()], true)
+        .unwrap();
 
     // a version nobody could read
     let dir = tempfile::tempdir().unwrap();
@@ -277,7 +280,7 @@ fn a_missing_samba_is_reported_clearly() {
     let e = samba.shares().unwrap_err();
     assert_eq!(e.kind, ErrorKind::Unavailable);
     assert!(e.message.contains("not installed"));
-    assert!(samba.apply_generated(&[], false).is_err());
+    assert!(samba.apply_generated(&[], &[], false).is_err());
     assert!(samba.enable(false).is_err());
 }
 
@@ -307,14 +310,16 @@ fn the_generated_file_is_written_checked_and_put_back_when_samba_refuses_it() {
     let s = setup("4.17.12");
     let samba = s.samba();
     let e = samba
-        .apply_generated(&[photos_section()], false)
+        .apply_generated(&[], &[photos_section()], false)
         .unwrap_err();
     assert!(
         e.message.contains("feroxd samba enable"),
         "not prepared yet: {e}"
     );
     samba.enable(false).unwrap();
-    samba.apply_generated(&[photos_section()], false).unwrap();
+    samba
+        .apply_generated(&[], &[photos_section()], false)
+        .unwrap();
     let names: Vec<String> = samba
         .shares()
         .unwrap()
@@ -336,7 +341,7 @@ fn the_generated_file_is_written_checked_and_put_back_when_samba_refuses_it() {
     // Samba refuses: the file goes back to what it was
     let mut broken = photos_section();
     broken.params.push(("BROKEN".to_owned(), "yes".to_owned()));
-    assert!(samba.apply_generated(&[broken], false).is_err());
+    assert!(samba.apply_generated(&[], &[broken], false).is_err());
     let text = fs::read_to_string(include_in(s.dir.path())).unwrap();
     assert!(
         !text.contains("BROKEN") && text.contains("[Photos]"),
@@ -351,12 +356,14 @@ fn the_generated_file_is_written_checked_and_put_back_when_samba_refuses_it() {
             .count()
     };
     let before = reloads();
-    samba.apply_generated(&[photos_section()], false).unwrap();
+    samba
+        .apply_generated(&[], &[photos_section()], false)
+        .unwrap();
     assert_eq!(reloads(), before);
     // the name of a share of smb.conf is refused
     let mut clash = photos_section();
     clash.name = "public".to_owned();
-    let e = samba.apply_generated(&[clash], false).unwrap_err();
+    let e = samba.apply_generated(&[], &[clash], false).unwrap_err();
     assert_eq!(e.kind, ErrorKind::Conflict);
 }
 
@@ -367,7 +374,9 @@ fn a_samba_that_is_not_reloaded_is_said_but_the_file_stays() {
     let runner = super::testing::samba_runner_reloading(dir.path(), "4.17.12", false);
     let samba = Samba::new(&runner, main_in(dir.path()), include_in(dir.path()));
     let _ = samba.enable(false);
-    let applied = samba.apply_generated(&[photos_section()], false).unwrap();
+    let applied = samba
+        .apply_generated(&[], &[photos_section()], false)
+        .unwrap();
     assert!(applied.warning.unwrap().contains("restart Samba"));
     assert!(
         fs::read_to_string(include_in(dir.path()))

@@ -4,7 +4,7 @@
 import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { panel, properties, notice, pageBar, button, toast, field, openDialog } from "../components.js";
+import { panel, properties, notice, pageBar, button, toast, field, openDialog, checkbox } from "../components.js";
 import { can } from "../perm.js";
 
 export async function load() {
@@ -169,8 +169,24 @@ function servicesPanel(services, reload) {
   return panel(t("services.title"), h("div", { class: "svc-list" }, rows.length ? rows : h("p", { class: "muted" }, t("app.unknown"))), !services.some((s) => s.can_install) ? h("p", { class: "muted small panel-text" }, t("services.no_apt")) : null);
 }
 
-function sambaPanel(samba) {
+function sambaPanel(samba, reload) {
   const st = samba.status;
+  // every exchange signed: SMB 3 is always asked, the signing is the one choice (it costs speed on an old processor)
+  const signing = checkbox("samba-signing", t("settings.samba.signing"), samba.smb ? samba.smb.signing : true);
+  signing.input.disabled = !can("shares.manage");
+  signing.input.addEventListener("change", async () => {
+    signing.input.disabled = true;
+    try {
+      const answer = await api.setSambaSettings({ signing: signing.input.checked });
+      if (answer && answer.warning) toast(answer.warning, "error");
+      else toast(t("settings.saved"));
+    } catch (e) {
+      toast(e.message, "error");
+      signing.input.checked = !signing.input.checked;
+    }
+    signing.input.disabled = false;
+    reload();
+  });
   return panel(
     t("settings.samba"),
     st.installed
@@ -179,8 +195,10 @@ function sambaPanel(samba) {
           [t("settings.samba.support"), st.explanation],
           [t("settings.samba.config"), h("code", {}, st.config_file)],
           [t("settings.samba.include"), `${st.include_enabled ? t("settings.samba.included") : t("settings.samba.not_included")} (${st.include_file})`],
+          [t("settings.samba.protocol"), "SMB 3"],
         ])
       : h("p", { class: "muted" }, t("shares.not_installed")),
+    st.installed ? h("div", { class: "settings-form" }, signing.row) : null,
   );
 }
 
@@ -223,7 +241,7 @@ export function render(data, { reload }) {
       "div",
       { class: "cols" },
       h("div", { class: "col" }, configPanel(data.settings, reload)),
-      h("div", { class: "col" }, servicesPanel(data.services, reload), sambaPanel(data.samba), updatesPanel(data.updates, reload)),
+      h("div", { class: "col" }, servicesPanel(data.services, reload), sambaPanel(data.samba, reload), updatesPanel(data.updates, reload)),
     ),
   );
   return root;
