@@ -36,6 +36,8 @@ pub struct PartitionDto {
     pub protected: bool,
     /// Why it is protected (empty when it is free).
     pub protected_reasons: Vec<String>,
+    /// What it holds that nothing here uses (`raid:md9`, `fs:ext2/3/4`, `swap`, `lvm`, `luks`).
+    pub holds: Option<String>,
 }
 
 /// A stretch of a disk that no partition covers.
@@ -323,6 +325,19 @@ pub fn collect_summary(
                     if !mounts_known {
                         reasons.push(unreadable.to_owned());
                     }
+                    // nothing uses it here, but it holds something (the RAID arrays of another system, a file
+                    // system of another machine): never free
+                    let mut holds = None;
+                    if reasons.is_empty()
+                        && let Some(sig) = feroxd_sys::signature::probe(
+                            src,
+                            &format!("/dev/{}", p.name),
+                            p.size_sectors.saturating_mul(512),
+                        )
+                    {
+                        reasons.push(format!("it holds {sig}, which this system does not use"));
+                        holds = Some(sig.code());
+                    }
                     dedup(&mut reasons);
                     if !reasons.is_empty() {
                         disk_reasons.push(format!("{} is in use", p.name));
@@ -340,6 +355,7 @@ pub fn collect_summary(
                         held_by: p.holders.clone(),
                         protected: !reasons.is_empty(),
                         protected_reasons: reasons,
+                        holds,
                     });
                 }
                 disk_reasons.extend(d.holders.iter().map(|h| format!("used by {h}")));

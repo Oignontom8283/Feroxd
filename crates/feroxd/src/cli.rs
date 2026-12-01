@@ -3024,6 +3024,7 @@ mod tests {
                     held_by: vec![],
                     protected: true,
                     protected_reasons: vec!["mounted at /srv".to_owned()],
+                    holds: None,
                 }],
                 free_regions: vec![],
                 add_partition_blocked: None,

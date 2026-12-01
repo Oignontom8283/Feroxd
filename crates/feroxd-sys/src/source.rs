@@ -41,6 +41,17 @@ pub trait Source {
             "this source cannot tell the room left on a file system",
         ))
     }
+
+    /// Reads `len` bytes at `offset` of a file or a device (what is past its end is not returned).
+    ///
+    /// # Errors
+    /// Any I/O error; sources that cannot read bytes answer "unsupported".
+    fn read_at(&self, _path: &str, _offset: u64, _len: usize) -> io::Result<Vec<u8>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this source cannot read bytes",
+        ))
+    }
 }
 
 /// The room on a file system.
@@ -109,6 +120,15 @@ impl Source for RealFs {
             .into_owned())
     }
 
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(self.resolve(path))?;
+        f.seek(SeekFrom::Start(offset))?;
+        let mut out = Vec::with_capacity(len);
+        f.take(len as u64).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
     fn usage(&self, path: &str) -> io::Result<FsUsage> {
         let st = rustix::fs::statvfs(self.resolve(path))?;
         let unit = if st.f_frsize == 0 {
@@ -131,6 +151,7 @@ pub struct FakeFs {
     files: std::collections::BTreeMap<String, String>,
     usages: std::collections::BTreeMap<String, FsUsage>,
     links: std::collections::BTreeMap<String, String>,
+    bytes: std::collections::BTreeMap<(String, u64), Vec<u8>>,
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -157,6 +178,13 @@ impl FakeFs {
                 available_bytes: available,
             },
         );
+        self
+    }
+
+    /// Bytes at an offset of a file or a device (what is not given reads as zeros).
+    #[must_use]
+    pub fn with_bytes(mut self, path: &str, offset: u64, bytes: &[u8]) -> Self {
+        self.bytes.insert((path.to_owned(), offset), bytes.to_vec());
         self
     }
 
@@ -198,6 +226,22 @@ impl Source for FakeFs {
             .get(path)
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.to_owned()))
+    }
+
+    fn read_at(&self, path: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        for ((p, at), b) in &self.bytes {
+            if p != path {
+                continue;
+            }
+            for (i, byte) in b.iter().enumerate() {
+                let pos = at + i as u64;
+                if pos >= offset && pos < offset + len as u64 {
+                    out[(pos - offset) as usize] = *byte;
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn usage(&self, path: &str) -> io::Result<FsUsage> {

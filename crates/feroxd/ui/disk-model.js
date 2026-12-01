@@ -20,7 +20,7 @@ function wholeDiskMembers(summary) {
 }
 
 /** The reasons the guard gives that are only about something being in use, not about the system or Feroxd. */
-const JUST_IN_USE = [/^mounted at /, /^used by /, / is in use$/, /^it contains .*, which is protected$/];
+const JUST_IN_USE = [/^mounted at /, /^used by /, / is in use$/, /^it contains .*, which is protected$/, /^it holds /];
 
 /** Does something protected (the running system, Feroxd itself) live on it? Being mounted is not enough. */
 export function isSystem(item) {
@@ -29,6 +29,8 @@ export function isSystem(item) {
 
 function stateOfPartition(p) {
   if (p.held_by.length) return "member";
+  // something nothing here uses (the RAID arrays of another system): protected, never free
+  if (p.holds) return "held";
   if (isSystem(p)) return "system";
   if (p.protected || p.mounted_at.length) return "mounted";
   return "free";

@@ -13,4 +13,5 @@ pub mod mounts;
 pub mod procfs;
 pub mod raid;
 pub mod sensors;
+pub mod signature;
 pub mod source;

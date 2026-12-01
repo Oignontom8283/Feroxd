@@ -73,6 +73,14 @@ function statusText(status) {
   return t(`disks.st.${status}`);
 }
 
+/** What a partition nothing here uses holds: `raid:md9`, `fs:ext2/3/4`, `swap`, `lvm`, `luks`. */
+function holdsText(code) {
+  const [kind, what] = code.split(/:(.*)/);
+  if (kind === "raid") return t("disks.st.held_raid", { array: what });
+  if (kind === "fs") return t("disks.st.held_fs", { kind: what });
+  return t(`disks.st.held_${kind}`);
+}
+
 /** The three lines in a block of the graphic view: what it is, how big, and how it is doing. */
 function blockLines(block) {
   const size = fmt.size(block.sizeSectors * SECTOR);
@@ -87,6 +95,7 @@ function blockLines(block) {
     return [head, `${size}${fs}`, `${layoutName(a ? layoutOfArray(a) : "simple")} – ${status}`];
   }
   if (block.state === "member") status = t("disks.st.member", { array: (block.holders || []).join(", ") });
+  else if (block.state === "held") status = holdsText(block.item.holds);
   else if (block.state === "system") status = t("disks.st.system");
   else if (block.state === "mounted") status = t("disks.st.mounted");
   else status = t("disks.st.unused");
@@ -236,7 +245,7 @@ export function render(data, { reload }) {
     const lines = blockLines(block);
     const given = nameOf(block.item);
     // the coloured bar carries the name given to the block; a click on it renames it
-    const head = h("div", { class: "dhead", title: block.item && can("disks.manage") ? t("disks.name_click") : "" }, block.state === "system" ? icon("lock") : null, given ? h("span", { class: "dlabel-text" }, given) : null);
+    const head = h("div", { class: "dhead", title: block.item && can("disks.manage") ? t("disks.name_click") : "" }, block.state === "system" || block.state === "held" ? icon("lock") : null, given ? h("span", { class: "dlabel-text" }, given) : null);
     if (block.item && block.item.id && can("disks.manage")) {
       head.classList.add("named");
       head.addEventListener("click", (e) => {
