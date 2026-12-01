@@ -122,6 +122,226 @@ pub fn free_room(summary: &Summary, disk: &str, start_sector: u64) -> Result<Roo
         })
 }
 
+/// A partition to make bigger or smaller: where it is, and its new size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resized {
+    pub disk: String,
+    pub number: u32,
+    pub node: String,
+    pub start: u64,
+    pub size: u64,
+    pub new_size: u64,
+}
+
+/// A change of size, decided from what the machine is now: the partitions to change (the members of an array grow
+/// together), the array, and the file system on top.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub struct ResizePlan {
+    pub device: String,
+    pub partitions: Vec<Resized>,
+    /// The RAID array the partitions belong to (`md1`), grown to the size of its members.
+    pub array: Option<String>,
+    /// The ext4 file system on the device, and whether it is mounted (it is then only grown, online).
+    pub ext4: Option<bool>,
+    pub grow: bool,
+}
+
+/// The room right after a partition: from its end to the end of the unallocated stretch that follows it.
+fn room_after(disk: &crate::machine::DiskDto, start: u64, size: u64) -> u64 {
+    let end = start + size;
+    disk.free_regions
+        .iter()
+        .find(|r| r.start_sector >= end && r.start_sector <= end + crate::machine::ALIGN_SECTORS)
+        .map_or(0, |r| r.start_sector + r.size_sectors - end)
+}
+
+/// Decides how a partition or a RAID array becomes `new_mib` MiB: what grows into the room that follows it (even what
+/// is protected: nothing is erased, the system grows online), or what shrinks (only a partition whose ext4 is not
+/// mounted and that is not protected: an ext4 in use cannot shrink).
+///
+/// # Errors
+/// What makes it impossible, said plainly.
+pub fn plan_resize(
+    summary: &Summary,
+    device: &str,
+    new_mib: u64,
+) -> Result<ResizePlan, StorageError> {
+    let no = |kind, why: String| Err(StorageError::new(kind, why));
+    if !valid_device_name(device) {
+        return no(
+            ErrorKind::Invalid,
+            format!("{device:?} is not a device name"),
+        );
+    }
+    let fs_of = |dev: &str| -> Result<Option<bool>, StorageError> {
+        let mounted = summary
+            .volumes
+            .iter()
+            .find(|v| v.source == format!("/dev/{dev}"));
+        match mounted {
+            Some(v) if v.fs_type == "ext4" => Ok(Some(true)),
+            Some(v) => Err(StorageError::new(
+                ErrorKind::Forbidden,
+                format!(
+                    "{dev} holds a {} file system: only ext4 is resized here",
+                    v.fs_type
+                ),
+            )),
+            None => Ok(None),
+        }
+    };
+    let new_size = new_mib.saturating_mul(crate::machine::ALIGN_SECTORS);
+    // an array: its members grow together
+    if let Some(array) = summary.raids.iter().find(|r| r.name == device) {
+        let mut parts = Vec::new();
+        for m in &array.members {
+            let Some((disk, p)) = summary.disks.iter().find_map(|d| {
+                d.partitions
+                    .iter()
+                    .find(|p| p.name == m.device)
+                    .map(|p| (d, p))
+            }) else {
+                return no(
+                    ErrorKind::Forbidden,
+                    format!(
+                        "{} is a whole disk: only arrays made of partitions are resized here",
+                        m.device
+                    ),
+                );
+            };
+            parts.push((disk, p));
+        }
+        let now = summary
+            .disks
+            .iter()
+            .find(|d| d.name == device)
+            .map_or(0, |d| d.size_bytes / 512);
+        if new_size <= now {
+            return no(
+                ErrorKind::Forbidden,
+                format!(
+                    "{device} can only grow here (it is {} MiB)",
+                    now / crate::machine::ALIGN_SECTORS
+                ),
+            );
+        }
+        let more = new_size - now;
+        let mut partitions = Vec::new();
+        for (disk, p) in parts {
+            let room = room_after(disk, p.start_sector, p.size_sectors);
+            if room < more {
+                return no(
+                    ErrorKind::Invalid,
+                    format!(
+                        "{} has {} MiB free right after it: {} MiB more do not fit",
+                        p.name,
+                        room / crate::machine::ALIGN_SECTORS,
+                        more / crate::machine::ALIGN_SECTORS
+                    ),
+                );
+            }
+            partitions.push(Resized {
+                disk: disk.name.clone(),
+                number: p.number,
+                node: format!("/dev/{}", p.name),
+                start: p.start_sector,
+                size: p.size_sectors,
+                new_size: p.size_sectors + more,
+            });
+        }
+        let ext4 = fs_of(device)?;
+        return Ok(ResizePlan {
+            device: device.to_owned(),
+            partitions,
+            array: Some(device.to_owned()),
+            ext4,
+            grow: true,
+        });
+    }
+    let Some((disk, p)) = summary.disks.iter().find_map(|d| {
+        d.partitions
+            .iter()
+            .find(|p| p.name == device)
+            .map(|p| (d, p))
+    }) else {
+        return no(
+            ErrorKind::NotFound,
+            format!("there is no partition or array named {device:?}"),
+        );
+    };
+    if let Some(array) = p.held_by.first() {
+        return no(
+            ErrorKind::Forbidden,
+            format!("{device} belongs to {array}: resize {array}, its members follow"),
+        );
+    }
+    if new_size == p.size_sectors {
+        return no(
+            ErrorKind::Invalid,
+            format!("{device} is already {new_mib} MiB"),
+        );
+    }
+    let grow = new_size > p.size_sectors;
+    let ext4 = fs_of(device)?;
+    if ext4.is_none() && !p.mounted_at.is_empty() {
+        return no(
+            ErrorKind::Forbidden,
+            format!(
+                "{device} is mounted with a file system that is not ext4: only ext4 is resized here"
+            ),
+        );
+    }
+    if grow {
+        let room = room_after(disk, p.start_sector, p.size_sectors);
+        if new_size - p.size_sectors > room {
+            return no(
+                ErrorKind::Invalid,
+                format!(
+                    "{device} can grow by {} MiB at most (the room right after it)",
+                    room / crate::machine::ALIGN_SECTORS
+                ),
+            );
+        }
+    } else {
+        if p.protected {
+            return no(
+                ErrorKind::Forbidden,
+                format!(
+                    "{device} is in use ({}): it can grow, not shrink",
+                    p.protected_reasons.join("; ")
+                ),
+            );
+        }
+        if ext4 == Some(true) {
+            return no(
+                ErrorKind::Forbidden,
+                format!("{device} is mounted: ext4 cannot shrink while it is in use"),
+            );
+        }
+        if new_size < 16 * crate::machine::ALIGN_SECTORS {
+            return no(
+                ErrorKind::Invalid,
+                "a partition keeps 16 MiB at least".to_owned(),
+            );
+        }
+    }
+    Ok(ResizePlan {
+        device: device.to_owned(),
+        partitions: vec![Resized {
+            disk: disk.name.clone(),
+            number: p.number,
+            node: format!("/dev/{}", p.name),
+            start: p.start_sector,
+            size: p.size_sectors,
+            new_size,
+        }],
+        array: None,
+        ext4,
+        grow,
+    })
+}
+
 /// A partition that is free to be deleted, with the disk it is on and its number in the table.
 #[derive(Debug)]
 #[must_use]
@@ -728,6 +948,99 @@ impl<'a> Storage<'a> {
         Ok(())
     }
 
+    /// Changes the size of a partition, its start and its type kept; the other partitions are compared before and
+    /// after. The kernel is told about this one alone (it may be in use).
+    fn set_partition_size(&self, r: &Resized, task: &TaskHandle) -> Result<(), StorageError> {
+        let path = format!("/dev/{}", r.disk);
+        let number = r.number.to_string();
+        task.log(&format!(
+            "{}: {} MiB -> {} MiB",
+            r.node,
+            r.size / crate::machine::ALIGN_SECTORS,
+            r.new_size / crate::machine::ALIGN_SECTORS
+        ));
+        self.change_table(task, &r.disk, Change::Resize(&r.node, r.new_size), || {
+            self.run(
+                task,
+                "sfdisk",
+                &["--no-reread", "-N", &number, &path],
+                Some(&format!("{},{}\n", r.start, r.new_size)),
+            )
+        })?;
+        let _ = self.runner.run("udevadm", &["settle"], SHORT);
+        let told = self.wait_for(|| {
+            self.runner
+                .run("partx", &["--update", "--nr", &number, &path], SHORT)
+                .is_ok_and(|o| o.success())
+        });
+        if !told {
+            return Err(StorageError::new(
+                ErrorKind::Failed,
+                format!(
+                    "the table of {} is right, but the kernel did not take the new size of {}: restart the machine",
+                    r.disk, r.node
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resizes as planned: grows the partitions, the array and the file system (online when it is mounted), or
+    /// shrinks the file system first, then the partition (never below what the file system needs).
+    ///
+    /// # Errors
+    /// A tool missing or refusing; what was done before is said in the task.
+    pub fn resize(&self, plan: &ResizePlan, task: &TaskHandle) -> Result<(), StorageError> {
+        self.require_tool("sfdisk", "sfdisk", &["--version"])?;
+        let dev = format!("/dev/{}", plan.device);
+        if plan.ext4.is_some() || !plan.grow {
+            self.require_tool("resize2fs", "resize2fs", &[])?;
+        }
+        if plan.grow {
+            for r in &plan.partitions {
+                self.set_partition_size(r, task)?;
+            }
+            if let Some(array) = &plan.array {
+                self.run(
+                    task,
+                    "mdadm",
+                    &["--grow", &format!("/dev/{array}"), "--size=max"],
+                    None,
+                )?;
+            }
+            match plan.ext4 {
+                Some(true) => self.run(task, "resize2fs", &[&dev], None)?,
+                _ => {
+                    // a file system not mounted (or none): grown when it is an ext4
+                    if self.is_ext4(&dev) {
+                        self.run(task, "e2fsck", &["-f", "-y", &dev], None)?;
+                        self.run(task, "resize2fs", &[&dev], None)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // shrink: the file system first, to a little less than the partition, then the partition, then the file
+        // system fills it exactly
+        let r = &plan.partitions[0];
+        if self.is_ext4(&dev) {
+            self.run(task, "e2fsck", &["-f", "-y", &dev], None)?;
+            let kib = (r.new_size * 512 / 1024).saturating_sub(4096);
+            self.run(task, "resize2fs", &[&dev, &format!("{kib}K")], None)?;
+        }
+        self.set_partition_size(r, task)?;
+        if self.is_ext4(&dev) {
+            self.run(task, "resize2fs", &[&dev], None)?;
+        }
+        Ok(())
+    }
+
+    fn is_ext4(&self, dev: &str) -> bool {
+        self.runner
+            .run("blkid", &["-p", "-s", "TYPE", "-o", "value", dev], SHORT)
+            .is_ok_and(|o| o.success() && o.stdout.trim() == "ext4")
+    }
+
     /// Deletes one partition and nothing else; the others are compared before and after.
     ///
     /// # Errors
@@ -1108,6 +1421,8 @@ enum Change<'a> {
     Add,
     /// This one fewer (`/dev/sdc1`).
     Remove(&'a str),
+    /// This one with a new size (same start, same type).
+    Resize(&'a str, u64),
 }
 
 /// One partition as `sfdisk` lists it.
@@ -1158,9 +1473,24 @@ impl Table {
             ));
         }
         let removed = match change {
-            Change::Remove(node) => Some(*node),
+            Change::Remove(node) | Change::Resize(node, _) => Some(*node),
             Change::Add => None,
         };
+        if let Change::Resize(node, size) = change {
+            let old = self.entries.iter().find(|e| e.node == *node);
+            let now = after.entries.iter().find(|e| e.node == *node);
+            match (old, now) {
+                (Some(o), Some(n)) if n.start == o.start && n.kind == o.kind && n.size == *size => {
+                }
+                (Some(_), Some(n)) => {
+                    return Err(format!(
+                        "{node} is {} sectors from {}, not {size} from where it was",
+                        n.size, n.start
+                    ));
+                }
+                _ => return Err(format!("{node} has disappeared")),
+            }
+        }
         for old in self
             .entries
             .iter()
@@ -1175,6 +1505,7 @@ impl Table {
         let expected = match change {
             Change::Add => self.entries.len() + 1,
             Change::Remove(_) => self.entries.len().saturating_sub(1),
+            Change::Resize(..) => self.entries.len(),
         };
         if after.entries.len() != expected {
             return Err(format!(

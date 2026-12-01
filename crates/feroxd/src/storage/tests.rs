@@ -884,3 +884,96 @@ UUID=aaaa-bbbb /mnt/usb ext4 defaults,nofail 0 2
         "the line of the volume is gone"
     );
 }
+
+#[test]
+fn what_can_be_resized_is_decided_before_anything_runs() {
+    // sdf1 has room after it on its disk; md0 (the system) is made of sda1 and sdb1, with room after each
+    let fs = machine()
+        .with("/proc/mdstat", "Personalities : [raid1]\nmd0 : active raid1 sdb1[1] sda1[0]\n      2094080 blocks [2/2] [UU]\n\nunused devices: <none>\n")
+        .with("/sys/block/sdf/size", "4194304\n")
+        .with("/sys/block/sdf/dev", "8:80\n")
+        .with("/sys/block/sdf/sdf1/partition", "1\n")
+        .with("/sys/block/sdf/sdf1/dev", "8:81\n")
+        .with("/sys/block/sdf/sdf1/start", "2048\n")
+        .with("/sys/block/sdf/sdf1/size", "1048576\n");
+    let s = collect_summary(
+        &fs,
+        Duration::ZERO,
+        &[Anchor::system("/", "the running system")],
+    );
+    // a free partition grows into the room after it, or shrinks
+    let grow = plan_resize(&s, "sdf1", 1024).unwrap();
+    assert!(grow.grow && grow.array.is_none());
+    assert_eq!(grow.partitions[0].new_size, 1024 * 2048);
+    assert_eq!(grow.partitions[0].start, 2048);
+    let shrink = plan_resize(&s, "sdf1", 256).unwrap();
+    assert!(!shrink.grow);
+    assert!(
+        plan_resize(&s, "sdf1", 4096)
+            .unwrap_err()
+            .message
+            .contains("at most"),
+        "beyond the disk"
+    );
+    assert!(plan_resize(&s, "sdf1", 8).is_err(), "too small");
+    assert!(plan_resize(&s, "sdf1", 512).is_err(), "the same size");
+    // a member is resized through its array
+    assert!(
+        plan_resize(&s, "sda1", 3000)
+            .unwrap_err()
+            .message
+            .contains("md0")
+    );
+    // vfat is not resized here
+    assert!(
+        plan_resize(&s, "sde1", 900)
+            .unwrap_err()
+            .message
+            .contains("not ext4")
+    );
+    assert!(plan_resize(&s, "nothing", 10).is_err());
+    // the system's array grows, both members together, its ext4 online; it never shrinks
+    if s.raids.iter().any(|r| r.name == "md0") {
+        let p = plan_resize(&s, "md0", 2100).unwrap();
+        assert_eq!(p.array.as_deref(), Some("md0"));
+        assert_eq!(p.partitions.len(), 2);
+        assert_eq!(p.ext4, Some(true));
+        assert!(
+            plan_resize(&s, "md0", 1000)
+                .unwrap_err()
+                .message
+                .contains("only grow")
+        );
+    }
+}
+
+#[test]
+fn a_resize_changes_one_partition_and_checks_the_table() {
+    let before = Table::parse(r#"{"partitiontable":{"label":"dos","partitions":[{"node":"/dev/sdf1","start":2048,"size":1048576,"type":"83"},{"node":"/dev/sdf2","start":2000000,"size":1000,"type":"83"}]}}"#).unwrap();
+    let good = Table::parse(r#"{"partitiontable":{"label":"dos","partitions":[{"node":"/dev/sdf1","start":2048,"size":1900000,"type":"83"},{"node":"/dev/sdf2","start":2000000,"size":1000,"type":"83"}]}}"#).unwrap();
+    assert!(
+        before
+            .check_after(&good, &Change::Resize("/dev/sdf1", 1_900_000))
+            .is_ok()
+    );
+    assert!(
+        before
+            .check_after(&good, &Change::Resize("/dev/sdf1", 1_800_000))
+            .is_err(),
+        "not the size asked"
+    );
+    let moved = Table::parse(r#"{"partitiontable":{"label":"dos","partitions":[{"node":"/dev/sdf1","start":4096,"size":1900000,"type":"83"},{"node":"/dev/sdf2","start":2000000,"size":1000,"type":"83"}]}}"#).unwrap();
+    assert!(
+        before
+            .check_after(&moved, &Change::Resize("/dev/sdf1", 1_900_000))
+            .is_err(),
+        "its start moved"
+    );
+    let other = Table::parse(r#"{"partitiontable":{"label":"dos","partitions":[{"node":"/dev/sdf1","start":2048,"size":1900000,"type":"83"},{"node":"/dev/sdf2","start":2000000,"size":999,"type":"83"}]}}"#).unwrap();
+    assert!(
+        before
+            .check_after(&other, &Change::Resize("/dev/sdf1", 1_900_000))
+            .is_err(),
+        "another one changed"
+    );
+}

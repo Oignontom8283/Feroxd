@@ -278,6 +278,11 @@ export function actionsFor(summary, selection, volumes = []) {
       list.push(blocked ? no("newVolume", why) : block.volume ? no("newVolume", "has-volume") : ok("newVolume"));
       list.push(blocked ? no("format", why) : ok("format"));
       list.push(blocked ? no("deletePartition", why) : ok("deletePartition"));
+      if (p.held_by.length) list.push(no("resize", "member"));
+      else {
+        const lim = resizeLimits(summary, block);
+        list.push(lim.max > lim.now || lim.canShrink ? ok("resize") : no("resize", "no-room"));
+      }
       list.push(blocked ? no("addToRaid", why) : arraysExist ? ok("addToRaid") : no("addToRaid", "no-array"));
       if (block.volume) list.push(ok("removeVolume"));
       break;
@@ -288,6 +293,7 @@ export function actionsFor(summary, selection, volumes = []) {
       list.push(d.protected ? no("format", firstReason(d)) : ok("format"));
       list.push(d.protected ? no("prepareDisk", firstReason(d)) : ok("prepareDisk"));
       list.push(ok("addToRaid"));
+      list.push(resizeLimits(summary, block).max > Math.floor(block.sizeSectors / 2048) ? ok("resize") : no("resize", "no-room"));
       list.push(d.protected ? no("dissolveRaid", firstReason(d)) : ok("dissolveRaid"));
       list.push(d.protected ? no("stopRaid", firstReason(d)) : ok("stopRaid"));
       if (block.volume) list.push(ok("removeVolume"));
@@ -304,6 +310,40 @@ export function actionsFor(summary, selection, volumes = []) {
   }
   void row;
   return list;
+}
+
+/** The room right after a partition, in sectors (the unallocated stretch that follows it). */
+function roomAfter(disk, start, size) {
+  const end = start + size;
+  const r = (disk.free_regions || []).find((f) => f.start_sector >= end && f.start_sector <= end + 2048);
+  return r ? r.start_sector + r.size_sectors - end : 0;
+}
+
+/**
+ * What a resize of a partition or an array may do, in MiB: {now, max, canShrink, why}. An array grows by the room
+ * its smallest member has; a partition in use or mounted only grows.
+ */
+export function resizeLimits(summary, block) {
+  const mib = (sectors) => Math.floor(sectors / 2048);
+  if (block.type === "array") {
+    const array = summary.raids.find((r) => r.name === block.name);
+    const rooms = (array ? array.members : []).map((m) => {
+      for (const d of summary.disks) {
+        const p = (d.partitions || []).find((x) => x.name === m.device);
+        if (p) return roomAfter(d, p.start_sector, p.size_sectors);
+      }
+      return 0;
+    });
+    const now = mib(block.sizeSectors);
+    const more = rooms.length ? Math.min(...rooms) : 0;
+    return { now, max: now + mib(more), canShrink: false, why: "array" };
+  }
+  const p = block.item;
+  const disk = summary.disks.find((d) => d.name === block.disk);
+  const now = mib(p.size_sectors);
+  const max = now + mib(disk ? roomAfter(disk, p.start_sector, p.size_sectors) : 0);
+  const inUse = p.protected || p.mounted_at.length > 0;
+  return { now, max, canShrink: !inUse, why: inUse ? "in-use" : "" };
 }
 
 /** The disks that have room for an array of partitions of the same size, with the size that fits on all of them. */

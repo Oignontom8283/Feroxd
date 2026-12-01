@@ -194,7 +194,7 @@ export function render(data, { reload }) {
   }
 
   function allowedByRole(id) {
-    if (["format", "deletePartition", "prepareDisk", "newPartition"].includes(id)) return can("disks.manage");
+    if (["format", "deletePartition", "prepareDisk", "newPartition", "resize"].includes(id)) return can("disks.manage");
     if (["createRaid", "addToRaid", "dissolveRaid", "stopRaid"].includes(id)) return can("raid.manage");
     if (["newVolume", "removeVolume"].includes(id)) return can("volumes.manage");
     if (id === "newSimpleVolume") return can("disks.manage");

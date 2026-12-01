@@ -141,6 +141,7 @@ export const api = {
   samba: () => request("GET", "/api/samba"),
   setSambaSettings: (body) => request("PUT", "/api/samba/settings", body),
   sftp: () => request("GET", "/api/sftp"),
+  resizeStorage: (name, sizeMib) => request("POST", `/api/storage/${encodeURIComponent(name)}/resize`, { size_mib: sizeMib }),
   certs: () => request("GET", "/api/certs"),
   certAuthority: (body) => request("POST", "/api/certs/authority", body),
   certCreate: (body) => request("POST", "/api/certs/certificate", body),

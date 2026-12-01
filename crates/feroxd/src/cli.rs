@@ -261,6 +261,15 @@ pub enum DiskAction {
         at: Option<u64>,
     },
     /// Delete one partition that nothing uses (the others are not touched)
+    /// Make a partition or a RAID array bigger (into the room right after it, even the system's, online) or a partition
+    /// smaller (only when it is not in use; the file system shrinks first)
+    Resize {
+        /// The partition (sdc1) or the array (md1)
+        device: String,
+        /// Its new size in MiB
+        #[arg(long)]
+        size: u64,
+    },
     DeletePartition {
         /// The partition (sdc2)
         partition: String,
@@ -688,6 +697,7 @@ pub fn main() -> ExitCode {
             DiskAction::DeletePartition { partition, confirm } => {
                 partition_delete(&cli, partition, confirm)
             }
+            DiskAction::Resize { device, size } => disk_resize(&cli, device, *size),
             DiskAction::Format {
                 device,
                 label,
@@ -2031,6 +2041,22 @@ fn partition_delete(cli: &Cli, name: &str, confirm: &str) -> ExitCode {
     run_task(cli, &format!("Delete {name}"), |s, t| {
         s.delete_partition(&partition, t)
     })
+}
+
+fn disk_resize(cli: &Cli, device: &str, size_mib: u64) -> ExitCode {
+    let summary = match summary_of(cli) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let plan = match crate::storage::plan_resize(&summary, device, size_mib) {
+        Ok(p) => p,
+        Err(e) => return report_error(cli, &e.message),
+    };
+    run_task(
+        cli,
+        &format!("Resize {device} to {size_mib} MiB"),
+        |s, t| s.resize(&plan, t),
+    )
 }
 
 fn raid_dissolve(cli: &Cli, array: &str, confirm: &str) -> ExitCode {

@@ -9,7 +9,7 @@ import { api, ApiError } from "../api.js";
 import * as fmt from "../format.js";
 import { notice, field, openDialog, toast, properties, checkbox } from "../components.js";
 import { raidCard } from "../widgets.js";
-import { findBlock, raidCandidates, SECTOR, MIB } from "../disk-model.js";
+import { findBlock, raidCandidates, resizeLimits, SECTOR, MIB } from "../disk-model.js";
 import { partitionDialog, formatDialog, raidAddDialog, raidStopDialog, volumeDialog, confirmField, freeDevices, unmountNotice } from "./storage-actions.js";
 
 export const ACTION_ICON = {
@@ -19,6 +19,7 @@ export const ACTION_ICON = {
   prepareDisk: "disk",
   format: "trash",
   deletePartition: "trash",
+  resize: "maximize",
   addToRaid: "plus",
   dissolveRaid: "close",
   stopRaid: "close",
@@ -341,6 +342,43 @@ function dissolveDialog(block, ctx) {
   });
 }
 
+/** A new size for a partition or an array: up to the room right after it; smaller only when nothing uses it. */
+function resizeDialog(block, ctx) {
+  const lim = resizeLimits(ctx.summary, block);
+  const gib = (m) => (m / 1024).toFixed(m < 10240 ? 2 : 1);
+  const min = lim.canShrink ? 16 : lim.now;
+  const size = h("input", { id: "rs-size", type: "number", min: String(min), max: String(lim.max), step: "1", value: String(lim.max) });
+  const shown = h("span", { class: "muted" });
+  const show = () => (shown.textContent = ` MiB (${gib(Number(size.value) || 0)} Gio)`);
+  size.addEventListener("input", show);
+  show();
+  openDialog({
+    title: t("wiz.resize_title", { name: block.name }),
+    body: h(
+      "form",
+      { onsubmit: (e) => e.preventDefault() },
+      properties([
+        [t("wiz.resize_now"), `${gib(lim.now)} Gio`],
+        [t("wiz.resize_max"), `${gib(lim.max)} Gio`],
+      ]),
+      field("rs-size", t("wiz.resize_new"), h("span", {}, size, shown), lim.canShrink ? t("wiz.resize_shrink_help") : t(lim.why === "array" ? "wiz.resize_grow_only_array" : "wiz.resize_grow_only")),
+    ),
+    actions: [
+      {
+        label: t("act.resize"),
+        kind: "primary",
+        run: async () => {
+          const v = Math.floor(Number(size.value));
+          if (!(v >= min && v <= lim.max) || v === lim.now) throw new Error(t("wiz.resize_bad", { min: gib(min), max: gib(lim.max) }));
+          await api.resizeStorage(block.name, v);
+          toast(t("storage.started"));
+          setTimeout(ctx.reload, 1500);
+        },
+      },
+    ],
+  });
+}
+
 function deletePartitionDialog(block, ctx) {
   const confirm = confirmField(block.name, "wiz-confirm");
   openDialog({
@@ -446,6 +484,8 @@ export function runAction(id, ctx) {
       return formatDialog(device, ctx.reload);
     case "deletePartition":
       return deletePartitionDialog(block, ctx);
+    case "resize":
+      return resizeDialog(block, ctx);
     case "addToRaid":
       return raidAddDialog(ctx.summary, device, ctx.reload);
     case "dissolveRaid":

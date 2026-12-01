@@ -357,6 +357,10 @@ pub fn router(state: Shared) -> Router {
             post(partition_add).layer(DefaultBodyLimit::max(limit)),
         )
         .route(
+            "/api/storage/{name}/resize",
+            post(storage_resize).layer(DefaultBodyLimit::max(limit)),
+        )
+        .route(
             "/api/partitions/{name}/delete",
             post(partition_delete).layer(DefaultBodyLimit::max(limit)),
         )
@@ -2040,6 +2044,33 @@ async fn partition_add(
 #[serde(deny_unknown_fields)]
 struct ConfirmBody {
     confirm: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResizeBody {
+    size_mib: u64,
+}
+
+/// Makes a partition or an array bigger (online, even the system's), or a partition not in use smaller.
+async fn storage_resize(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<ResizeBody>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "disks.manage")?;
+    blocking(move || {
+        let plan = crate::storage::plan_resize(&fresh_summary(&state), &name, body.size_mib)
+            .map_err(storage_error)?;
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Resize {name} to {} MiB", body.size_mib),
+            move |s, t| s.resize(&plan, t),
+        ))
+    })
+    .await
 }
 
 /// Deletes one partition (nothing else on the disk is touched).

@@ -102,3 +102,17 @@ partition, and `mkfs.ext4` and `blkid` for the file systems. There is no LVM: ev
 
 `disks.manage` (partition and format), `raid.manage` and `volumes.manage`. Each one includes seeing the disks.
 See [permissions.md](permissions.md).
+
+## Resizing
+
+Right-click a partition or a RAID array, **Resize…** (or `feroxd disk resize NAME --size MIB`):
+
+- **Grow**: into the unallocated room right after it, even when it is protected (the system, a volume in use):
+  nothing is erased, and an ext4 file system grows with it while it stays mounted. An array grows its members
+  together, by the room the smallest of them has right after it.
+- **Shrink**: only a partition that nothing uses (not mounted, not protected). Its ext4 file system is checked and
+  shrunk first, never below what its files take, then the partition.
+- An ext4 in use cannot shrink (the file system itself refuses), so the partition or the array of the running system
+  only grows. Other file systems than ext4 are not resized here.
+- A member of an array is resized through its array.
+
