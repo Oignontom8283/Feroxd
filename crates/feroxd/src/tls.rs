@@ -1,0 +1,277 @@
+//! HTTPS: rustls with cryptography written in Rust (the RustCrypto family): no C compiler is needed to build Feroxd for
+//! any processor.
+//!
+//! On a processor without instructions for AES (the ARMv5 of old NAS), ChaCha20-Poly1305 is about four times as fast
+//! as AES-GCM: the server then chooses it first when the client has it (a client without it gets AES).
+//!
+//! The certificate can change while the service runs (renewed, another one chosen): the next connections get the new
+//! one. The handshakes run on their own, so that a slow or silent client does not hold the others.
+
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use axum::extract::connect_info::Connected;
+use axum::serve::{IncomingStream, Listener};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+
+/// The longest a handshake may take.
+const HANDSHAKE: Duration = Duration::from_secs(15);
+
+/// Whether the processor has instructions for AES.
+#[must_use]
+pub fn has_aes() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        // ARM and others: the kernel lists "aes" among the features of the processor
+        std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|t| {
+            t.lines()
+                .filter(|l| l.starts_with("Features") || l.starts_with("flags"))
+                .any(|l| l.split_whitespace().any(|w| w == "aes"))
+        })
+    }
+}
+
+/// The cryptography of the service: RustCrypto, ChaCha20 first when the processor has no AES instructions.
+#[must_use]
+pub fn provider() -> CryptoProvider {
+    let mut p = rustls_rustcrypto::provider();
+    if !has_aes() {
+        p.cipher_suites
+            .sort_by_key(|s| !format!("{:?}", s.suite()).contains("CHACHA20"));
+    }
+    p
+}
+
+/// A certificate (PEM, the chain after it) and its private key (PEM), ready to be served.
+///
+/// # Errors
+/// If either cannot be read, the key is of a kind not handled, or they do not go together.
+pub fn certified_key(cert_pem: &str, key_pem: &str) -> Result<Arc<CertifiedKey>, String> {
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .map_err(|_| "the certificate cannot be read (PEM expected)".to_owned())?;
+    if chain.is_empty() {
+        return Err("no certificate in this text".to_owned());
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|_| "the private key cannot be read (PEM expected)".to_owned())?;
+    let p = provider();
+    let signing = p
+        .key_provider
+        .load_private_key(key)
+        .map_err(|e| format!("this kind of private key is not handled: {e}"))?;
+    // the key signs a message, the public key of the certificate must find the signature right (this provider cannot
+    // give the public key of a private key, which `keys_match` of rustls would compare)
+    let schemes: Vec<rustls::SignatureScheme> = p
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .map(|(s, _)| *s)
+        .collect();
+    let signer = signing
+        .choose_scheme(&schemes)
+        .ok_or("this private key signs with nothing a client understands")?;
+    let message = b"feroxd: does this key go with this certificate?";
+    let signature = signer.sign(message).map_err(|e| e.to_string())?;
+    let public = {
+        use x509_parser::prelude::*;
+        let (_, cert) = X509Certificate::from_der(&chain[0])
+            .map_err(|_| "the certificate cannot be read".to_owned())?;
+        cert.public_key().subject_public_key.data.to_vec()
+    };
+    let matches = p
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .filter(|(s, _)| *s == signer.scheme())
+        .flat_map(|(_, algs)| algs.iter())
+        .any(|alg| alg.verify_signature(&public, message, &signature).is_ok());
+    if !matches {
+        return Err("the private key does not go with the certificate".to_owned());
+    }
+    Ok(Arc::new(CertifiedKey::new(chain, signing)))
+}
+
+/// The certificate served now; it can be replaced while the service runs.
+#[derive(Debug, Default)]
+pub struct Slot(RwLock<Option<Arc<CertifiedKey>>>);
+
+impl Slot {
+    pub fn set(&self, key: Option<Arc<CertifiedKey>>) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = key;
+    }
+
+    #[must_use]
+    pub fn is_set(&self) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+}
+
+impl ResolvesServerCert for Slot {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The configuration of rustls for the service.
+///
+/// # Errors
+/// If the provider refuses the protocol versions (never with the defaults).
+pub fn server_config(slot: Arc<Slot>) -> Result<rustls::ServerConfig, String> {
+    let mut c = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_cert_resolver(slot);
+    // the order of the server: ChaCha20 first where it is faster
+    c.ignore_client_order = true;
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(c)
+}
+
+/// Connections of a listener, encrypted: the handshakes run apart and the finished ones are handed out.
+pub struct TlsListener<L: Listener<Addr = SocketAddr>> {
+    rx: tokio::sync::mpsc::Receiver<(tokio_rustls::server::TlsStream<L::Io>, SocketAddr)>,
+    addr: SocketAddr,
+    _inner: std::marker::PhantomData<L>,
+}
+
+impl<L> TlsListener<L>
+where
+    L: Listener<Addr = SocketAddr> + Send + 'static,
+    L::Io: Send + 'static,
+{
+    /// Encrypts the connections of `inner` with `config`.
+    ///
+    /// # Errors
+    /// If the address of the listener cannot be read.
+    pub fn new(mut inner: L, config: Arc<rustls::ServerConfig>) -> io::Result<Self> {
+        let addr = inner.local_addr()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        tokio::spawn(async move {
+            loop {
+                let (io, peer) = inner.accept().await;
+                let acceptor = acceptor.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    // a client that does not finish its handshake in time is dropped
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(HANDSHAKE, acceptor.accept(io)).await
+                    {
+                        let _ = tx.send((stream, peer)).await;
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            rx,
+            addr,
+            _inner: std::marker::PhantomData,
+        })
+    }
+}
+
+impl<L> Listener for TlsListener<L>
+where
+    L: Listener<Addr = SocketAddr> + Send + 'static,
+    L::Io: Send + 'static,
+{
+    type Io = tokio_rustls::server::TlsStream<L::Io>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            if let Some(next) = self.rx.recv().await {
+                return next;
+            }
+            // the loop that accepts has ended: nothing more will come
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(self.addr)
+    }
+}
+
+impl Connected<IncomingStream<'_, TlsListener<crate::limits::Limited>>> for crate::limits::Peer {
+    fn connect_info(stream: IncomingStream<'_, TlsListener<crate::limits::Limited>>) -> Self {
+        Self(stream.remote_addr().ip())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+pub mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// A handshake in memory between a server showing `key` and a client that trusts only `ca_pem`, for `name`.
+    pub fn handshake(key: &Arc<CertifiedKey>, ca_pem: &str, name: &str) {
+        let slot = Arc::new(Slot::default());
+        slot.set(Some(key.clone()));
+        let server = Arc::new(server_config(slot).unwrap());
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let client = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let mut c =
+            rustls::ClientConnection::new(client, name.to_owned().try_into().unwrap()).unwrap();
+        let mut s = rustls::ServerConnection::new(server).unwrap();
+        let mut buf = Vec::new();
+        for _ in 0..10 {
+            buf.clear();
+            c.write_tls(&mut buf).unwrap();
+            s.read_tls(&mut &buf[..]).unwrap();
+            s.process_new_packets().unwrap();
+            buf.clear();
+            s.write_tls(&mut buf).unwrap();
+            c.read_tls(&mut &buf[..]).unwrap();
+            c.process_new_packets().unwrap();
+        }
+        assert!(!c.is_handshaking(), "the handshake ended");
+        s.writer().write_all(b"hello").unwrap();
+        buf.clear();
+        s.write_tls(&mut buf).unwrap();
+        c.read_tls(&mut &buf[..]).unwrap();
+        c.process_new_packets().unwrap();
+        let mut got = [0u8; 5];
+        c.reader().read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello");
+    }
+
+    #[test]
+    fn chacha20_comes_first_without_aes_instructions() {
+        let p = provider();
+        let first = format!("{:?}", p.cipher_suites[0].suite());
+        assert_eq!(first.contains("CHACHA20"), !has_aes(), "{first}");
+        assert!(certified_key("not a certificate", "nor a key").is_err());
+    }
+}
