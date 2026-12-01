@@ -21,6 +21,9 @@ export async function load() {
 /** The settings that can be changed, as the form shows them: [key, kind, label, help]. */
 const FIELDS = [
   ["bind", "text", "settings.bind", "settings.h.bind"],
+  ["https_bind", "text", "settings.https_bind", "settings.h.https_bind"],
+  ["http", "choice:serve,redirect,off", "settings.http", "settings.h.http"],
+  ["trusted_proxies", "list", "settings.proxies", "settings.h.proxies"],
   ["web", "bool", "settings.web", "settings.h.web"],
   ["session_hours", "number", "settings.session_h", "settings.h.session"],
   ["password_min_length", "number", "settings.pw_min", "settings.h.pw"],
@@ -56,6 +59,9 @@ function configPanel(info, reload) {
     if (kind === "bool") {
       input = h("input", { id, type: "checkbox" });
       input.checked = Boolean(now);
+    } else if (kind.startsWith("choice:")) {
+      input = h("select", { id }, kind.slice(7).split(",").map((v) => h("option", { value: v }, t(`settings.${key}.${v}`))));
+      input.value = now;
     } else {
       input = h("input", { id, type: kind === "number" ? "number" : "text", autocomplete: "off", spellcheck: "false" });
       input.value = kind === "list" ? (now || []).join(" ") : now ?? "";
@@ -110,7 +116,7 @@ function configPanel(info, reload) {
       [t("dash.version"), info.version],
       [t("settings.file"), h("code", {}, s.config_file)],
       [t("settings.auth"), s.auth === "none" ? t("settings.auth.none") : t("settings.auth.password")],
-      [t("settings.https"), s.cert ? h("code", {}, s.cert) : t("settings.https_off")],
+      [t("settings.https"), s.certificate || s.cert ? h("code", {}, s.certificate || s.cert) : t("settings.https_off")],
     ]),
     h("form", { class: "settings-form", onsubmit: (e) => e.preventDefault() }, ...rows),
     editable ? h("p", {}, save) : null,

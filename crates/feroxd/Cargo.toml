@@ -34,6 +34,14 @@ sha2 = "0.10"
 dav-server = { version = "0.12", default-features = false }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+# HTTPS and the certificates, all in Rust (no C compiler for any processor): rustls with the RustCrypto primitives
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "=0.1.0-pre.0"
+tokio-rustls = { version = "0.26", default-features = false }
+rcgen = { version = "0.14", default-features = false, features = ["pem"] }
+p256 = { version = "0.14", features = ["ecdsa", "pkcs8", "pem"] }
+x509-parser = { version = "0.18", default-features = false }
+time = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "termios", "process", "fs", "pty", "mount"] }

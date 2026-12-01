@@ -35,7 +35,11 @@ does not start on a file it only half understands.
 | `auth` | `"password"` | `"password"`: one administrator password. `"none"`: no login at all, for a machine that nobody else can reach. |
 | `password` | none | The administrator password, written in clear. It must follow `password_min_length` and `password_max_length`. |
 | `hashed_password` | none | The administrator password as an Argon2 hash, written by `feroxd set-password`. Give `password` or `hashed_password`, not both. |
-| `cert`, `cert_key` | none | Certificate and private key (PEM files) for HTTPS. Both or neither. HTTPS is not available yet: Feroxd refuses to start with them. |
+| `certificate` | none | A certificate of the Certificates page HTTPS is served with ([certificates.md](certificates.md)). |
+| `cert`, `cert_key` | none | Or the certificate (then its chain) and its private key, PEM files made elsewhere. Both or neither, not with `certificate`. |
+| `https_bind` | `0.0.0.0:8443` | Address and port of HTTPS, when a certificate is given. |
+| `http` | `serve` | What `bind` does once HTTPS is served: `serve`, `redirect` (to HTTPS) or `off`. |
+| `trusted_proxies` | `[]` | Reverse proxies (addresses) whose `X-Forwarded-For` gives the address of the client. |
 | `session_hours` | `12` | How long a login stays valid, from 1 to 720. |
 | `password_min_length` | `5` | The fewest characters in a password, from 1 to 65535. Applies to every password Feroxd sets. |
 | `password_max_length` | `128` | The most characters in a password, up to 65535. Not less than `password_min_length`. |

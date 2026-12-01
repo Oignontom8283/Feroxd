@@ -69,6 +69,11 @@ pub enum Command {
         #[command(subcommand)]
         action: SambaAction,
     },
+    /// The certificates of HTTPS and the certificate authorities of the NAS
+    Cert {
+        #[command(subcommand)]
+        action: CertAction,
+    },
     /// SFTP: the accounts of the shares reach their shares through OpenSSH
     Sftp {
         #[command(subcommand)]
@@ -374,6 +379,59 @@ pub enum SambaAction {
     },
 }
 
+/// What to do with certificates.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum CertAction {
+    /// List the certificate authorities and the certificates
+    List,
+    /// Make a certificate authority (its certificate is what computers install to trust the NAS)
+    Authority {
+        /// Its name here (letters, digits, - _ .)
+        name: String,
+        /// The name computers show for it
+        #[arg(long)]
+        common_name: String,
+        /// How many years it lives
+        #[arg(long, default_value_t = 10)]
+        years: u32,
+    },
+    /// Make a certificate for names and addresses, signed by an authority of the NAS
+    Create {
+        /// Its name here
+        name: String,
+        /// The authority that signs it
+        #[arg(long)]
+        authority: String,
+        /// A name (nas.home.lan, *.home.lan) or an address (192.168.1.200) it is for (repeat)
+        #[arg(long = "for", value_name = "NAME", required = true)]
+        names: Vec<String>,
+        /// How many days it lives (at most 825; renewed 30 days before its end)
+        #[arg(long, default_value_t = crate::certs::MAX_DAYS)]
+        days: u32,
+    },
+    /// Keep a certificate made elsewhere (PEM files)
+    Import {
+        /// Its name here
+        name: String,
+        /// The certificate, then the ones that vouch for it
+        #[arg(long)]
+        cert: PathBuf,
+        /// Its private key (an authority may come without it)
+        #[arg(long)]
+        key: Option<PathBuf>,
+    },
+    /// Make again a certificate made here
+    Renew { name: String },
+    /// Remove a certificate and its key
+    Remove { name: String },
+    /// Serve HTTPS with this certificate (--none: plain HTTP only; starting or stopping HTTPS needs a restart)
+    Use {
+        name: Option<String>,
+        #[arg(long, conflicts_with = "name")]
+        none: bool,
+    },
+}
+
 /// What to do with SFTP.
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum SftpAction {
@@ -557,6 +615,7 @@ pub fn main() -> ExitCode {
                 *confirm,
             ),
         },
+        Command::Cert { action } => cert_command(&cli, action),
         Command::Sftp { action } => match action {
             SftpAction::Status => sftp_status(&cli),
             SftpAction::Set {
@@ -1082,6 +1141,130 @@ fn samba_set(cli: &Cli, signing: Option<bool>, confirm: bool) -> ExitCode {
         "Samba signs only when the client wants it"
     };
     change_shares(cli, done, confirm, |_| Ok(()))
+}
+
+fn cert_command(cli: &Cli, action: &CertAction) -> ExitCode {
+    let store = crate::certs::Store::new(crate::certs::dir_beside(&cli.config));
+    let now = feroxd_core::time::now();
+    let made = |r: Result<crate::certs::Info, String>, what: &str| match r {
+        Ok(info) => {
+            if let Some(journal) = journal_of(cli) {
+                journal.info(
+                    "certificates",
+                    &format!("{what} {} (command line)", info.name),
+                );
+            }
+            tell_service_of(cli);
+            print_applied(
+                cli,
+                &format!("{what} {}", info.name),
+                None,
+                serde_json::to_value(&info).unwrap_or_default(),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
+    };
+    match action {
+        CertAction::List => {
+            let list = store.list();
+            if cli.json {
+                print_json(&list);
+            } else if list.is_empty() {
+                println!("no certificate");
+            } else {
+                for c in list {
+                    println!(
+                        "{:<20} {:<11} {} (until {}){}",
+                        c.name,
+                        if c.authority {
+                            "authority"
+                        } else {
+                            "certificate"
+                        },
+                        if c.names.is_empty() {
+                            c.subject.clone()
+                        } else {
+                            c.names.join(", ")
+                        },
+                        feroxd_core::time::UtcTime::from_unix(
+                            u64::try_from(c.not_after).unwrap_or(0)
+                        )
+                        .date_string(),
+                        if c.made.is_some() { ", made here" } else { "" }
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        CertAction::Authority {
+            name,
+            common_name,
+            years,
+        } => made(
+            store.create_authority(name, common_name, *years, now),
+            "made the certificate authority",
+        ),
+        CertAction::Create {
+            name,
+            authority,
+            names,
+            days,
+        } => made(
+            store.create_certificate(name, authority, names, *days, now),
+            "made the certificate",
+        ),
+        CertAction::Import { name, cert, key } => {
+            let read = |p: &PathBuf| {
+                std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
+            };
+            let r = read(cert).and_then(|c| {
+                let k = key.as_ref().map(read).transpose()?;
+                store.import(name, &c, k.as_deref())
+            });
+            made(r, "imported the certificate")
+        }
+        CertAction::Renew { name } => made(store.renew(name, now), "renewed the certificate"),
+        CertAction::Remove { name } => match store.remove(name) {
+            Ok(()) => {
+                print_applied(
+                    cli,
+                    &format!("removed the certificate {name}"),
+                    None,
+                    serde_json::json!({}),
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(cli, &e),
+        },
+        CertAction::Use { name, none } => {
+            if name.is_none() && !none {
+                return report_error(cli, "give the name of a certificate, or --none");
+            }
+            let mut change = serde_json::Map::new();
+            change.insert(
+                "certificate".to_owned(),
+                name.clone()
+                    .map_or(serde_json::Value::Null, serde_json::Value::String),
+            );
+            match crate::config::store_settings(&cli.config, &change) {
+                Ok(_) => {
+                    tell_service_of(cli);
+                    print_applied(
+                        cli,
+                        &format!(
+                            "HTTPS uses {} (restart Feroxd if HTTPS starts or stops)",
+                            name.as_deref().unwrap_or("no certificate")
+                        ),
+                        None,
+                        serde_json::json!({}),
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => report_error(cli, &e.to_string()),
+            }
+        }
+    }
 }
 
 fn sftp_status(cli: &Cli) -> ExitCode {
