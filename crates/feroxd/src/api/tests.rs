@@ -2959,3 +2959,15 @@ async fn a_share_with_its_own_webdav_port_is_the_root_of_that_port_only() {
     let r = other.oneshot(dav("PROPFIND", "/", "")).await.unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn restarting_feroxd_needs_a_login_and_the_settings_permission() {
+    let (app, _state, _dir) = accounts_app();
+    let anonymous = request("POST", "/api/restart", None, None);
+    assert_eq!(send(&app, anonymous).await.0, StatusCode::UNAUTHORIZED);
+    let admin = logged_in(&app).await;
+    assert_eq!(
+        send(&app, post_json("/api/restart", &admin, serde_json::json!({}))).await.0,
+        StatusCode::OK
+    );
+}

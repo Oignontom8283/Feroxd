@@ -110,6 +110,7 @@ export const api = {
   serviceAct: (id, action) => request("POST", `/api/services/${encodeURIComponent(id)}/${action}`),
   powerAbilities: () => request("GET", "/api/power"),
   power: (action) => request("POST", "/api/power", { action }),
+  restartFeroxd: () => request("POST", "/api/restart"),
   volumes: () => request("GET", "/api/volumes"),
   partitionDisk: (name, partitions, confirm) => request("POST", `/api/disks/${encodeURIComponent(name)}/partition`, { partitions, confirm }),
   formatDevice: (name, label, confirm) => request("POST", `/api/devices/${encodeURIComponent(name)}/format`, { label, confirm }),

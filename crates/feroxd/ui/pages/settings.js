@@ -119,9 +119,45 @@ function configPanel(info, reload) {
       [t("settings.https"), s.certificate || s.cert ? h("code", {}, s.certificate || s.cert) : t("settings.https_off")],
     ]),
     h("form", { class: "settings-form", onsubmit: (e) => e.preventDefault() }, ...rows),
-    editable ? h("p", {}, save) : null,
+    editable ? h("p", {}, save, " ", restartButton(reload)) : null,
     editable ? null : h("p", { class: "muted small" }, t("settings.edit_hint")),
   );
+}
+
+/** The button that restarts Feroxd; the page waits for it to answer again, then shows itself anew. */
+function restartButton(reload) {
+  return button(t("settings.restart"), {
+    iconName: "power",
+    onClick: () =>
+      openDialog({
+        title: t("settings.restart_title"),
+        body: h("p", {}, t("settings.restart_text")),
+        actions: [
+          {
+            label: t("settings.restart"),
+            kind: "danger",
+            run: async () => {
+              await api.restartFeroxd();
+              toast(t("settings.restart_wait"));
+              // gone for a moment (the answers fail), then back: the page is read again
+              const started = Date.now();
+              const until = started + 90 * 1000;
+              let wasAway = false;
+              const poll = async () => {
+                const up = await api.health().then(() => true, () => false);
+                if (!up) wasAway = true;
+                if (up && (wasAway || Date.now() - started > 8000)) {
+                  toast(t("settings.restart_back"));
+                  reload();
+                } else if (Date.now() < until) setTimeout(poll, 1500);
+                else toast(t("settings.restart_late"), "error");
+              };
+              setTimeout(poll, 2000);
+            },
+          },
+        ],
+      }),
+  });
 }
 
 /** The services that serve the shares: a tag says how each is, a button changes it, the bin removes it. */

@@ -389,6 +389,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/updates", get(updates_status))
         .route("/api/updates/run", post(updates_run))
         .route("/api/power", get(power_abilities).post(power_do))
+        .route("/api/restart", post(restart_service))
         .route("/api/services", get(services_list))
         .route(
             "/api/names",
@@ -1402,6 +1403,41 @@ async fn power_do(
                 .journal
                 .error("power", &format!("{program} failed: {}", out.explanation())),
             Err(e) => shared.journal.error("power", &format!("{program}: {e}")),
+        }
+    });
+    Ok(Json(Changed {
+        ok: true,
+        warning: None,
+    }))
+}
+
+/// Restarts Feroxd itself (the service manager starts it again), a second after answering. The shares keep being
+/// served by Samba meanwhile; the interface is away for a few seconds.
+async fn restart_service(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    state
+        .journal
+        .warn("feroxd", &format!("restart asked by {}", who.user));
+    let shared = state.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        // `--no-block`: the order is given and the call ends, even though this very process is what is stopped
+        match shared.runner.run(
+            "systemctl",
+            &["--no-block", "restart", "feroxd.service"],
+            Duration::from_secs(30),
+        ) {
+            Ok(out) if out.success() => {}
+            Ok(out) => shared.journal.error(
+                "feroxd",
+                &format!("systemctl restart failed: {}", out.explanation()),
+            ),
+            Err(e) => shared
+                .journal
+                .error("feroxd", &format!("systemctl: {e} (is Feroxd run by systemd?)")),
         }
     });
     Ok(Json(Changed {
