@@ -5,7 +5,7 @@ import { h, icon, clear, movable } from "./dom.js";
 import { api, ApiError } from "./api.js";
 import { initLanguage, t, lang, setLanguage } from "./i18n.js";
 import * as fmt from "./format.js";
-import { grid, button, dropdown, openDialog, notice, toast } from "./components.js";
+import { grid, button, dropdown, openDialog, notice, toast, pageBar } from "./components.js";
 import { can, canAny, setMe, whoAmI } from "./perm.js";
 import { splitter } from "./splitter.js";
 import * as home from "./pages/home.js";
@@ -382,8 +382,18 @@ async function openRoute() {
   });
   const token = ++routeToken;
   const show = async (first) => {
+    // the page asked for shows at once when its data is slow to come (a small NAS takes seconds for some), so that a
+    // click is never left without an answer
+    let shown = false;
+    const waiting = first
+      ? setTimeout(() => {
+          if (token === routeToken && !shown) page.replaceChildren(h("div", { class: "page" }, pageBar(t(route.label)), h("p", { class: "muted pad" }, t("files.loading"))));
+        }, 150)
+      : 0;
     try {
       const data = await route.load();
+      shown = true;
+      clearTimeout(waiting);
       if (token !== routeToken) return;
       if (data && data.disks) remember(data);
       if (data && data.summary) remember(data.summary);
@@ -396,6 +406,8 @@ async function openRoute() {
       }
       if (first) document.title = `${t(route.label)} – Feroxd`;
     } catch (e) {
+      shown = true;
+      clearTimeout(waiting);
       if (token !== routeToken || (e instanceof ApiError && e.status === 401)) return;
       page.replaceChildren(h("div", { class: "page" }, h("p", { class: "win-error" }, e.status === 403 ? t("err.forbidden") : e.message)));
     }

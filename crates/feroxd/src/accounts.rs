@@ -449,11 +449,49 @@ impl<'a> Accounts<'a> {
 
     /// The names Samba has a password for (`pdbedit -L` prints `name:number:full name`).
     fn samba_users(&self) -> Option<Vec<String>> {
+        // on the real machine the answer is kept while the base of passwords of Samba does not change (pdbedit takes
+        // more than a second on a small processor, and the pages ask for it often)
+        /// When the base of passwords was read (its date and size), and the names it gave.
+        type Kept = (Option<(i64, u64)>, std::time::Instant, String);
+        static MEMO: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
+        let stamp = || {
+            rustix::fs::stat("/var/lib/samba/private/passdb.tdb")
+                .ok()
+                .map(|st| (st.st_mtime, u64::try_from(st.st_size).unwrap_or(0)))
+        };
+        let real = self.runner.is_real();
+        if real {
+            let now = stamp();
+            let memo = MEMO
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((was, at, text)) = memo.as_ref()
+                && now.is_some()
+                && *was == now
+                && at.elapsed() < std::time::Duration::from_secs(60)
+            {
+                return Some(text.lines().map(str::to_owned).collect());
+            }
+        }
         let out = self
             .runner
             .run("pdbedit", &["-L"], TIMEOUT)
             .ok()
             .filter(|o| o.success())?;
+        if real {
+            let names: Vec<String> = out
+                .stdout
+                .lines()
+                .filter_map(|l| l.split(':').next())
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned)
+                .collect();
+            *MEMO
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((stamp(), std::time::Instant::now(), names.join("\n")));
+            return Some(names);
+        }
         Some(
             out.stdout
                 .lines()

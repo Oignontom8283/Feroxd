@@ -190,7 +190,7 @@ test("each block has a colour of its nature, never of how full it is", () => {
   const feroxd = [{ name: "data", mount_point: "/srv/volumes/data" }];
   const rows = diskRows(m, feroxd);
   const blocks = Object.fromEntries(rows.flatMap((r) => r.blocks).map((b) => [b.id, b]));
-  assert.equal(natureOf(blocks["a:md0"]), "raid");
+  assert.equal(natureOf(blocks["a:md0"]), "system", "an array is drawn by what it holds: here the system");
   assert.equal(natureOf(blocks["p:vda1"]), "member");
   assert.equal(natureOf(blocks["p:vde1"]), "feroxd");
   assert.equal(natureOf(blocks["p:vde2"]), "other");

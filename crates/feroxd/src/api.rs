@@ -290,6 +290,15 @@ pub fn renew_certificates(state: &AppState) {
     }
 }
 
+/// Asks Samba once what it is and serves, right after the start: the first page that needs it does not wait for it
+/// (seconds on a small processor).
+pub fn warm_up(state: &AppState) {
+    let samba = samba_of(state);
+    let _ = samba.status();
+    let _ = samba.foreign_shares();
+    let _ = samba.has_recycle_module();
+}
+
 /// The router with all routes.
 pub fn router(state: Shared) -> Router {
     // what a request may weigh: enough for the longest password a configuration can allow
@@ -2272,6 +2281,7 @@ fn samba_of(state: &AppState) -> Samba<'_> {
         state.samba_files.0.clone(),
         state.samba_files.1.clone(),
     )
+    .memoized()
 }
 
 #[derive(Serialize)]

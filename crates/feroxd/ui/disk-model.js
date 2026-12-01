@@ -354,16 +354,17 @@ export function raidCandidates(summary) {
 }
 
 /**
- * What a block is, for its colour: `raid` (an array, red), `member` (a partition or disk that belongs to an array, red
- * too), `feroxd` (a volume of Feroxd, green), `system` (what carries the system or Feroxd), `other` (anything else, or
- * what is not known), `unalloc` (room, black).
+ * What a block is, for its colour. An array is drawn as a disk: by what it holds, as a partition would be. `member` (a
+ * partition or disk that belongs to an array, red), `feroxd` (a volume of Feroxd, green), `system` (what carries the
+ * system or Feroxd), `raid` (an array that holds nothing yet, red), `other` (anything else, or what is not known),
+ * `unalloc` (room, black).
  */
 export function natureOf(block) {
   if (block.type === "free") return "unalloc";
-  if (block.type === "array") return "raid";
   if (block.state === "member") return "member";
-  if (block.state === "system") return "system";
   if (block.volume) return "feroxd";
+  if (block.state === "system") return "system";
+  if (block.type === "array") return block.fs ? "other" : "raid";
   return "other";
 }
 

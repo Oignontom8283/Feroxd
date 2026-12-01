@@ -209,6 +209,8 @@ pub fn run(config_path: &Path) -> ExitCode {
                 }
             }
         });
+        let warming = state.clone();
+        tokio::task::spawn_blocking(move || crate::api::warm_up(&warming));
         // every hour: the uploads nobody went on with for a day are given up, the recycle bins are emptied of what is old
         let sweeping = state.clone();
         tokio::spawn(async move {

@@ -325,6 +325,51 @@ pub struct Samba<'a> {
     runner: &'a dyn Runner,
     main_config: PathBuf,
     include: PathBuf,
+    /// Remember what `smbd` and `testparm` answered while their files do not change (see [`Samba::memoized`]).
+    memo: bool,
+}
+
+/// What `smbd --version`, `smbd -b` and `testparm` answered, with the state of the files their answer depends on:
+/// on a small processor each takes one to three seconds, and the pages ask for them all the time.
+static MEMO: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// One answer kept: the command, the state of the files it depends on, when, and the answer.
+type Kept = (
+    String,
+    Vec<Option<Stamp>>,
+    std::time::Instant,
+    feroxd_sys::exec::Output,
+);
+
+/// When a file was changed, its size and its number.
+type Stamp = (i64, u64, u64);
+
+/// The longest an answer is kept even when no file changed (a file included by hand may have).
+const MEMO_LIFE: Duration = Duration::from_secs(300);
+
+/// When a file was changed, its size and its number: what says it is still the same file.
+fn stamp(path: &Path) -> Option<Stamp> {
+    let st = rustix::fs::stat(path).ok()?;
+    Some((
+        st.st_mtime,
+        u64::try_from(st.st_size).unwrap_or(0),
+        st.st_ino,
+    ))
+}
+
+/// Where a program is found in the usual folders of programs.
+fn program_path(name: &str) -> Option<PathBuf> {
+    [
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ]
+    .iter()
+    .map(|d| Path::new(d).join(name))
+    .find(|p| p.is_file())
 }
 
 impl<'a> Samba<'a> {
@@ -335,6 +380,7 @@ impl<'a> Samba<'a> {
             runner,
             main_config,
             include,
+            memo: false,
         }
     }
 
@@ -354,8 +400,44 @@ impl<'a> Samba<'a> {
         self.runner
     }
 
+    /// Keeps the answers of `smbd` and `testparm` while the program and the configuration files stay the same (the
+    /// service does; the tests and the command line ask each time).
+    #[must_use]
+    pub fn memoized(mut self) -> Self {
+        self.memo = true;
+        self
+    }
+
     fn run(&self, program: &str, args: &[&str]) -> io::Result<feroxd_sys::exec::Output> {
-        self.runner.run(program, args, TIMEOUT)
+        let cacheable = self.memo && matches!(program, "smbd" | "testparm");
+        let Some(binary) = cacheable.then(|| program_path(program)).flatten() else {
+            return self.runner.run(program, args, TIMEOUT);
+        };
+        let key = format!("{program} {}", args.join(" "));
+        let mut depends = vec![stamp(&binary)];
+        if program == "testparm" {
+            depends.push(stamp(&self.main_config));
+            depends.push(stamp(&self.include));
+            depends.push(program_path("smbd").and_then(|p| stamp(&p)));
+        }
+        {
+            let memo = MEMO
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, _, _, out)) = memo
+                .iter()
+                .find(|(k, d, at, _)| *k == key && *d == depends && at.elapsed() < MEMO_LIFE)
+            {
+                return Ok(out.clone());
+            }
+        }
+        let out = self.runner.run(program, args, TIMEOUT)?;
+        let mut memo = MEMO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        memo.retain(|(k, _, _, _)| *k != key);
+        memo.push((key, depends, std::time::Instant::now(), out.clone()));
+        Ok(out)
     }
 
     fn detected_version(&self) -> (bool, Option<Version>) {

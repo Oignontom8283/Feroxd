@@ -82,6 +82,11 @@ pub trait Runner: Send + Sync {
     fn run(&self, program: &str, args: &[&str], timeout: Duration) -> io::Result<Output> {
         self.run_with_input(program, args, None, timeout)
     }
+
+    /// Whether it runs the programs of the machine (what is installed can then be looked at in its folders).
+    fn is_real(&self) -> bool {
+        false
+    }
 }
 
 /// The real programs of the machine.
@@ -130,6 +135,10 @@ fn read_limited(mut stream: impl Read + Send + 'static) -> std::thread::JoinHand
 }
 
 impl Runner for RealRunner {
+    fn is_real(&self) -> bool {
+        true
+    }
+
     fn run_with_input(
         &self,
         program: &str,

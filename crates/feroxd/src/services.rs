@@ -4,6 +4,7 @@
 
 use feroxd_sys::exec::Runner;
 use serde::Serialize;
+use std::path::Path;
 use std::time::Duration;
 
 const SHORT: Duration = Duration::from_secs(30);
@@ -111,7 +112,21 @@ fn ok(runner: &dyn Runner, program: &str, args: &[&str]) -> bool {
 }
 
 fn has_program(runner: &dyn Runner, program: &str) -> bool {
-    // `command -v` would need a shell: ask the program for its version, which every one of these answers
+    // a real machine: looked for in the folders of programs (running smbd only to see it is there takes seconds on
+    // a small processor); otherwise (the tests) the runner is asked
+    if runner.is_real() {
+        return program.starts_with('/') && Path::new(program).is_file()
+            || [
+                "/usr/local/sbin",
+                "/usr/local/bin",
+                "/usr/sbin",
+                "/usr/bin",
+                "/sbin",
+                "/bin",
+            ]
+            .iter()
+            .any(|d| Path::new(d).join(program).is_file());
+    }
     runner.run(program, &["--version"], SHORT).is_ok()
 }
 
