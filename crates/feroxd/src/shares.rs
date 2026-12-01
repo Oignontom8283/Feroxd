@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 /// The services a share can be served by.
-pub const SERVICES: &[&str] = &["smb", "sftp"];
+pub const SERVICES: &[&str] = &["smb", "sftp", "webdav"];
 
 /// Everybody who has an account for the shares.
 pub const EVERYONE: &str = "*";
@@ -38,7 +38,7 @@ const HEADER: &str = "\
 # [share.NAME]
 # path = \"/srv/volumes/data/photos\"   # an existing folder
 # description = \"\"                   # optional
-# services = [\"smb\"]                  # smb, sftp
+# services = [\"smb\"]                  # smb, sftp, webdav
 # guest = false                       # true: no password needed (Samba)
 # smb_encrypt = true                  # Samba: the traffic is encrypted (slow on an old processor)
 #

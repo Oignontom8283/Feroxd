@@ -23,6 +23,7 @@ export function focusShare(name) {
 const SERVICES = [
   { id: "smb", label: "SMB", icon: "smb", byDefault: true },
   { id: "sftp", label: "SFTP", icon: "lock", byDefault: false },
+  { id: "webdav", label: "WebDAV", icon: "network", byDefault: false },
 ];
 
 export async function load() {
@@ -47,6 +48,8 @@ function suggestions(summary) {
 function serviceReady(status, id) {
   if (id === "smb") return status.installed && status.include_enabled && (status.support === "full" || status.support === "cautious");
   if (id === "sftp") return status.sftp_installed;
+  // served by Feroxd itself
+  if (id === "webdav") return true;
   return false;
 }
 
@@ -115,6 +118,22 @@ function shareDialog(data, share, reload) {
   guest.input.addEventListener("change", fitEncrypt);
   fitEncrypt();
   const prepare = isNew ? checkbox("f-prepare", t("shares.f.prepare"), true) : null;
+  // WebDAV: the address of the drive, and what it needs to work from Windows
+  const davAddress = h("code", {});
+  const showDav = () => (davAddress.textContent = `${location.origin}/dav/${name.value.trim() || "…"}/`);
+  name.addEventListener("input", showDav);
+  showDav();
+  const webdavPart = h(
+    "div",
+    {},
+    h("h4", { class: "form-h" }, "WebDAV"),
+    field("f-dav-address", t("shares.f.dav_address"), davAddress),
+    notice("warn", t("shares.f.dav_warn_title"), h("p", {}, t("shares.f.dav_warn"))),
+  );
+  const davBox = services.find((s) => s.id === "webdav").box.input;
+  const fitDav = () => (webdavPart.hidden = !davBox.checked);
+  davBox.addEventListener("change", fitDav);
+  fitDav();
   const confirm = cautious ? checkbox("f-confirm", t("shares.f.confirm"), false) : null;
 
   const body = h(
@@ -133,6 +152,7 @@ function shareDialog(data, share, reload) {
     encrypt.row,
     recycle.row,
     confirm ? confirm.row : null,
+    webdavPart,
   );
 
   openDialog({

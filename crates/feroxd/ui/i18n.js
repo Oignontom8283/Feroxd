@@ -799,6 +799,9 @@ const TEXTS = {
     "shares.f.guest": "Visitors without a password",
     "shares.f.smb_encrypt": "Encrypted SMB (much slower on an old or incompatible processor)",
     "shares.f.smb_encrypt_guest": "A share for visitors without a password cannot be encrypted",
+    "shares.f.dav_address": "Address of the drive",
+    "shares.f.dav_warn_title": "An encrypted connection is needed",
+    "shares.f.dav_warn": "Windows connects a WebDAV drive only over HTTPS, with a certificate that is not self-signed, or after the certificate authority of the NAS has been installed on the computer. Otherwise it does not work.",
     "shares.f.confirm": "I accept to change this Samba version, which is newer than the tested ones",
     "shares.create": "Create the share",
 
@@ -1629,6 +1632,9 @@ const TEXTS = {
     "shares.f.guest": "Visiteurs sans mot de passe",
     "shares.f.smb_encrypt": "SMB chiffré (ralentit fortement sur un processeur ancien ou non compatible)",
     "shares.f.smb_encrypt_guest": "Un partage pour visiteurs sans mot de passe ne peut pas être chiffré",
+    "shares.f.dav_address": "Adresse du lecteur",
+    "shares.f.dav_warn_title": "Il faut une connexion chiffrée",
+    "shares.f.dav_warn": "Windows ne connecte un lecteur WebDAV qu'en HTTPS, avec un certificat qui n'est pas auto-signé, ou après avoir installé l'autorité de certification du NAS sur l'ordinateur. Sinon, ça ne marche pas.",
     "shares.f.confirm": "J'accepte de modifier cette version de Samba, plus récente que celles qui ont été testées",
     "shares.create": "Créer le partage",
 

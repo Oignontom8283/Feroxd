@@ -28,6 +28,7 @@ mod thumbs;
 mod ui;
 mod updates;
 mod uploads;
+mod webdav;
 mod webusers;
 mod zipdir;
 

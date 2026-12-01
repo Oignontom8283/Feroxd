@@ -409,7 +409,109 @@ pub fn router(state: Shared) -> Router {
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
         .layer(axum::middleware::from_fn(same_site_only))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            webdav_first,
+        ))
         .with_state(state)
+}
+
+/// `/dav/…` is WebDAV, with its own methods (PROPFIND, MKCOL, LOCK…) and its own login: it is answered before the
+/// routes of the interface.
+async fn webdav_first(
+    State(state): State<Shared>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = request.uri().path();
+    if path == crate::webdav::PREFIX || path.starts_with(&format!("{}/", crate::webdav::PREFIX)) {
+        return webdav(state, request).await;
+    }
+    next.run(request).await
+}
+
+/// The answer that asks a WebDAV client for a name and a password.
+fn webdav_challenge() -> Response {
+    let mut r = StatusCode::UNAUTHORIZED.into_response();
+    r.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static("Basic realm=\"Feroxd\", charset=\"UTF-8\""),
+    );
+    r
+}
+
+async fn webdav(state: Shared, request: axum::extract::Request) -> Response {
+    // nothing is served (not even a login) while no share uses WebDAV
+    let served = state
+        .shares
+        .all()
+        .unwrap_or_default()
+        .iter()
+        .any(|s| s.served_by("webdav"));
+    if !served {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map_or(std::net::IpAddr::from([0, 0, 0, 0]), |c| c.0.ip());
+    let Some((name, password)) = crate::webdav::basic(
+        request
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+    ) else {
+        return webdav_challenge();
+    };
+    let remembered = crate::webdav::remembered();
+    if !remembered.knows(&name, &password) {
+        if state.limiter.check(ip).is_err() {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        let hash: Option<String> = if name == ADMIN {
+            match state.credentials() {
+                Credentials::Password(hash) if state.admin_enabled() => Some(hash),
+                _ => None,
+            }
+        } else {
+            state
+                .webusers
+                .get(&name)
+                .ok()
+                .flatten()
+                .map(|r| r.hashed_password)
+                .filter(|h| !h.is_empty())
+        };
+        let pw = password.clone();
+        let ok =
+            tokio::task::spawn_blocking(move || hash.is_some_and(|h| verify_password(&h, &pw)))
+                .await
+                .unwrap_or(false);
+        if !ok {
+            state.limiter.failure(ip);
+            log_failed_login(&state, ip, &name);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            return webdav_challenge();
+        }
+        state.limiter.success(ip);
+        remembered.keep(&name, &password);
+    }
+    let places: Vec<crate::webdav::Place> = shares_of_user(&state, &name)
+        .into_iter()
+        .filter(|(def, _)| def.served_by("webdav"))
+        .map(|(def, right)| crate::webdav::Place { def, right })
+        .collect();
+    let uid = std::fs::read_to_string(&state.account_files.0)
+        .ok()
+        .and_then(|t| crate::files::uid_of(&t, &name));
+    let all_bins = permissions::allows(&state.permissions_of(&name), permissions::ALL);
+    let fs = crate::webdav::PersonFs::new(places, &name, crate::files::Owner { uid }, all_bins);
+    let handler = dav_server::DavHandler::builder()
+        .filesystem(Box::new(fs))
+        .locksystem(dav_server::fakels::FakeLs::new())
+        .strip_prefix(crate::webdav::PREFIX)
+        .build_handler();
+    handler.handle(request).await.map(axum::body::Body::new)
 }
 
 /// Refuses what changes something when a browser says it comes from another site: a page elsewhere, or a page of a
@@ -1569,6 +1671,7 @@ async fn change_own_password(
                 })?;
         }
         state.sessions.revoke_user_except(&who.user, &who.token);
+        crate::webdav::remembered().forget_all();
         state
             .journal
             .info("settings", &format!("password of {} changed", who.user));
@@ -2558,6 +2661,7 @@ async fn account_change(
             samba_error(e)
         })?;
         state.journal.info("accounts", &done);
+        crate::webdav::remembered().forget_all();
         // what an account sees over SFTP follows its groups (and a new account gets its folder)
         let check = folder_check(&state);
         match crate::shares::Manager::new(&state.shares, &samba, &check).apply_file(false) {
