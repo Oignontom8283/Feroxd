@@ -398,7 +398,9 @@ fn sync_mounts(wanted: &[Mount], said: &mut Vec<String>) {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn base64_decode(text: &str) -> Option<Vec<u8>> {
+/// Reads base64 (the standard alphabet, padding or not).
+#[must_use]
+pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let text = text.trim_end_matches('=');
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);
@@ -423,6 +425,13 @@ fn base64_encode(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// Base64 of bytes (for the tests of other modules).
+#[cfg(test)]
+#[must_use]
+pub fn encode_base64_for_tests(bytes: &[u8]) -> String {
+    base64_encode(bytes)
 }
 
 /// The kinds of public keys accepted (what current OpenSSH accepts by default).
@@ -460,7 +469,7 @@ pub fn read_key(line: &str) -> Result<PublicKey, String> {
     }
     let blob = words
         .next()
-        .and_then(base64_decode)
+        .and_then(decode_base64)
         .ok_or("the key is not readable (it is written in base64 after its kind)")?;
     let inner_len = blob
         .get(..4)
@@ -705,6 +714,6 @@ mod tests {
                 .starts_with("line 1")
         );
         assert_eq!(base64_encode(b"Man"), "TWFu");
-        assert_eq!(base64_decode("TWE=").unwrap(), b"Ma");
+        assert_eq!(decode_base64("TWE=").unwrap(), b"Ma");
     }
 }

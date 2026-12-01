@@ -233,6 +233,38 @@ impl Share {
         Ok(out)
     }
 
+    /// What one path is (`""`: the folder of the share), without following a link.
+    ///
+    /// # Errors
+    /// If it is not there or cannot be read.
+    pub fn entry(&self, path: &str) -> Result<Entry, FileError> {
+        let names = self.names(path)?;
+        let st = match names.split_last() {
+            None => rustix::fs::fstat(&self.root),
+            Some((last, parents)) => {
+                rustix::fs::statat(self.dir(parents)?, *last, AtFlags::SYMLINK_NOFOLLOW)
+            }
+        }
+        .map_err(|e| from_errno(path, e))?;
+        let kind = match rustix::fs::FileType::from_raw_mode(st.st_mode) {
+            rustix::fs::FileType::Directory => "dir",
+            rustix::fs::FileType::RegularFile => "file",
+            rustix::fs::FileType::Symlink => "link",
+            _ => "other",
+        };
+        Ok(Entry {
+            name: names.last().map_or_else(String::new, |n| (*n).to_owned()),
+            kind,
+            size: if kind == "file" {
+                u64::try_from(st.st_size).unwrap_or(0)
+            } else {
+                0
+            },
+            modified: st.st_mtime,
+            changed: st.st_ctime,
+        })
+    }
+
     /// Opens a file to read it.
     ///
     /// # Errors

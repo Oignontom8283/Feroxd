@@ -11,7 +11,7 @@ for Samba, the file `/etc/samba/feroxd.conf`, which `smb.conf` includes.
 [share.Photos]
 path = "/srv/volumes/data/photos"
 description = "Photos of the family"
-services = ["smb"]          # the services that serve it: smb, sftp (see sftp.md)
+services = ["smb"]          # the services that serve it: smb, sftp, webdav (sftp.md, webdav.md)
 guest = false               # true: no password needed (Samba)
 smb_encrypt = true          # SMB traffic encrypted (the default)
 recycle = true              # what is deleted goes to the recycle bin (the default)
@@ -121,7 +121,7 @@ feroxd reload
 | `--nobody` | `share set`: take every right away (the share is no longer served). |
 | `--description TEXT` | A description (empty to remove it). |
 | `--path FOLDER` | `share set`: share another folder. |
-| `--service NAME` | The services that serve it (`smb`, `sftp`). |
+| `--service NAME` | The services that serve it (`smb`, `sftp`, `webdav`). |
 | `--guest`, `--no-guest` | No password needed, or a password needed. |
 | `--smb-encrypt`, `--no-smb-encrypt` | SMB traffic encrypted (the default), or not. `share add` has `--no-smb-encrypt`. |
 | `--confirm` | Accept to change a Samba newer than the tested versions. |

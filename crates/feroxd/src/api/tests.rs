@@ -2743,3 +2743,156 @@ async fn a_change_asked_from_another_site_is_refused_but_reading_is_not() {
         .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
     assert_eq!(send(&app, req).await.0, StatusCode::OK);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn webdav_serves_the_shares_of_a_person_with_their_rights() {
+    let (app, state, dir) = accounts_app();
+    let folder = dir.path().join("docs");
+    std::fs::create_dir_all(&folder).unwrap();
+    let docs = crate::shares::ShareDef {
+        name: "Docs".to_owned(),
+        path: folder.display().to_string(),
+        description: String::new(),
+        services: vec!["webdav".to_owned()],
+        guest: false,
+        access: [
+            ("anna".to_owned(), crate::shares::Right::Write),
+            ("bob".to_owned(), crate::shares::Right::Read),
+        ]
+        .into_iter()
+        .collect(),
+        recycle: true,
+        smb_encrypt: true,
+    };
+    let admin = logged_in(&app).await;
+    for (name, pw) in [("anna", "anna password 1"), ("bob", "bob password 1")] {
+        let user = serde_json::json!({ "name": name, "password": pw });
+        assert_eq!(
+            send(&app, post_json("/api/users", &admin, user)).await.0,
+            StatusCode::OK
+        );
+    }
+    // nothing at all while no share is served by WebDAV
+    let dav = |method: &str, uri: &str, who: Option<(&str, &str)>, body: &str| {
+        let mut b = Request::builder().method(method).uri(uri);
+        if let Some((n, p)) = who {
+            let token = crate::sftp::encode_base64_for_tests(format!("{n}:{p}").as_bytes());
+            b = b.header("authorization", format!("Basic {token}"));
+        }
+        if method == "PROPFIND" {
+            b = b.header("depth", "1");
+        }
+        b.body(Body::from(body.to_owned())).unwrap()
+    };
+    let anna = Some(("anna", "anna password 1"));
+    let status = |r: axum::response::Response| r.status();
+    assert_eq!(
+        status(
+            app.clone()
+                .oneshot(dav("PROPFIND", "/dav/", anna, ""))
+                .await
+                .unwrap()
+        ),
+        StatusCode::NOT_FOUND
+    );
+    state.shares.save(&[docs]).unwrap();
+    assert_eq!(
+        status(
+            app.clone()
+                .oneshot(dav("PROPFIND", "/dav/", None, ""))
+                .await
+                .unwrap()
+        ),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        status(
+            app.clone()
+                .oneshot(dav("PROPFIND", "/dav/", Some(("anna", "wrong")), ""))
+                .await
+                .unwrap()
+        ),
+        StatusCode::UNAUTHORIZED
+    );
+    let r = app
+        .clone()
+        .oneshot(dav("PROPFIND", "/dav/", anna, ""))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 207);
+    let listing =
+        String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(listing.contains("/dav/Docs/"), "{listing}");
+    assert_eq!(
+        status(
+            app.clone()
+                .oneshot(dav("PUT", "/dav/Docs/a.txt", anna, "hello"))
+                .await
+                .unwrap()
+        ),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.join("a.txt")).unwrap(),
+        "hello"
+    );
+    assert_eq!(
+        status(
+            app.clone()
+                .oneshot(dav("MKCOL", "/dav/Docs/sub", anna, ""))
+                .await
+                .unwrap()
+        ),
+        StatusCode::CREATED
+    );
+    assert!(folder.join("sub").is_dir());
+    let r = app
+        .clone()
+        .oneshot(dav("GET", "/dav/Docs/a.txt", anna, ""))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        &r.into_body().collect().await.unwrap().to_bytes()[..],
+        b"hello"
+    );
+    // bob may only read
+    let bob = Some(("bob", "bob password 1"));
+    assert_eq!(
+        status(
+            app.clone()
+                .oneshot(dav("PUT", "/dav/Docs/b.txt", bob, "x"))
+                .await
+                .unwrap()
+        ),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        status(
+            app.clone()
+                .oneshot(dav("DELETE", "/dav/Docs/a.txt", bob, ""))
+                .await
+                .unwrap()
+        ),
+        StatusCode::FORBIDDEN
+    );
+    // what is deleted goes to the recycle bin of the person
+    let r = app
+        .clone()
+        .oneshot(dav("DELETE", "/dav/Docs/a.txt", anna, ""))
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    assert!(!folder.join("a.txt").exists());
+    assert!(folder.join(".recycle/anna/a.txt").exists());
+    // nothing outside the share
+    let r = app
+        .clone()
+        .oneshot(dav("GET", "/dav/Docs/../../etc/passwd", anna, ""))
+        .await
+        .unwrap();
+    // refused by the library as an illegal path (it answers 502)
+    assert!(!r.status().is_success(), "{}", r.status());
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    assert!(!String::from_utf8_lossy(&body).contains("root:"));
+}

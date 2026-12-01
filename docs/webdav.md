@@ -1,0 +1,38 @@
+# WebDAV
+
+A share served by WebDAV can be connected as a network drive: Windows ("Map network drive"), macOS (Finder, Go,
+Connect to Server), Linux (`davs://` in the file managers, `davfs2`), and the applications that speak WebDAV (Office,
+synchronisation tools, phone file managers).
+
+Tick **WebDAV** in the services of a share (Shares, Edit). Its address is shown there:
+`https://NAS:PORT/dav/NAME/` (`/dav/` alone lists the shares served by WebDAV that the person may use).
+
+## Logging in
+
+With the name and the password of the shares (the same as for Samba and the interface). Nothing answers on `/dav/`
+while no share is served by WebDAV. Wrong passwords count with those of the interface (see
+[configuration.md](configuration.md), `login_failures_per_address`).
+
+The password goes with every request (HTTP Basic): **use WebDAV over HTTPS only**. A checked password is remembered
+for five minutes, so that a small processor does not check it again at each request.
+
+## Windows needs HTTPS
+
+Windows connects a WebDAV drive only over HTTPS, with a certificate it trusts: one that is not self-signed, or one made
+by a certificate authority installed on the computer. Over plain HTTP, or with a certificate it does not trust, the
+connection fails. (A registry setting, `BasicAuthLevel` of the WebClient service, lets it send a password over plain
+HTTP; it is not advised.)
+
+By default Windows also refuses files above 50 MB over WebDAV: the registry setting `FileSizeLimitInBytes` of the
+WebClient service raises it (4 GB at most).
+
+## What it does
+
+- The same rights as everywhere else: a share the person may only read is read only.
+- What is made belongs to the person; what is deleted goes to their recycle bin of the share, as from the explorer.
+- The recycle bins are not shown in the drive.
+- The free space of the drive is the free space of the volume of the share.
+- Moving between two shares is a copy then a deletion, done by the client.
+- Locks (LOCK, UNLOCK) are accepted so that Windows and Office write, but they do not keep anyone else out.
+
+Measured on a QNAP TS-219P+ (ARMv5), over plain HTTP: 27 MB/s to the NAS, 31 MB/s from it.
