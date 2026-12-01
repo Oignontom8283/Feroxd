@@ -7,6 +7,15 @@ synchronisation tools, phone file managers).
 Tick **WebDAV** in the services of a share (Shares, Edit). Its address is shown there:
 `https://NAS:PORT/dav/NAME/` (`/dav/` alone lists the shares served by WebDAV that the person may use).
 
+## A port of its own
+
+A share can have its own WebDAV port: this share alone is then served there, at the root of the address
+(`https://NAS:8443/`), and it is no longer one of the folders under `/dav/`. Fill **Port of its own** in the share (or
+`webdav_port = 8443` in `shares.toml`, or `feroxd share set NAME --webdav-port 8443`; `--no-webdav-port` goes back to
+`/dav/`). The listener starts and stops with the share, a few seconds after the change, with the certificate of the
+interface. Two shares cannot have the same port, and a port the interface already uses is refused (the journal says
+so). Open the port in the firewall of the NAS if it has one.
+
 ## Logging in
 
 With the name and the password of the shares (the same as for Samba and the interface). Nothing answers on `/dav/`

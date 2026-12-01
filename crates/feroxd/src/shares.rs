@@ -41,6 +41,7 @@ const HEADER: &str = "\
 # services = [\"smb\"]                  # smb, sftp, webdav
 # guest = false                       # true: no password needed (Samba)
 # smb_encrypt = true                  # Samba: the traffic is encrypted (slow on an old processor)
+# webdav_port = 8443                  # WebDAV: this share alone on its own port (else under /dav/ of the interface)
 #
 # [smb]                               # Samba as a whole (SMB 3 at least, always)
 # signing = true                      # every exchange signed (slower on an old processor; no guest share then)
@@ -97,6 +98,10 @@ pub struct ShareDef {
     /// Samba: the traffic is encrypted (clients that cannot are refused). Not for a guest share, which has no key.
     #[serde(default = "yes")]
     pub smb_encrypt: bool,
+    /// WebDAV: a port of its own, where this share alone is served (at the root of the address). Without it, the
+    /// share is one of those the interface's port serves under `/dav/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webdav_port: Option<u16>,
 }
 
 /// Samba as a whole, beside the shares (`[smb]` of the file).
@@ -142,6 +147,12 @@ impl ShareDef {
     #[must_use]
     pub fn served_by(&self, service: &str) -> bool {
         self.services.iter().any(|s| s == service)
+    }
+
+    /// The port its WebDAV is served on, when it has one of its own and WebDAV serves it.
+    #[must_use]
+    pub fn own_webdav_port(&self) -> Option<u16> {
+        self.webdav_port.filter(|_| self.served_by("webdav"))
     }
 
     /// Lets accounts that may open everything in, with the right to write. A share that nobody may use stays closed.
@@ -259,6 +270,12 @@ pub fn check(share: &ShareDef) -> Result<(), String> {
             SERVICES.join(", ")
         ));
     }
+    if share.webdav_port == Some(0) {
+        return Err(format!(
+            "share {:?}: the WebDAV port is a number from 1 to 65535",
+            share.name
+        ));
+    }
     for who in share.access.keys() {
         check_who(who).map_err(|e| format!("share {:?}: {e}", share.name))?;
     }
@@ -277,6 +294,14 @@ pub fn check_all(shares: &[ShareDef]) -> Result<(), String> {
             .any(|s| s.name.eq_ignore_ascii_case(&share.name))
         {
             return Err(format!("two shares are called {:?}", share.name));
+        }
+        if let Some(port) = share.webdav_port
+            && let Some(other) = shares[..i].iter().find(|s| s.webdav_port == Some(port))
+        {
+            return Err(format!(
+                "the shares {:?} and {:?} cannot both be served by WebDAV on port {port}",
+                other.name, share.name
+            ));
         }
     }
     Ok(())
@@ -514,6 +539,7 @@ pub fn import_from_samba(sections: &[Section]) -> Vec<ShareDef> {
                 access,
                 recycle: true,
                 smb_encrypt: true,
+                webdav_port: None,
             })
         })
         .collect()
@@ -790,6 +816,12 @@ impl ShareFile {
                 entry.remove("smb_encrypt");
             } else {
                 set_kept(entry, "smb_encrypt", false.into());
+            }
+            match share.webdav_port {
+                Some(port) => set_kept(entry, "webdav_port", i64::from(port).into()),
+                None => {
+                    entry.remove("webdav_port");
+                }
             }
             let access = entry
                 .entry("access")

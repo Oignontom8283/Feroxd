@@ -42,6 +42,8 @@ pub struct PersonFs {
     owner: Owner,
     /// May reach every recycle bin (holds every permission).
     all_bins: bool,
+    /// A port of its own for one share: the share is the root of the drive, not one folder among those of `/dav/`.
+    rooted: bool,
 }
 
 impl PersonFs {
@@ -52,12 +54,24 @@ impl PersonFs {
             account: Arc::new(account.to_owned()),
             owner,
             all_bins,
+            rooted: false,
         }
+    }
+
+    /// The drive of one share: its content is at the root of the address.
+    #[must_use]
+    pub fn rooted(mut self) -> Self {
+        self.rooted = true;
+        self
     }
 
     /// The share and the path inside it (`None`: the list of the shares).
     fn split(&self, path: &DavPath) -> FsResult<Option<(&Place, String)>> {
         let raw = String::from_utf8(path.as_bytes().to_vec()).map_err(|_| FsError::NotFound)?;
+        if self.rooted {
+            let place = self.places.first().ok_or(FsError::NotFound)?;
+            return Ok(Some((place, raw.trim_matches('/').to_owned())));
+        }
         let mut parts = raw.trim_matches('/').splitn(2, '/');
         let first = parts.next().unwrap_or("");
         if first.is_empty() {

@@ -496,9 +496,19 @@ async fn webdav_first(
 ) -> Response {
     let path = request.uri().path();
     if path == crate::webdav::PREFIX || path.starts_with(&format!("{}/", crate::webdav::PREFIX)) {
-        return webdav(state, request).await;
+        return webdav(state, request, None).await;
     }
     next.run(request).await
+}
+
+/// What serves a share that has a port of its own for WebDAV: that port shows this share and nothing else.
+pub fn webdav_router(state: Shared, share: String) -> Router {
+    Router::new()
+        .fallback(move |request: axum::extract::Request| {
+            let (state, share) = (state.clone(), share.clone());
+            async move { webdav(state, request, Some(&share)).await }
+        })
+        .layer(map_response(security_headers))
 }
 
 /// The answer that asks a WebDAV client for a name and a password.
@@ -511,14 +521,15 @@ fn webdav_challenge() -> Response {
     r
 }
 
-async fn webdav(state: Shared, request: axum::extract::Request) -> Response {
+/// WebDAV: `only` is the share of a port of its own (its content is the root), `None` is `/dav/` of the interface (the
+/// shares that have no port of their own).
+async fn webdav(state: Shared, request: axum::extract::Request, only: Option<&str>) -> Response {
+    let wanted = |def: &crate::shares::ShareDef| match only {
+        Some(name) => def.name == name && def.own_webdav_port().is_some(),
+        None => def.served_by("webdav") && def.own_webdav_port().is_none(),
+    };
     // nothing is served (not even a login) while no share uses WebDAV
-    let served = state
-        .shares
-        .all()
-        .unwrap_or_default()
-        .iter()
-        .any(|s| s.served_by("webdav"));
+    let served = state.shares.all().unwrap_or_default().iter().any(&wanted);
     if !served {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -576,7 +587,7 @@ async fn webdav(state: Shared, request: axum::extract::Request) -> Response {
     }
     let places: Vec<crate::webdav::Place> = shares_of_user(&state, &name)
         .into_iter()
-        .filter(|(def, _)| def.served_by("webdav"))
+        .filter(|(def, _)| wanted(def))
         .map(|(def, right)| crate::webdav::Place { def, right })
         .collect();
     let uid = std::fs::read_to_string(&state.account_files.0)
@@ -584,11 +595,18 @@ async fn webdav(state: Shared, request: axum::extract::Request) -> Response {
         .and_then(|t| crate::files::uid_of(&t, &name));
     let all_bins = permissions::allows(&state.permissions_of(&name), permissions::ALL);
     let fs = crate::webdav::PersonFs::new(places, &name, crate::files::Owner { uid }, all_bins);
-    let handler = dav_server::DavHandler::builder()
-        .filesystem(Box::new(fs))
+    let builder = dav_server::DavHandler::builder()
         .locksystem(dav_server::fakels::FakeLs::new())
-        .strip_prefix(crate::webdav::PREFIX)
-        .build_handler();
+        // a browser gets the list of the folder instead of "405 Method Not Allowed"
+        .autoindex(true);
+    let handler = if only.is_some() {
+        builder.filesystem(Box::new(fs.rooted())).build_handler()
+    } else {
+        builder
+            .filesystem(Box::new(fs))
+            .strip_prefix(crate::webdav::PREFIX)
+            .build_handler()
+    };
     handler.handle(request).await.map(axum::body::Body::new)
 }
 
@@ -2345,6 +2363,8 @@ struct SambaOverview {
     file: String,
     /// The shares whose folder is prepared (see `shares::prepare_folder`).
     prepared: Vec<String>,
+    /// The ports of WebDAV shares speak HTTPS (a certificate is served), whatever way the interface was opened.
+    webdav_tls: bool,
 }
 
 #[derive(Deserialize)]
@@ -2430,6 +2450,7 @@ async fn samba_overview(
             error,
             file: state.shares.path().display().to_string(),
             prepared,
+            webdav_tls: crate::tls::slot().is_set(),
         }))
     })
     .await
@@ -2455,6 +2476,9 @@ struct ShareBody {
     /// Samba: the traffic is encrypted.
     #[serde(default = "yes")]
     smb_encrypt: bool,
+    /// WebDAV: a port of its own for this share.
+    #[serde(default)]
+    webdav_port: Option<u16>,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
@@ -2480,6 +2504,7 @@ impl ShareBody {
                 access: self.access,
                 recycle: self.recycle,
                 smb_encrypt: self.smb_encrypt,
+                webdav_port: self.webdav_port,
             },
             self.confirm,
         )

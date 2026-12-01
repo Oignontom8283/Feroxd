@@ -273,6 +273,16 @@ pub fn run(config_path: &Path) -> ExitCode {
                 crate::limits::IDLE_TIMEOUT,
             )
         };
+        // the shares that have a WebDAV port of their own: one listener each, started and stopped as the shares change
+        tokio::spawn(serve_webdav_ports(
+            state.clone(),
+            addr.ip(),
+            https.is_some(),
+            [Some(addr.port()), https.map(|a| a.port())]
+                .into_iter()
+                .flatten()
+                .collect(),
+        ));
         let app = api::router(state);
         let plain = async {
             match http_mode {
@@ -333,6 +343,119 @@ pub fn run(config_path: &Path) -> ExitCode {
             journal.error("web", &format!("the web server stopped: {e}"));
             fail(&format!("the web server stopped: {e}"))
         }
+    }
+}
+
+/// Keeps one listener per share that has a WebDAV port of its own (`webdav_port` in `shares.toml`): it starts when the
+/// share is given a port, stops when it loses it or is removed, and follows the file when it changes. Each serves
+/// that share alone, over HTTPS with the certificate of the interface when there is one.
+async fn serve_webdav_ports(
+    state: api::Shared,
+    host: std::net::IpAddr,
+    tls: bool,
+    taken: Vec<u16>,
+) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut running: BTreeMap<u16, (String, tokio::task::JoinHandle<()>)> = BTreeMap::new();
+    let mut refused: BTreeSet<(u16, String)> = BTreeSet::new();
+    let mut warned_plain = false;
+    loop {
+        let wanted: BTreeMap<u16, String> = state
+            .shares
+            .all()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| s.own_webdav_port().map(|p| (p, s.name.clone())))
+            .collect();
+        running.retain(|port, (name, task)| {
+            let keep = wanted.get(port) == Some(name) && !task.is_finished();
+            if !keep {
+                task.abort();
+                state
+                    .journal
+                    .info("web", &format!("WebDAV of {name} no longer served on port {port}"));
+            }
+            keep
+        });
+        refused.retain(|(port, name)| wanted.get(port) == Some(name));
+        for (port, name) in wanted {
+            if running.contains_key(&port) || refused.contains(&(port, name.clone())) {
+                continue;
+            }
+            let at = std::net::SocketAddr::new(host, port);
+            let problem = if taken.contains(&port) {
+                Some("it is a port of the interface".to_owned())
+            } else {
+                None
+            };
+            let listener = match problem {
+                Some(p) => Err(p),
+                None => tokio::net::TcpListener::bind(at)
+                    .await
+                    .map_err(|e| e.to_string()),
+            };
+            let listener = match listener {
+                Ok(l) => l,
+                Err(e) => {
+                    state.journal.error(
+                        "web",
+                        &format!("WebDAV of {name} cannot be served on port {port}: {e}"),
+                    );
+                    refused.insert((port, name));
+                    continue;
+                }
+            };
+            let config = if tls {
+                match crate::tls::server_config(crate::tls::slot()) {
+                    Ok(c) => Some(Arc::new(c)),
+                    Err(e) => {
+                        state.journal.error("web", &format!("WebDAV of {name}: {e}"));
+                        refused.insert((port, name));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            if config.is_none() && !warned_plain {
+                warned_plain = true;
+                state.journal.warn(
+                    "web",
+                    "WebDAV is served without HTTPS (no certificate): passwords go in clear, and Windows refuses it",
+                );
+            }
+            let app = api::webdav_router(state.clone(), name.clone())
+                .into_make_service_with_connect_info::<crate::limits::Peer>();
+            let limited = crate::limits::Limited::new(
+                listener,
+                crate::limits::MAX_CONNECTIONS,
+                crate::limits::MAX_PER_ADDRESS,
+                crate::limits::IDLE_TIMEOUT,
+            );
+            let journal = state.journal.clone();
+            let label = name.clone();
+            let task = tokio::spawn(async move {
+                let result = match config {
+                    Some(config) => match crate::tls::TlsListener::new(limited, config) {
+                        Ok(l) => axum::serve(l, app).await,
+                        Err(e) => Err(std::io::Error::other(e.to_string())),
+                    },
+                    None => axum::serve(limited, app).await,
+                };
+                if let Err(e) = result {
+                    journal.error("web", &format!("WebDAV of {label} stopped: {e}"));
+                }
+            });
+            state.journal.info(
+                "web",
+                &format!(
+                    "WebDAV of {name} on {}://{at}",
+                    if tls { "https" } else { "http" }
+                ),
+            );
+            running.insert(port, (name, task));
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
 }
 

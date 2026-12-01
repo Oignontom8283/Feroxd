@@ -11,6 +11,7 @@ fn share(name: &str, access: &[(&str, Right)]) -> ShareDef {
         // the recycle bin has its own test
         recycle: false,
         smb_encrypt: false,
+        webdav_port: None,
     }
 }
 
@@ -534,4 +535,26 @@ fn a_share_open_to_visitors_is_read_only_for_them_and_the_list_names_who_writes(
     let text = samba_section(&s).params.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
     assert!(!text.contains("valid users"), "{text}");
     assert!(text.contains("read only=yes") && text.contains("write list=ann"), "{text}");
+}
+
+#[test]
+fn a_webdav_port_is_checked_and_kept_in_the_file() {
+    let mut a = share("Photos", &[]);
+    a.services = vec!["webdav".to_owned()];
+    a.webdav_port = Some(8443);
+    assert_eq!(a.own_webdav_port(), Some(8443));
+    // a port without WebDAV serves nothing
+    a.services = vec!["smb".to_owned()];
+    assert_eq!(a.own_webdav_port(), None);
+    a.services = vec!["webdav".to_owned()];
+    assert!(check(&a).is_ok());
+    a.webdav_port = Some(0);
+    assert!(check(&a).is_err());
+    // two shares cannot be on the same port
+    let mut b = share("Music", &[]);
+    b.webdav_port = Some(8443);
+    a.webdav_port = Some(8443);
+    assert!(check_all(&[a.clone(), b]).unwrap_err().contains("8443"));
+    let parsed = parse("[share.Photos]\npath = \"/srv/photos\"\nservices = [\"webdav\"]\nwebdav_port = 9000\n").unwrap();
+    assert_eq!(parsed[0].webdav_port, Some(9000));
 }

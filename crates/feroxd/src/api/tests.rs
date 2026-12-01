@@ -2389,6 +2389,7 @@ async fn the_explorer_opens_only_the_shares_open_to_the_person_with_their_rights
             .collect(),
         recycle: true,
         smb_encrypt: true,
+        webdav_port: None,
     };
     let secret = crate::shares::ShareDef {
         name: "Secret".to_owned(),
@@ -2575,6 +2576,7 @@ async fn a_big_file_arrives_in_parts_goes_on_after_a_cut_and_takes_its_name_whol
             access: Default::default(),
             recycle: true,
             smb_encrypt: true,
+            webdav_port: None,
         }])
         .unwrap();
     let admin = logged_in(&app).await;
@@ -2763,6 +2765,7 @@ async fn webdav_serves_the_shares_of_a_person_with_their_rights() {
         .collect(),
         recycle: true,
         smb_encrypt: true,
+        webdav_port: None,
     };
     let admin = logged_in(&app).await;
     for (name, pw) in [("anna", "anna password 1"), ("bob", "bob password 1")] {
@@ -2895,4 +2898,64 @@ async fn webdav_serves_the_shares_of_a_person_with_their_rights() {
     assert!(!r.status().is_success(), "{}", r.status());
     let body = r.into_body().collect().await.unwrap().to_bytes();
     assert!(!String::from_utf8_lossy(&body).contains("root:"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_share_with_its_own_webdav_port_is_the_root_of_that_port_only() {
+    let (app, state, dir) = accounts_app();
+    let folder = dir.path().join("music");
+    std::fs::create_dir_all(&folder).unwrap();
+    let music = crate::shares::ShareDef {
+        name: "Music".to_owned(),
+        path: folder.display().to_string(),
+        description: String::new(),
+        services: vec!["webdav".to_owned()],
+        guest: false,
+        access: [("anna".to_owned(), crate::shares::Right::Write)]
+            .into_iter()
+            .collect(),
+        recycle: true,
+        smb_encrypt: true,
+        webdav_port: Some(8443),
+    };
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    state.shares.save(&[music]).unwrap();
+    let token = crate::sftp::encode_base64_for_tests(b"anna:anna password 1");
+    let dav = |method: &str, uri: &str, body: &str| {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Basic {token}"))
+            .header("depth", "1")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    };
+    // on the interface, nothing is served under /dav/ (the only share has a port of its own)
+    let r = app.clone().oneshot(dav("PROPFIND", "/dav/", "")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    // on its port, it is the root
+    let own = crate::api::webdav_router(state.clone(), "Music".to_owned());
+    let put = own.clone().oneshot(dav("PUT", "/song.txt", "la")).await.unwrap();
+    assert_eq!(put.status(), StatusCode::CREATED);
+    assert_eq!(std::fs::read_to_string(folder.join("song.txt")).unwrap(), "la");
+    let r = own.clone().oneshot(dav("PROPFIND", "/", "")).await.unwrap();
+    assert_eq!(r.status().as_u16(), 207);
+    let listing =
+        String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(listing.contains("/song.txt"), "{listing}");
+    assert!(!listing.contains("/Music/"), "{listing}");
+    // a browser (a plain GET on the folder) gets a list, not "405"
+    let r = own.clone().oneshot(dav("GET", "/", "")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let page = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(page.contains("song.txt"), "{page}");
+    // another share's port shows nothing of this one
+    let other = crate::api::webdav_router(state, "Other".to_owned());
+    let r = other.oneshot(dav("PROPFIND", "/", "")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
 }

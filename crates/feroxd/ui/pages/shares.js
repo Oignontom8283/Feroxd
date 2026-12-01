@@ -122,13 +122,22 @@ function shareDialog(data, share, reload) {
   const prepare = isNew ? checkbox("f-prepare", t("shares.f.prepare"), true) : null;
   // WebDAV: the address of the drive, and what it needs to work from Windows
   const davAddress = h("code", {});
-  const showDav = () => (davAddress.textContent = `${location.origin}/dav/${name.value.trim() || "…"}/`);
+  const davPort = h("input", { id: "f-dav-port", type: "number", min: "1", max: "65535", step: "1", class: "num-input", placeholder: "/dav/", autocomplete: "off" });
+  if (share && share.webdav_port) davPort.value = String(share.webdav_port);
+  const showDav = () => {
+    const port = davPort.value.trim();
+    davAddress.textContent = port
+      ? `${data.samba.webdav_tls ? "https" : "http"}://${location.hostname}:${port}/`
+      : `${location.origin}/dav/${name.value.trim() || "…"}/`;
+  };
   name.addEventListener("input", showDav);
+  davPort.addEventListener("input", showDav);
   showDav();
   const webdavPart = h(
     "div",
     {},
     h("h4", { class: "form-h" }, "WebDAV"),
+    field("f-dav-port", t("shares.f.dav_port"), davPort),
     field("f-dav-address", t("shares.f.dav_address"), davAddress),
     notice("warn", t("shares.f.dav_warn_title"), h("p", {}, t("shares.f.dav_warn"))),
   );
@@ -173,6 +182,7 @@ function shareDialog(data, share, reload) {
             guest: guest.input.checked,
             recycle: recycle.input.checked,
             smb_encrypt: encrypt.input.checked,
+            webdav_port: davPort.value.trim() ? Number(davPort.value) : null,
             access: access.value(),
             confirm: confirm ? confirm.input.checked : false,
           };

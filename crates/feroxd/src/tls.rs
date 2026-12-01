@@ -172,7 +172,15 @@ pub fn server_config(slot: Arc<Slot>) -> Result<rustls::ServerConfig, String> {
 pub struct TlsListener<L: Listener<Addr = SocketAddr>> {
     rx: tokio::sync::mpsc::Receiver<(tokio_rustls::server::TlsStream<L::Io>, SocketAddr)>,
     addr: SocketAddr,
+    /// The loop that accepts: it ends, and the port is freed, when the listener is dropped.
+    accepting: tokio::task::JoinHandle<()>,
     _inner: std::marker::PhantomData<L>,
+}
+
+impl<L: Listener<Addr = SocketAddr>> Drop for TlsListener<L> {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
 }
 
 impl<L> TlsListener<L>
@@ -188,7 +196,7 @@ where
         let addr = inner.local_addr()?;
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         let acceptor = tokio_rustls::TlsAcceptor::from(config);
-        tokio::spawn(async move {
+        let accepting = tokio::spawn(async move {
             loop {
                 let (io, peer) = inner.accept().await;
                 let acceptor = acceptor.clone();
@@ -206,6 +214,7 @@ where
         Ok(Self {
             rx,
             addr,
+            accepting,
             _inner: std::marker::PhantomData,
         })
     }

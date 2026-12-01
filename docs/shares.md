@@ -14,6 +14,7 @@ description = "Photos of the family"
 services = ["smb"]          # the services that serve it: smb, sftp, webdav (sftp.md, webdav.md)
 guest = false               # true: no password needed (Samba)
 smb_encrypt = true          # SMB traffic encrypted (the default)
+webdav_port = 8443          # WebDAV: this share alone on its own port (webdav.md)
 recycle = true              # what is deleted goes to the recycle bin (the default)
 
 [share.Photos.access]       # r = read only, rw = read and write
@@ -122,6 +123,7 @@ feroxd reload
 | `--description TEXT` | A description (empty to remove it). |
 | `--path FOLDER` | `share set`: share another folder. |
 | `--service NAME` | The services that serve it (`smb`, `sftp`, `webdav`). |
+| `--webdav-port PORT` | WebDAV on a port of its own for this share (`set`: `--no-webdav-port` to take it away). |
 | `--guest`, `--no-guest` | No password needed, or a password needed. |
 | `--smb-encrypt`, `--no-smb-encrypt` | SMB traffic encrypted (the default), or not. `share add` has `--no-smb-encrypt`. |
 | `--confirm` | Accept to change a Samba newer than the tested versions. |
