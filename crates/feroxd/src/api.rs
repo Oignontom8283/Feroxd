@@ -393,7 +393,47 @@ pub fn router(state: Shared) -> Router {
         .merge(files::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
+        .layer(axum::middleware::from_fn(same_site_only))
         .with_state(state)
+}
+
+/// Refuses what changes something when a browser says it comes from another site: a page elsewhere, or a page of a
+/// share (on another port of the NAS, or shown in a sandbox) that would act with the session of whoever opens it. The
+/// cookie of the session is `SameSite=Strict`, but another port of the same machine is the same "site" for it.
+async fn same_site_only(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    if !request.method().is_safe() && from_elsewhere(request.headers()) {
+        return ApiError::new(
+            StatusCode::FORBIDDEN,
+            "refused: this request comes from another site",
+        )
+        .into_response();
+    }
+    next.run(request).await
+}
+
+/// Whether the headers a browser adds say the request comes from another origin. `Sec-Fetch-Site` (every browser of
+/// the last years) is the browser's own word; without it, `Origin` is compared with the address asked (`Host`, or
+/// `X-Forwarded-Host` behind a proxy). A request without either (a command, a script) is not from a browser page.
+fn from_elsewhere(h: &HeaderMap) -> bool {
+    let text = |name: &str| h.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+    if let Some(site) = text("sec-fetch-site") {
+        // "none": typed by the person (an address, a bookmark)
+        return !(site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none"));
+    }
+    let Some(origin) = text("origin") else {
+        return false;
+    };
+    let Some(authority) = origin
+        .split_once("://")
+        .map(|(_, a)| a.trim_end_matches('/'))
+    else {
+        // "null": a sandbox, a file
+        return true;
+    };
+    ![text("host"), text("x-forwarded-host")]
+        .into_iter()
+        .flatten()
+        .any(|asked| asked.eq_ignore_ascii_case(authority))
 }
 
 async fn security_headers(mut response: Response) -> Response {

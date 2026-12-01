@@ -2672,3 +2672,72 @@ async fn a_big_file_arrives_in_parts_goes_on_after_a_cut_and_takes_its_name_whol
         "the hidden file of a given-up upload is deleted"
     );
 }
+
+#[test]
+fn a_browser_page_of_another_site_cannot_change_anything() {
+    let with = |pairs: &[(&str, &str)]| {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        super::from_elsewhere(&h)
+    };
+    assert!(!with(&[]), "a command or a script");
+    assert!(!with(&[("sec-fetch-site", "same-origin")]));
+    assert!(!with(&[("sec-fetch-site", "none")]));
+    assert!(
+        with(&[("sec-fetch-site", "same-site")]),
+        "another port of the NAS"
+    );
+    assert!(with(&[("sec-fetch-site", "cross-site")]));
+    // the browser's word wins over the rest
+    assert!(with(&[
+        ("sec-fetch-site", "same-site"),
+        ("origin", "http://nas:8080"),
+        ("host", "nas:8080")
+    ]));
+    // an older browser: Origin against the address asked
+    assert!(!with(&[
+        ("origin", "http://nas:8080"),
+        ("host", "NAS:8080")
+    ]));
+    assert!(with(&[("origin", "http://nas:9000"), ("host", "nas:8080")]));
+    assert!(!with(&[
+        ("origin", "https://nas.example.org"),
+        ("host", "127.0.0.1:8080"),
+        ("x-forwarded-host", "nas.example.org")
+    ]));
+    assert!(
+        with(&[("origin", "null"), ("host", "nas:8080")]),
+        "a sandbox"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_change_asked_from_another_site_is_refused_but_reading_is_not() {
+    let (app, _, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let mut req = post_json(
+        "/api/groups",
+        &admin,
+        serde_json::json!({ "name": "family" }),
+    );
+    req.headers_mut()
+        .insert("sec-fetch-site", HeaderValue::from_static("same-site"));
+    assert_eq!(send(&app, req).await.0, StatusCode::FORBIDDEN);
+    let mut req = request("GET", "/api/accounts", Some(&admin), None);
+    req.headers_mut()
+        .insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+    assert_eq!(send(&app, req).await.0, StatusCode::OK);
+    let mut req = post_json(
+        "/api/groups",
+        &admin,
+        serde_json::json!({ "name": "family" }),
+    );
+    req.headers_mut()
+        .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+    assert_eq!(send(&app, req).await.0, StatusCode::OK);
+}
