@@ -13,12 +13,16 @@ path = "/srv/volumes/data/photos"
 description = "Photos of the family"
 services = ["smb"]          # the services that serve it (smb for now)
 guest = false               # true: no password needed (Samba)
+smb_encrypt = true          # SMB traffic encrypted (the default)
 recycle = true              # what is deleted goes to the recycle bin (the default)
 
 [share.Photos.access]       # r = read only, rw = read and write
 anna = "rw"
 "@family" = "r"             # @ = a group
 "*" = "r"                   # every account
+
+[smb]                       # Samba as a whole
+signing = true              # every exchange signed (the default)
 ```
 
 - Who is not named has no access. A share that names nobody is not served at all.
@@ -29,6 +33,26 @@ anna = "rw"
 The file can be written by hand. Run `feroxd reload` afterwards (or restart Feroxd). The running service reads it
 again, checks it, and makes Samba serve exactly what it says. If the file is not acceptable, the service says why in the
 journal and keeps what was in force. `feroxd reload` checks the file first and says what is wrong there and then.
+
+## Security of SMB
+
+- **SMB 3 at least**, always: Windows 8 and later, macOS, Linux and current Android applications. Windows 7 and older,
+  and many scanners, printers and media players that only speak SMB 1 or 2, are refused.
+- **Encrypted SMB** (a share, `smb_encrypt`, ticked by default): what goes through the network cannot be read by
+  someone who listens to it. Clients encrypt by themselves, nothing to set on them.
+- **Signing** (Settings, Samba: Samba as a whole, `[smb] signing`, on by default): every exchange is signed, so that
+  nobody on the way can change it. Encryption signs too.
+- A share open to **visitors without a password** (`guest`) cannot be encrypted, and the signing is not mandatory while
+  one is served: a visitor has no password to make a key from.
+- Both cost processor time. Measured on a QNAP TS-219P+ (ARMv5 at 1.2 GHz, no AES instructions), reading a file:
+
+| | Speed |
+|---|---|
+| Nothing | 39 MB/s |
+| Signed | 22 MB/s |
+| Encrypted | 10 MB/s |
+
+  A recent processor (with AES instructions) loses little. Windows 11 24H2 signs by itself in any case.
 
 ## The recycle bin
 
@@ -99,12 +123,15 @@ feroxd reload
 | `--path FOLDER` | `share set`: share another folder. |
 | `--service NAME` | The services that serve it (`smb`). |
 | `--guest`, `--no-guest` | No password needed, or a password needed. |
+| `--smb-encrypt`, `--no-smb-encrypt` | SMB traffic encrypted (the default), or not. `share add` has `--no-smb-encrypt`. |
 | `--confirm` | Accept to change a Samba newer than the tested versions. |
 
 Names of shares have at most 80 characters: letters, digits, space, `-`, `_` and `.`. Names reserved by Samba
 (`global`, `homes`, `printers`...) are refused.
 
 `feroxd share remove` only stops sharing: the folder and its files are never touched.
+
+`feroxd samba set --signing` or `--no-signing` changes the signing of Samba as a whole.
 
 ## Preparing the folder
 

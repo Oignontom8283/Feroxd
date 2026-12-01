@@ -10,6 +10,7 @@ fn share(name: &str, access: &[(&str, Right)]) -> ShareDef {
         access: access.iter().map(|(w, r)| ((*w).to_owned(), *r)).collect(),
         // the recycle bin has its own test
         recycle: false,
+        smb_encrypt: false,
     }
 }
 
@@ -387,6 +388,7 @@ fn preparing_a_folder_makes_the_group_then_gives_it_the_folder() {
 fn the_recycle_bin_is_samba_s_own_and_needs_its_module() {
     let with_bin = ShareDef {
         recycle: true,
+        smb_encrypt: false,
         ..share("Docs", &[("anna", Right::Write)])
     };
     // without the module: served, without a bin, and said
@@ -438,4 +440,61 @@ fn the_recycle_bin_is_samba_s_own_and_needs_its_module() {
     let back = file.reload().unwrap();
     assert!(back.iter().find(|s| s.name == "Docs").unwrap().recycle);
     assert!(!back.iter().find(|s| s.name == "Tmp").unwrap().recycle);
+}
+
+#[test]
+fn smb3_signing_and_encryption_are_written_and_a_guest_share_is_spared() {
+    let mut photos = share("Photos", &[("anna", Right::Write)]);
+    photos.smb_encrypt = true;
+    let section = samba_section_in(&photos, false, false);
+    assert_eq!(section.get("server smb encrypt"), Some("required"));
+    photos.guest = true;
+    let section = samba_section_in(&photos, false, false);
+    assert_eq!(
+        section.get("server smb encrypt"),
+        None,
+        "a guest has no key"
+    );
+    let on = SmbSettings { signing: true };
+    let g = samba_globals(on, false);
+    assert!(g.contains(&("server min protocol".to_owned(), "SMB3".to_owned())));
+    assert!(g.contains(&("server signing".to_owned(), "mandatory".to_owned())));
+    let g = samba_globals(on, true);
+    assert!(
+        g.contains(&("server signing".to_owned(), "auto".to_owned())),
+        "a guest share is served"
+    );
+    let g = samba_globals(SmbSettings { signing: false }, false);
+    assert!(
+        g.contains(&("server min protocol".to_owned(), "SMB3".to_owned())),
+        "SMB 3 always"
+    );
+    assert!(g.contains(&("server signing".to_owned(), "auto".to_owned())));
+}
+
+#[test]
+fn the_settings_of_samba_are_kept_beside_the_shares() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = ShareFile::new(dir.path().join("shares.toml"));
+    assert_eq!(file.smb().unwrap(), SmbSettings::default());
+    file.save(&[share("Photos", &[("anna", Right::Write)])])
+        .unwrap();
+    file.set_smb(SmbSettings { signing: false }).unwrap();
+    assert_eq!(file.smb().unwrap(), SmbSettings { signing: false });
+    // a change of the shares keeps [smb], and [smb] keeps the shares
+    file.save(&[share("Photos", &[("anna", Right::Read)])])
+        .unwrap();
+    assert_eq!(file.smb().unwrap(), SmbSettings { signing: false });
+    assert_eq!(file.reload().unwrap().len(), 1);
+    let text = std::fs::read_to_string(dir.path().join("shares.toml")).unwrap();
+    assert!(
+        text.contains("[smb]") && text.contains("signing = false"),
+        "{text}"
+    );
+    file.set_smb(SmbSettings::default()).unwrap();
+    let text = std::fs::read_to_string(dir.path().join("shares.toml")).unwrap();
+    assert!(
+        !text.lines().any(|l| l.trim() == "[smb]"),
+        "the default is not written: {text}"
+    );
 }

@@ -349,6 +349,7 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
+        .route("/api/samba/settings", put(samba_settings))
         .route("/api/shares/{name}/prepare", post(share_prepare))
         .route(
             "/api/admin",
@@ -2062,6 +2063,8 @@ fn samba_of(state: &AppState) -> Samba<'_> {
 
 #[derive(Serialize)]
 struct SambaOverview {
+    /// How Samba as a whole works (`[smb]` of shares.toml).
+    smb: crate::shares::SmbSettings,
     status: SambaStatus,
     /// The shares of `shares.toml`.
     shares: Vec<crate::shares::ShareDef>,
@@ -2072,6 +2075,55 @@ struct SambaOverview {
     file: String,
     /// The shares whose folder is prepared (see `shares::prepare_folder`).
     prepared: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SambaSettingsBody {
+    signing: bool,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Changes how Samba as a whole works (`[smb]` of shares.toml), and serves the shares again with it.
+async fn samba_settings(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(b): Json<SambaSettingsBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "shares.manage")?;
+    blocking(move || {
+        let mut settings = state
+            .shares
+            .smb()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        settings.signing = b.signing;
+        state
+            .shares
+            .set_smb(settings)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        state.journal.info(
+            "samba",
+            &format!(
+                "{} made signing {}",
+                who.user,
+                if b.signing { "mandatory" } else { "optional" }
+            ),
+        );
+        let samba = samba_of(&state);
+        let check = folder_check(&state);
+        let outcome =
+            crate::shares::Manager::new(&state.shares, &samba, &check).apply_file(b.confirm);
+        let warnings = match outcome {
+            Ok(o) => o.warnings,
+            Err(e) => vec![e],
+        };
+        Ok(Json(Changed {
+            ok: true,
+            warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+        }))
+    })
+    .await
 }
 
 async fn samba_overview(
@@ -2099,7 +2151,9 @@ async fn samba_overview(
             .filter(|s| crate::shares::folder_prepared(&s.path))
             .map(|s| s.name.clone())
             .collect();
+        let smb = state.shares.smb().unwrap_or_default();
         Ok(Json(SambaOverview {
+            smb,
             status,
             shares,
             foreign,
@@ -2128,6 +2182,9 @@ struct ShareBody {
     /// What is deleted goes to the recycle bin.
     #[serde(default = "yes")]
     recycle: bool,
+    /// Samba: the traffic is encrypted.
+    #[serde(default = "yes")]
+    smb_encrypt: bool,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
@@ -2152,6 +2209,7 @@ impl ShareBody {
                 guest: self.guest,
                 access: self.access,
                 recycle: self.recycle,
+                smb_encrypt: self.smb_encrypt,
             },
             self.confirm,
         )

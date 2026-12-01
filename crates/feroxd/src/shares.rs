@@ -40,6 +40,10 @@ const HEADER: &str = "\
 # description = \"\"                   # optional
 # services = [\"smb\"]                  # smb
 # guest = false                       # true: no password needed (Samba)
+# smb_encrypt = true                  # Samba: the traffic is encrypted (slow on an old processor)
+#
+# [smb]                               # Samba as a whole (SMB 3 at least, always)
+# signing = true                      # every exchange signed (slower on an old processor; no guest share then)
 #
 # [share.NAME.access]                 # r = read only, rw = read and write
 # anna = \"rw\"
@@ -90,6 +94,36 @@ pub struct ShareDef {
     /// What is deleted goes to a recycle bin (Samba's, which the explorer uses too) rather than away at once.
     #[serde(default = "yes")]
     pub recycle: bool,
+    /// Samba: the traffic is encrypted (clients that cannot are refused). Not for a guest share, which has no key.
+    #[serde(default = "yes")]
+    pub smb_encrypt: bool,
+}
+
+/// Samba as a whole, beside the shares (`[smb]` of the file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SmbSettings {
+    /// Every exchange is signed (it cannot be changed on the way). Costs about 40 % of the speed on an old
+    /// processor; a guest share cannot be signed, so it is not mandatory while one is served.
+    pub signing: bool,
+}
+
+impl Default for SmbSettings {
+    fn default() -> Self {
+        Self { signing: true }
+    }
+}
+
+/// The lines of the global part of Samba that Feroxd decides: SMB 3 at least, and the signing.
+#[must_use]
+pub fn samba_globals(settings: SmbSettings, any_guest: bool) -> Vec<(String, String)> {
+    let mut g = vec![("server min protocol".to_owned(), "SMB3".to_owned())];
+    let mandatory = settings.signing && !any_guest;
+    g.push((
+        "server signing".to_owned(),
+        if mandatory { "mandatory" } else { "auto" }.to_owned(),
+    ));
+    g
 }
 
 fn default_services() -> Vec<String> {
@@ -140,6 +174,8 @@ pub fn groups_of(group_file: &str, user: &str) -> Vec<String> {
 struct FileContent {
     #[serde(default)]
     share: BTreeMap<String, ShareDef>,
+    #[serde(default)]
+    smb: SmbSettings,
 }
 
 /// Checks the name of a share: what Samba accepts, and what is safe in a file name.
@@ -400,6 +436,10 @@ pub fn samba_section_in(share: &ShareDef, prepared: bool, recycle: bool) -> Sect
         add("create mask", "0664".to_owned());
         add("directory mask", "2775".to_owned());
     }
+    // a guest has no key to encrypt with: the share would be closed to it
+    if share.smb_encrypt && !share.guest {
+        add("server smb encrypt", "required".to_owned());
+    }
     if share.recycle && recycle {
         // each account its bin, the folders kept as they were (to put things back), a second deletion of the same
         // name kept as "Copy #1 of …"; the files Office and LibreOffice leave while working are not kept
@@ -453,6 +493,7 @@ pub fn import_from_samba(sections: &[Section]) -> Vec<ShareDef> {
                 guest: s.get("guest ok").is_some_and(|v| truth(v, false)),
                 access,
                 recycle: true,
+                smb_encrypt: true,
             })
         })
         .collect()
@@ -531,6 +572,44 @@ impl ShareFile {
         Ok(shares)
     }
 
+    /// The settings of Samba as a whole (`[smb]`), read from the file now.
+    ///
+    /// # Errors
+    /// What is wrong with the file.
+    pub fn smb(&self) -> Result<SmbSettings, String> {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => toml::from_str::<FileContent>(&text)
+                .map(|c| c.smb)
+                .map_err(|e| format!("{}: {e}", self.path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SmbSettings::default()),
+            Err(e) => Err(format!("cannot read {}: {e}", self.path.display())),
+        }
+    }
+
+    /// Writes the settings of Samba as a whole (`[smb]`), keeping the rest of the file.
+    ///
+    /// # Errors
+    /// If the file cannot be read or written.
+    pub fn set_smb(&self, settings: SmbSettings) -> Result<(), String> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HEADER.to_owned(),
+            Err(e) => return Err(format!("cannot read {}: {e}", self.path.display())),
+        };
+        let mut doc: DocumentMut = text
+            .parse()
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        if settings == SmbSettings::default() {
+            doc.remove("smb");
+        } else {
+            let mut t = Table::new();
+            t["signing"] = value(settings.signing);
+            doc["smb"] = Item::Table(t);
+        }
+        crate::fsutil::write_atomic(&self.path, &doc.to_string(), 0o644)
+            .map_err(|e| format!("cannot write {}: {e}", self.path.display()))
+    }
+
     /// Reads the file again. When it is not acceptable, what was in memory stays.
     ///
     /// # Errors
@@ -601,6 +680,11 @@ impl ShareFile {
                 set_kept(entry, "guest", true.into());
             } else {
                 entry.remove("guest");
+            }
+            if share.smb_encrypt {
+                entry.remove("smb_encrypt");
+            } else {
+                set_kept(entry, "smb_encrypt", false.into());
             }
             let access = entry
                 .entry("access")
@@ -708,6 +792,7 @@ impl<'a> Manager<'a> {
                 "the recycle bin needs the Samba module vfs_recycle (package samba-vfs-modules): until it is installed, what is deleted through Samba goes away at once".to_owned(),
             );
         }
+        let mut any_guest = false;
         for share in shares.iter().filter(|s| s.served_by("smb")) {
             match (self.check_folder)(&share.path) {
                 Ok(path) => {
@@ -715,6 +800,7 @@ impl<'a> Manager<'a> {
                     let prepared = folder_prepared(&path);
                     kept.path = path;
                     sections.push(samba_section_in(&kept, prepared, recycle));
+                    any_guest |= share.guest;
                 }
                 Err(why) => outcome
                     .warnings
@@ -739,7 +825,15 @@ impl<'a> Manager<'a> {
             }
             return Ok(outcome);
         }
-        let applied = self.samba.apply_generated(&sections, confirmed)?;
+        let settings = self.file.smb().unwrap_or_default();
+        if settings.signing && any_guest {
+            outcome.warnings.push(
+                "a guest share cannot be signed: signing is not mandatory while one is served"
+                    .to_owned(),
+            );
+        }
+        let globals = samba_globals(settings, any_guest);
+        let applied = self.samba.apply_generated(&globals, &sections, confirmed)?;
         outcome.warnings.extend(applied.warning);
         Ok(outcome)
     }
