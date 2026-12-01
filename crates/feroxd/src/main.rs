@@ -20,6 +20,7 @@ mod prompt;
 mod samba;
 mod serve;
 mod services;
+mod sftp;
 mod shares;
 mod storage;
 mod tar;

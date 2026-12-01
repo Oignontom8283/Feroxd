@@ -32,7 +32,7 @@ blake2 = "0.10"
 miniz_oxide = "0.8"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", default-features = false, features = ["std", "termios", "process", "fs", "pty"] }
+rustix = { version = "1", default-features = false, features = ["std", "termios", "process", "fs", "pty", "mount"] }
 
 [dev-dependencies]
 feroxd-sys = { path = "../feroxd-sys", features = ["testing"] }
