@@ -59,6 +59,11 @@ pub enum Command {
     },
     /// Set the administrator password in the configuration file (reads one line on the standard input)
     SetPassword,
+    /// The account `admin` of the configuration file: turn it back on, or make a one-time link to choose a new password
+    Admin {
+        #[command(subcommand)]
+        action: AdminAction,
+    },
     /// Look at the configuration file
     Config {
         #[command(subcommand)]
@@ -128,6 +133,22 @@ pub enum UserAction {
         /// Also list the other accounts, and whether they can open shares
         #[arg(long)]
         all: bool,
+    },
+    /// Change what is asked of an account, beside its permissions: the level of its password
+    Require {
+        /// The user
+        name: String,
+        /// `medium` or `high` (at least that level), `exempt` (not the global level), or `none` (nothing more)
+        #[arg(long, value_name = "LEVEL")]
+        password_level: Option<String>,
+        /// `required` (the one-time code is required of this account), `exempt` (not, though it is asked of everybody) or `none`
+        #[arg(long, value_name = "RULE")]
+        totp: Option<String>,
+    },
+    /// Forget the one-time code of an account (it sets one up again at its next login). For a lost authenticator
+    TotpReset {
+        /// The user, or `admin`
+        name: String,
     },
     /// Show or change what a user may do in the interface (a new user may do nothing)
     Perms {
@@ -614,6 +635,14 @@ pub fn main() -> ExitCode {
         Command::Disks => disks(&cli),
         Command::CheckPath { path } => check_path(&cli, path),
         Command::SetPassword => set_password(&cli.config),
+        Command::Admin { action } => match action {
+            AdminAction::Enable => admin_enable(&cli),
+            AdminAction::Link {
+                minutes,
+                base,
+                reset_totp,
+            } => admin_link(&cli, *minutes, base.as_deref(), *reset_totp),
+        },
         Command::Config { action } => match action {
             ConfigAction::Path => {
                 println!("{}", cli.config.display());
@@ -787,6 +816,12 @@ pub fn main() -> ExitCode {
                 remove,
                 none,
             } => user_perms(&cli, name, set, add, remove, *none),
+            UserAction::Require {
+                name,
+                password_level,
+                totp,
+            } => user_require(&cli, name, password_level.as_deref(), totp.as_deref()),
+            UserAction::TotpReset { name } => user_totp_reset(&cli, name),
             UserAction::Revoke { name, confirm } => account_change(
                 &cli,
                 &format!("account {name} can no longer open shares"),
@@ -1861,10 +1896,22 @@ fn account_change(
     done: &str,
     change: impl FnOnce(&Accounts<'_>) -> Result<(), crate::samba::SambaError>,
 ) -> ExitCode {
+    account_change_with(cli, done, false, change)
+}
+
+/// Like [`account_change`], telling whether the one-time code is required of everybody.
+fn account_change_with(
+    cli: &Cli,
+    done: &str,
+    require_totp: bool,
+    change: impl FnOnce(&Accounts<'_>) -> Result<(), crate::samba::SambaError>,
+) -> ExitCode {
     let runner = RealRunner::new();
     let samba = Samba::standard(&runner);
     let web = web_of(cli);
-    let accounts = Accounts::standard(&runner, &samba, &web).with_policy(policy_of(cli));
+    let accounts = Accounts::standard(&runner, &samba, &web)
+        .with_policy(policy_of(cli))
+        .with_require_totp(require_totp);
     let journal = journal_of(cli);
     match change(&accounts) {
         Ok(()) => {
@@ -2263,6 +2310,78 @@ fn permissions_list(cli: &Cli) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn user_require(
+    cli: &Cli,
+    name: &str,
+    password_level: Option<&str>,
+    totp: Option<&str>,
+) -> ExitCode {
+    let web = web_of(cli);
+    let Some(current) = web.get(name).ok().flatten() else {
+        return report_error(cli, &format!("{name} has no login for the interface"));
+    };
+    // what is not given stays as it is
+    let level = match password_level {
+        None => current.password_level,
+        Some("none") => None,
+        Some("weak") => Some(crate::auth::LevelRule::Weak),
+        Some("medium") => Some(crate::auth::LevelRule::Medium),
+        Some("high") => Some(crate::auth::LevelRule::High),
+        Some("exempt") => Some(crate::auth::LevelRule::Exempt),
+        Some(other) => {
+            return report_error(
+                cli,
+                &format!("{other:?} is not a level: none, medium, high or exempt"),
+            );
+        }
+    };
+    let totp = match totp {
+        None => current.totp,
+        Some("none") => None,
+        Some("required") => Some(crate::webusers::TotpRule::Required),
+        Some("exempt") => Some(crate::webusers::TotpRule::Exempt),
+        Some(other) => {
+            return report_error(
+                cli,
+                &format!("{other:?} is not a rule: none, required or exempt"),
+            );
+        }
+    };
+    let global = load_config(&cli.config).is_ok_and(|c| c.require_totp);
+    account_change_with(
+        cli,
+        &format!("what is asked of {name} changed"),
+        global,
+        |a| a.set_requirements(ADMIN, name, level, totp),
+    )
+}
+
+fn user_totp_reset(cli: &Cli, name: &str) -> ExitCode {
+    let web = web_of(cli);
+    if name != ADMIN && web.get(name).ok().flatten().is_none() {
+        return report_error(cli, &format!("{name} has no login for the interface"));
+    }
+    match web.set_second_step(name, |s| *s = crate::webusers::SecondStep::default()) {
+        Ok(()) => {
+            if let Some(j) = journal_of(cli) {
+                j.warn(
+                    "accounts",
+                    &format!("the one-time code of {name} was forgotten (command line)"),
+                );
+            }
+            tell_service_of(cli);
+            print_applied(
+                cli,
+                &format!("the one-time code of {name} is forgotten"),
+                None,
+                serde_json::json!({}),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
+    }
+}
+
 fn user_perms(
     cli: &Cli,
     name: &str,
@@ -2423,6 +2542,103 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
 
 // ---------------------------------------------------------------------------------------- configuration
 
+/// What `feroxd admin` does.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum AdminAction {
+    /// Turn the account admin back on (`admin_enabled` in the configuration file), after it was turned off
+    Enable,
+    /// Make a one-time link that lets whoever opens it choose a new administrator password (and, with
+    /// --reset-totp, forget the one-time code). The account must be turned on first
+    Link {
+        /// How long the link works, in minutes (15 by default, a week at most)
+        #[arg(long, default_value_t = crate::links::DEFAULT_MINUTES)]
+        minutes: u32,
+        /// The address of the interface as it is reached (https://nas.example.org); by default this machine's name
+        #[arg(long)]
+        base: Option<String>,
+        /// Also forget the one-time code of the account
+        #[arg(long)]
+        reset_totp: bool,
+    },
+}
+
+fn admin_enable(cli: &Cli) -> ExitCode {
+    if let Err(e) = config::store_admin_enabled(&cli.config) {
+        return fail(&describe(&e));
+    }
+    tell_service_of(cli);
+    print_applied(
+        cli,
+        "the account admin is turned on",
+        None,
+        serde_json::json!({}),
+    );
+    ExitCode::SUCCESS
+}
+
+/// Where the interface is reached, as best the machine knows: its name, and the port of HTTPS or of plain HTTP.
+fn default_base(config: &Config, config_path: &Path) -> String {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "localhost".to_owned());
+    let https = config.cert_files(config_path).is_some();
+    let addr = if https {
+        config.https_addr().ok()
+    } else {
+        config.bind_addr().ok()
+    };
+    let port = addr.map_or(80, |a| a.port());
+    let scheme = if https { "https" } else { "http" };
+    if (https && port == 443) || (!https && port == 80) {
+        format!("{scheme}://{name}")
+    } else {
+        format!("{scheme}://{name}:{port}")
+    }
+}
+
+fn admin_link(cli: &Cli, minutes: u32, base: Option<&str>, reset_totp: bool) -> ExitCode {
+    let config = match Config::load(&cli.config) {
+        Ok(c) => c,
+        Err(e) => return fail(&describe(&e)),
+    };
+    if !config.admin_enabled {
+        return fail(&format!(
+            "the account admin is turned off: run `feroxd --config {} admin enable` first",
+            cli.config.display()
+        ));
+    }
+    let base = match crate::api::check_link_base(
+        &base.map_or_else(|| default_base(&config, &cli.config), str::to_owned),
+    ) {
+        Ok(b) => b,
+        Err(e) => return fail(&e),
+    };
+    let links = crate::links::Links::in_dir(&config.state_dir);
+    match links.create(ADMIN, minutes, reset_totp, auth::unix_now()) {
+        Ok((token, expires)) => {
+            if let Some(j) = journal_of(cli) {
+                j.warn(
+                    "accounts",
+                    &format!(
+                        "a one-time link for admin was made on the machine ({minutes} minutes)"
+                    ),
+                );
+            }
+            let url = crate::api::link_url(&base, &token);
+            if cli.json {
+                print_json(&serde_json::json!({ "url": url, "expires": expires }));
+            } else {
+                println!("{url}");
+                eprintln!("It works once, for {minutes} minutes.");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&e),
+    }
+}
+
 fn set_password(config_path: &Path) -> ExitCode {
     // The file must be understood before it is modified.
     let policy = match Config::load(config_path) {
@@ -2485,9 +2701,12 @@ fn config_show(cli: &Cli) -> ExitCode {
             "password": config.password_state(),
             "cert": path(&config.cert),
             "cert_key": path(&config.cert_key),
+            "session": config.session.as_str(),
             "session_hours": config.session_hours,
             "password_min_length": config.password_min_length,
             "password_max_length": config.password_max_length,
+            "password_level": config.password_level.as_str(),
+            "require_totp": config.require_totp,
             "login_failures_per_address": config.login_failures_per_address,
             "login_failures_total": config.login_failures_total,
             "log_dir": config.log_dir.display().to_string(),
@@ -2517,9 +2736,12 @@ fn config_show(cli: &Cli) -> ExitCode {
         if let (Some(cert), Some(key)) = (&config.cert, &config.cert_key) {
             println!("cert = {}\ncert_key = {}", cert.display(), key.display());
         }
+        println!("session = {}", config.session.as_str());
         println!("session_hours = {}", config.session_hours);
         println!("password_min_length = {}", config.password_min_length);
         println!("password_max_length = {}", config.password_max_length);
+        println!("password_level = {}", config.password_level.as_str());
+        println!("require_totp = {}", config.require_totp);
         println!(
             "login_failures_per_address = {}",
             config.login_failures_per_address
@@ -2964,6 +3186,9 @@ mod tests {
                 samba: Some(true),
                 web_login: false,
                 permissions: vec![],
+                password_level: None,
+                totp: None,
+                totp_enabled: false,
             },
             UserInfo {
                 name: "paul".to_owned(),
@@ -2972,6 +3197,9 @@ mod tests {
                 samba: Some(false),
                 web_login: true,
                 permissions: vec!["shares.view".to_owned()],
+                password_level: None,
+                totp: None,
+                totp_enabled: false,
             },
             UserInfo {
                 name: "zoe".to_owned(),
@@ -2980,6 +3208,9 @@ mod tests {
                 samba: None,
                 web_login: false,
                 permissions: vec![],
+                password_level: None,
+                totp: None,
+                totp_enabled: false,
             },
         ];
         let text = format_users(&users);

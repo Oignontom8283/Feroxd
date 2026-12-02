@@ -66,6 +66,12 @@ pub struct UserInfo {
     pub web_login: bool,
     /// What the user may do in the interface.
     pub permissions: Vec<String>,
+    /// What this account asks of its password, beside the global level.
+    pub password_level: Option<crate::auth::LevelRule>,
+    /// What this account is asked about the one-time code.
+    pub totp: Option<crate::webusers::TotpRule>,
+    /// The account has set up an authenticator.
+    pub totp_enabled: bool,
 }
 
 /// A group created by Feroxd.
@@ -96,9 +102,20 @@ pub struct OtherInfo {
     pub permissions: Vec<String>,
 }
 
+/// What is asked of every account, from the configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct GlobalRules {
+    /// How strong a password must be.
+    pub password_level: crate::auth::PasswordLevel,
+    /// Every account must use a one-time code (unless exempt).
+    pub totp: bool,
+}
+
 /// Users and groups.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Overview {
+    /// What is asked of every account (the interface shows it beside what each account asks for itself).
+    pub global: GlobalRules,
     /// The users.
     pub users: Vec<UserInfo>,
     /// The other accounts of the machine that people use.
@@ -362,6 +379,8 @@ pub struct Accounts<'a> {
     passwd: PathBuf,
     group: PathBuf,
     policy: crate::auth::PasswordPolicy,
+    /// Every account must use a one-time code.
+    require_totp: bool,
     shares: Option<&'a crate::shares::ShareFile>,
 }
 
@@ -382,6 +401,7 @@ impl<'a> Accounts<'a> {
             passwd,
             group,
             policy: crate::auth::PasswordPolicy::default(),
+            require_totp: false,
             shares: None,
         }
     }
@@ -397,6 +417,13 @@ impl<'a> Accounts<'a> {
     #[must_use]
     pub fn with_policy(mut self, policy: crate::auth::PasswordPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Tells whether every account must use a one-time code.
+    #[must_use]
+    pub fn with_require_totp(mut self, on: bool) -> Self {
+        self.require_totp = on;
         self
     }
 
@@ -474,6 +501,9 @@ impl<'a> Accounts<'a> {
                 permissions: login_of(&u.name)
                     .map(|r| r.permissions.clone())
                     .unwrap_or_default(),
+                password_level: login_of(&u.name).and_then(|r| r.password_level),
+                totp: login_of(&u.name).and_then(|r| r.totp),
+                totp_enabled: login_of(&u.name).is_some_and(|r| r.has_totp()),
             })
             .collect();
         users.sort_by(|a, b| a.name.cmp(&b.name));
@@ -503,6 +533,10 @@ impl<'a> Accounts<'a> {
             .collect();
         others.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Overview {
+            global: GlobalRules {
+                password_level: self.policy.level,
+                totp: self.require_totp,
+            },
             users,
             others,
             groups,
@@ -771,6 +805,67 @@ impl<'a> Accounts<'a> {
             .map_err(|e| AccountError::new(ErrorKind::Failed, e))
     }
 
+    /// The password policy of an account: the global one, as the account's own requirement changes it.
+    fn policy_of(&self, name: &str) -> crate::auth::PasswordPolicy {
+        let rule = self
+            .web
+            .get(name)
+            .ok()
+            .flatten()
+            .and_then(|r| r.password_level);
+        self.policy.for_account(rule)
+    }
+
+    /// Sets what an account is asked beside its permissions: the level of its password and the one-time code. Only
+    /// the administrator changes their own.
+    ///
+    /// # Errors
+    /// If the user has no login for the interface, an exemption is asked where there is nothing to be exempt from,
+    /// or the file cannot be written.
+    pub fn set_requirements(
+        &self,
+        actor: &str,
+        target: &str,
+        rule: Option<crate::auth::LevelRule>,
+        totp: Option<crate::webusers::TotpRule>,
+    ) -> Result<(), AccountError> {
+        if totp == Some(crate::webusers::TotpRule::Exempt) && !self.require_totp {
+            return Err(AccountError::new(
+                ErrorKind::Invalid,
+                "there is nothing to be exempt from: the one-time code is not required of everybody",
+            ));
+        }
+        self.set_password_rule(actor, target, rule)?;
+        self.web
+            .set_totp_rule(target, totp)
+            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+    }
+
+    fn set_password_rule(
+        &self,
+        actor: &str,
+        target: &str,
+        rule: Option<crate::auth::LevelRule>,
+    ) -> Result<(), AccountError> {
+        if actor == target && actor != ADMIN {
+            return Err(AccountError::new(
+                ErrorKind::Forbidden,
+                "you cannot change what is asked of your own password",
+            ));
+        }
+        if rule == Some(crate::auth::LevelRule::Exempt)
+            && self.policy.level == crate::auth::PasswordLevel::Weak
+        {
+            return Err(AccountError::new(
+                ErrorKind::Invalid,
+                "there is nothing to be exempt from: the global level of passwords is weak",
+            ));
+        }
+        self.web
+            .set_password_rule(target, rule)
+            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+    }
+
     /// Sets what a user may do in the interface. Nobody can give or take away a permission they do not have
     /// themselves (the ones that stay as they are do not matter), and only the administrator can change their own.
     ///
@@ -856,7 +951,7 @@ impl<'a> Accounts<'a> {
         password: &str,
         confirmed: bool,
     ) -> Result<(), AccountError> {
-        self.policy
+        self.policy_of(name)
             .check(password)
             .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
         let _lock = CHANGE_LOCK
@@ -914,7 +1009,7 @@ impl<'a> Accounts<'a> {
         password: &str,
         confirmed: bool,
     ) -> Result<(), AccountError> {
-        self.policy
+        self.policy_of(name)
             .check(password)
             .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
         let _lock = CHANGE_LOCK

@@ -123,8 +123,22 @@ pub fn run(config_path: &Path) -> ExitCode {
     let mut state = state;
     if let Some(inner) = Arc::get_mut(&mut state) {
         inner.updates = config.updates.clone();
+        inner.sessions = match config.session {
+            crate::config::SessionMode::Hours => crate::auth::Sessions::new(Duration::from_secs(
+                u64::from(config.session_hours) * 3600,
+            ))
+            .with_store(config.state_dir.join("sessions")),
+            crate::config::SessionMode::Never => {
+                crate::auth::Sessions::unlimited().with_store(config.state_dir.join("sessions"))
+            }
+            // nothing is remembered: the browser forgets the cookie, and a day is the most a session lives
+            crate::config::SessionMode::Browser => {
+                crate::auth::Sessions::new(Duration::from_secs(24 * 3600)).until_browser_closes()
+            }
+        };
         inner.state_dir = config.state_dir.clone();
         inner.set_policy(config.password_policy());
+        inner.set_require_totp(config.require_totp);
         inner.set_admin_enabled(config.admin_enabled);
         inner.limiter = crate::auth::LoginLimiter::new(
             config.login_failures_per_address,
@@ -234,7 +248,11 @@ pub fn run(config_path: &Path) -> ExitCode {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 let shared = fan_watch.clone();
                 let told = tokio::task::spawn_blocking(move || {
-                    let told = crate::fans::watch(shared.source.as_ref(), shared.runner.as_ref(), &mut was_down);
+                    let told = crate::fans::watch(
+                        shared.source.as_ref(),
+                        shared.runner.as_ref(),
+                        &mut was_down,
+                    );
                     (told, was_down)
                 })
                 .await;
@@ -371,9 +389,10 @@ async fn serve_webdav_ports(
             let keep = wanted.get(port) == Some(name) && !task.is_finished();
             if !keep {
                 task.abort();
-                state
-                    .journal
-                    .info("web", &format!("WebDAV of {name} no longer served on port {port}"));
+                state.journal.info(
+                    "web",
+                    &format!("WebDAV of {name} no longer served on port {port}"),
+                );
             }
             keep
         });
@@ -409,7 +428,9 @@ async fn serve_webdav_ports(
                 match crate::tls::server_config(crate::tls::slot()) {
                     Ok(c) => Some(Arc::new(c)),
                     Err(e) => {
-                        state.journal.error("web", &format!("WebDAV of {name}: {e}"));
+                        state
+                            .journal
+                            .error("web", &format!("WebDAV of {name}: {e}"));
                         refused.insert((port, name));
                         continue;
                     }

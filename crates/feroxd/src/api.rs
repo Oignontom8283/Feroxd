@@ -45,6 +45,8 @@ pub struct AppState {
     pub limiter: LoginLimiter,
     /// How many characters a password has (it can change on reload).
     policy: RwLock<auth::PasswordPolicy>,
+    /// Every account must use a one-time code at login (it can change on reload).
+    require_totp: RwLock<bool>,
     /// How logins are checked (the password can be changed while running).
     credentials: RwLock<Credentials>,
     /// The account `admin` of the configuration file can log in.
@@ -100,6 +102,7 @@ impl AppState {
             Ok(c) => {
                 self.set_admin_enabled(config.admin_enabled);
                 self.set_policy(config.password_policy());
+                self.set_require_totp(config.require_totp);
                 if !config.admin_enabled {
                     self.sessions.revoke_user(ADMIN);
                 }
@@ -174,6 +177,18 @@ impl AppState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The policy of one account: the global one, as what the account asks of its password changes it.
+    #[must_use]
+    pub fn policy_for(&self, user: &str) -> auth::PasswordPolicy {
+        let rule = self
+            .webusers
+            .get(user)
+            .ok()
+            .flatten()
+            .and_then(|r| r.password_level);
+        self.policy().for_account(rule)
+    }
+
     /// Sets the length of passwords.
     pub fn set_policy(&self, policy: auth::PasswordPolicy) {
         *self
@@ -189,6 +204,63 @@ impl AppState {
             .admin_enabled
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Replaces how the administrator logs in (the password was changed).
+    pub fn set_credentials(&self, credentials: Credentials) {
+        *self
+            .credentials
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = credentials;
+    }
+
+    /// Asks every account for a one-time code, or not.
+    pub fn set_require_totp(&self, on: bool) {
+        *self
+            .require_totp
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = on;
+    }
+
+    /// Is the one-time code required of everybody?
+    #[must_use]
+    pub fn totp_global(&self) -> bool {
+        *self
+            .require_totp
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Does this account have to use a one-time code? What the account is asked, else what everybody is.
+    #[must_use]
+    pub fn totp_required_for(&self, user: &str) -> bool {
+        let global = *self
+            .require_totp
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.webusers.get(user).ok().flatten().and_then(|r| r.totp) {
+            Some(crate::webusers::TotpRule::Required) => user != ADMIN || global,
+            Some(crate::webusers::TotpRule::Exempt) => false,
+            None => global,
+        }
+    }
+
+    /// Has the account set up its authenticator?
+    #[must_use]
+    pub fn totp_enabled_for(&self, user: &str) -> bool {
+        self.webusers
+            .get(user)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.has_totp())
+    }
+
+    /// Must this account set up its authenticator before doing anything else?
+    #[must_use]
+    pub fn must_enroll(&self, user: &str) -> bool {
+        self.credentials() != Credentials::Open
+            && self.totp_required_for(user)
+            && !self.totp_enabled_for(user)
     }
 
     /// Lets the account `admin` log in or not (from the configuration file).
@@ -236,6 +308,7 @@ impl AppState {
                 Duration::from_secs(60),
             ),
             policy: RwLock::new(auth::PasswordPolicy::default()),
+            require_totp: RwLock::new(false),
             credentials: RwLock::new(credentials),
             admin_enabled: RwLock::new(true),
             settings,
@@ -312,6 +385,7 @@ pub fn router(state: Shared) -> Router {
         auth::PasswordPolicy {
             min: 1,
             max: u16::MAX,
+            ..auth::PasswordPolicy::default()
         }
         .request_bytes(),
     )
@@ -468,6 +542,10 @@ pub fn router(state: Shared) -> Router {
             put(user_permissions).layer(DefaultBodyLimit::max(limit)),
         )
         .route(
+            "/api/users/{name}/requirements",
+            put(user_requirements).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/users/{name}/password",
             post(user_password).layer(DefaultBodyLimit::max(limit)),
         )
@@ -478,6 +556,8 @@ pub fn router(state: Shared) -> Router {
             put(member_add).delete(member_remove),
         )
         .merge(files::routes())
+        .merge(signin::routes())
+        .merge(recovery::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
         .layer(axum::middleware::from_fn(same_site_only))
@@ -818,6 +898,15 @@ impl FromRequestParts<Shared> for Authed {
                 state.sessions.revoke(&token);
                 Err(ApiError::unauthorized())
             }
+            // asked for a one-time code and has none yet: only setting it up (and leaving) is possible
+            Some(user)
+                if state.must_enroll(&user) && !signin::open_to_enrolling(parts.uri.path()) =>
+            {
+                Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "set up the one-time code of your account first",
+                ))
+            }
             Some(user) => Ok(Self { token, user }),
             None => Err(ApiError::unauthorized()),
         }
@@ -847,6 +936,9 @@ struct LoginBody {
     username: String,
     #[serde(default)]
     password: String,
+    /// The one-time code, for an account that has set one up.
+    #[serde(default)]
+    code: String,
 }
 
 /// A hash to check against when the user does not exist, so that answering takes the same time either way.
@@ -910,6 +1002,14 @@ async fn login(
         tokio::time::sleep(Duration::from_millis(300)).await;
         return Err(ApiError::unauthorized());
     }
+    // the second step: the code of an authenticator, for the accounts that have one
+    match signin::second_step(&state, &username, &body.code, ip).await {
+        signin::Step::Pass => {}
+        signin::Step::NeedCode => {
+            return Ok(Json(serde_json::json!({ "ok": false, "totp": true })).into_response());
+        }
+        signin::Step::Wrong => return Err(ApiError::unauthorized()),
+    }
     state.limiter.success(ip);
     // the administrator opens the shares with the same password: its account is made the first time it comes in
     if let Some(password) = for_shares.filter(|_| state.runner.is_real()) {
@@ -917,7 +1017,10 @@ async fn login(
         let journal = state.journal.clone();
         tokio::task::spawn_blocking(move || {
             if let Err(e) = crate::accounts::sync_admin_account(runner.as_ref(), &password, true) {
-                journal.warn("login", &format!("the account of the administrator for the shares: {e}"));
+                journal.warn(
+                    "login",
+                    &format!("the account of the administrator for the shares: {e}"),
+                );
             }
         });
     }
@@ -928,10 +1031,11 @@ async fn login(
     state
         .journal
         .info("login", &format!("{username} logged in"));
-    let cookie = format!(
-        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-        state.sessions.ttl().as_secs()
-    );
+    let lifetime = state
+        .sessions
+        .cookie_max_age()
+        .map_or_else(String::new, |s| format!("; Max-Age={s}"));
+    let cookie = format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{lifetime}");
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -963,6 +1067,8 @@ struct Me {
     password_max_length: u16,
     /// An account of the shares created by Feroxd: it can have SSH keys for SFTP.
     sftp: bool,
+    /// The one-time code is required of this account and not set up yet: nothing else can be done before.
+    must_enroll: bool,
 }
 
 /// Who is logged in, and what they may do. The interface shows only what they can use.
@@ -971,6 +1077,7 @@ async fn me(State(state): State<Shared>, who: Authed) -> Json<Me> {
         permissions: who.permissions(&state),
         admin: who.user == ADMIN,
         sftp: who.user != ADMIN && sftp_account(&state, &who.user).is_ok(),
+        must_enroll: state.must_enroll(&who.user),
         password_min_length: state.policy().min,
         password_max_length: state.policy().max,
         hostname: state
@@ -1121,7 +1228,13 @@ async fn metrics(State(state): State<Shared>, who: Authed) -> Result<Json<Metric
     let sensors = feroxd_sys::sensors::read_sensors(state.source.as_ref());
     let regulation = {
         let state = state.clone();
-        blocking(move || Ok(crate::fans::regulation(state.source.as_ref(), state.runner.as_ref()))).await?
+        blocking(move || {
+            Ok(crate::fans::regulation(
+                state.source.as_ref(),
+                state.runner.as_ref(),
+            ))
+        })
+        .await?
     };
     let mut temperatures = sensors.temperatures;
     // the temperature the regulator goes by is the one of the board
@@ -1435,9 +1548,10 @@ async fn restart_service(
                 "feroxd",
                 &format!("systemctl restart failed: {}", out.explanation()),
             ),
-            Err(e) => shared
-                .journal
-                .error("feroxd", &format!("systemctl: {e} (is Feroxd run by systemd?)")),
+            Err(e) => shared.journal.error(
+                "feroxd",
+                &format!("systemctl: {e} (is Feroxd run by systemd?)"),
+            ),
         }
     });
     Ok(Json(Changed {
@@ -1773,7 +1887,7 @@ async fn change_own_password(
     }
     blocking(move || {
         state
-            .policy()
+            .policy_for(&who.user)
             .check(&body.password)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
         let current_hash = if who.user == ADMIN {
@@ -1832,6 +1946,7 @@ async fn change_own_password(
                 state.account_files.1.clone(),
             )
             .with_policy(state.policy())
+            .with_require_totp(state.totp_global())
             .with_shares(&state.shares);
             accounts
                 .change_own_password(&who.user, &body.password, false)
@@ -1860,6 +1975,32 @@ async fn change_own_password(
 #[serde(deny_unknown_fields)]
 struct PermissionsBody {
     permissions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequirementsBody {
+    /// What the account asks of its password: `null` nothing more, or `medium`, `high`, `exempt`.
+    password_level: Option<auth::LevelRule>,
+    /// What the account is asked about the one-time code: `null` what everybody is, `required` or `exempt`.
+    #[serde(default)]
+    totp: Option<crate::webusers::TotpRule>,
+}
+
+/// What an account is asked beside its permissions (the level of its password).
+async fn user_requirements(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<RequirementsBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
+    let actor = who.user.clone();
+    let done = format!("what is asked of {name} changed");
+    account_change(state, done, move |a| {
+        a.set_requirements(&actor, &name, body.password_level, body.totp)
+    })
+    .await
 }
 
 async fn user_permissions(
@@ -2870,6 +3011,7 @@ async fn account_change(
             state.account_files.1.clone(),
         )
         .with_policy(state.policy())
+        .with_require_totp(state.totp_global())
         .with_shares(&state.shares);
         change(&accounts).map_err(|e| {
             state
@@ -3071,6 +3213,8 @@ async fn accounts_overview(
             state.account_files.0.clone(),
             state.account_files.1.clone(),
         )
+        .with_policy(state.policy())
+        .with_require_totp(state.totp_global())
         .overview()
         .map(|mut overview| {
             // only who may see the users sees what they are allowed to do
@@ -3243,6 +3387,9 @@ async fn member_remove(
 }
 
 pub(crate) mod files;
+mod recovery;
+pub use recovery::{check_base as check_link_base, url_of as link_url};
+mod signin;
 
 #[cfg(test)]
 mod tests;

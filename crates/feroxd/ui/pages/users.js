@@ -61,6 +61,81 @@ function permissionsDialog(target, reload) {
   });
 }
 
+/** What this account is asked beside its permissions (not a permission): the level of its password. */
+function requirementsDialog(target, global, reload) {
+  const level = h(
+    "select",
+    { id: "req-level" },
+    h("option", { value: "" }, t("req.follow_global", { level: t(`level.${global.password_level}`) })),
+    h("option", { value: "medium" }, t("level.medium")),
+    h("option", { value: "high" }, t("level.high")),
+    h("option", { value: "exempt", disabled: global.password_level === "weak" }, t("req.exempt")),
+  );
+  level.value = target.password_level && target.password_level !== "weak" ? target.password_level : "";
+  // the one-time code: required of this account whatever the global setting, or exempt (only where it is global)
+  const totp = h(
+    "select",
+    { id: "req-totp" },
+    h("option", { value: "" }, t(global.totp ? "req.totp_global_on" : "req.totp_global_off")),
+    h("option", { value: "required" }, t("req.totp_required")),
+    h("option", { value: "exempt", disabled: !global.totp }, t("req.totp_exempt")),
+  );
+  totp.value = target.totp || "";
+  openDialog({
+    title: t("req.title", { name: target.name }),
+    body: h("div", {}, field("req-level", t("req.password_level"), level), field("req-totp", t("req.totp"), totp)),
+    actions: [
+      {
+        label: t("users.save"),
+        kind: "primary",
+        run: async () => {
+          await api.setUserRequirements(target.name, { password_level: level.value || null, totp: totp.value || null });
+          toast(t("req.saved", { name: target.name }));
+          reload();
+        },
+      },
+    ],
+  });
+}
+
+/** A one-time link to choose a new password: how long it works, the address it is built on, then the link and its QR code. */
+function linkDialog(target) {
+  const minutes = h("input", { id: "link-min", type: "number", min: "1", max: "10080", step: "1", value: "15", class: "num-input" });
+  const base = h("input", { id: "link-base", type: "text", value: location.origin, autocomplete: "off", spellcheck: "false" });
+  const totp = checkbox("link-totp", t("link.reset_totp"), false);
+  const error = h("p", { class: "win-error", role: "alert" });
+  error.hidden = true;
+  const make = button(t("link.make"), { kind: "primary" });
+  const body = h("div", {}, field("link-min", t("link.minutes"), minutes), field("link-base", t("link.base"), base), totp.row, error, h("p", {}, make));
+  make.addEventListener("click", async () => {
+    error.hidden = true;
+    make.disabled = true;
+    try {
+      const made = await api.makeLink(target.name, { minutes: Number(minutes.value), base: base.value.trim(), reset_totp: totp.input.checked });
+      const url = h("input", { id: "link-url", type: "text", readonly: true, value: made.url, class: "link-url" });
+      url.addEventListener("focus", () => url.select());
+      const qr = h("img", { class: "qr", alt: t("link.qr"), src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(made.qr)}` });
+      const until = new Date(made.expires * 1000).toLocaleTimeString();
+      const copy = button(t("totp.copy"), {
+        onClick: async () => {
+          try {
+            await navigator.clipboard.writeText(made.url);
+            toast(t("totp.copied"));
+          } catch {
+            url.select();
+          }
+        },
+      });
+      body.replaceChildren(field("link-url", t("link.url"), url), qr, h("p", { class: "muted small" }, t("link.until", { time: until })), h("p", {}, copy));
+    } catch (e) {
+      error.textContent = e.message;
+      error.hidden = false;
+      make.disabled = false;
+    }
+  });
+  openDialog({ title: t("link.title", { name: target.name }), body, actions: [] });
+}
+
 function confirmRow(cautious, id) {
   return cautious ? checkbox(id, t("shares.f.confirm"), false) : null;
 }
@@ -275,6 +350,8 @@ export function render(data, { reload }) {
         onClick: () => (isAdmin ? removeAdminDialog(data.configFile, reload) : removeUserDialog(user, cautious, reload)),
       }),
       button(t("users.permissions_button"), { iconName: "lock", disabled: !(canChange && user && user.web_login), onClick: () => permissionsDialog(user, reload) }),
+      button(t("req.button"), { iconName: "lock", disabled: !(canChange && user && user.web_login), onClick: () => requirementsDialog(user, accounts.global, reload) }),
+      button(t("link.button"), { iconName: "gear", disabled: !(isAdmin ? can("*") : canChange && user && user.web_login), onClick: () => linkDialog(picked) }),
       button(t("app.reload"), { iconName: "refresh", onClick: reload }),
     ),
   );
@@ -305,6 +382,8 @@ export function render(data, { reload }) {
             : [
                 { label: t("users.password"), iconName: "gear", disabled: !canChange, reason: t("app.not_allowed"), onClick: () => passwordDialog(u, cautious, reload) },
                 { label: t("users.permissions_button"), iconName: "lock", disabled: !(canChange && u.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => permissionsDialog(u, reload) },
+                { label: t("req.button"), iconName: "lock", disabled: !(canChange && u.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => requirementsDialog(u, accounts.global, reload) },
+                { label: t("link.button"), iconName: "gear", disabled: !(canChange && u.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => linkDialog(u) },
                 { label: t("keys.edit"), iconName: "lock", onClick: () => keysDialog(u, canChange) },
                 { separator: true },
                 { label: t("users.remove"), iconName: "trash", danger: true, disabled: !canChange, reason: t("app.not_allowed"), onClick: () => removeUserDialog(u, cautious, reload) },

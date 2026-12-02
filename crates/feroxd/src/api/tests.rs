@@ -719,7 +719,8 @@ async fn the_settings_are_shown_without_any_password() {
     drop(raw_headers);
     assert_eq!(body["settings"]["bind"], "0.0.0.0:8080");
     assert_eq!(body["settings"]["auth"], "password");
-    assert_eq!(body["settings"]["session_hours"], 12);
+    assert_eq!(body["settings"]["session_hours"], 8760);
+    assert_eq!(body["settings"]["session"], "hours");
     assert!(body["version"].is_string());
     assert!(
         !body.to_string().contains("argon2"),
@@ -2122,7 +2123,11 @@ async fn a_failed_login_is_logged_for_fail2ban_and_punishes_only_its_address() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_length_of_passwords_follows_the_configuration_and_the_forms_know_it() {
-    let (app, state, _dir) = accounts_app_with_policy(auth::PasswordPolicy { min: 3, max: 6 });
+    let (app, state, _dir) = accounts_app_with_policy(auth::PasswordPolicy {
+        min: 3,
+        max: 6,
+        ..auth::PasswordPolicy::default()
+    });
     let _ = state;
     let admin = logged_in(&app).await;
     let (_, _, me) = send(&app, get("/api/me", Some(&admin))).await;
@@ -2936,13 +2941,24 @@ async fn a_share_with_its_own_webdav_port_is_the_root_of_that_port_only() {
             .unwrap()
     };
     // on the interface, nothing is served under /dav/ (the only share has a port of its own)
-    let r = app.clone().oneshot(dav("PROPFIND", "/dav/", "")).await.unwrap();
+    let r = app
+        .clone()
+        .oneshot(dav("PROPFIND", "/dav/", ""))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     // on its port, it is the root
     let own = crate::api::webdav_router(state.clone(), "Music".to_owned());
-    let put = own.clone().oneshot(dav("PUT", "/song.txt", "la")).await.unwrap();
+    let put = own
+        .clone()
+        .oneshot(dav("PUT", "/song.txt", "la"))
+        .await
+        .unwrap();
     assert_eq!(put.status(), StatusCode::CREATED);
-    assert_eq!(std::fs::read_to_string(folder.join("song.txt")).unwrap(), "la");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("song.txt")).unwrap(),
+        "la"
+    );
     let r = own.clone().oneshot(dav("PROPFIND", "/", "")).await.unwrap();
     assert_eq!(r.status().as_u16(), 207);
     let listing =
@@ -2952,7 +2968,8 @@ async fn a_share_with_its_own_webdav_port_is_the_root_of_that_port_only() {
     // a browser (a plain GET on the folder) gets a list, not "405"
     let r = own.clone().oneshot(dav("GET", "/", "")).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let page = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let page =
+        String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(page.contains("song.txt"), "{page}");
     // another share's port shows nothing of this one
     let other = crate::api::webdav_router(state, "Other".to_owned());
@@ -2967,7 +2984,396 @@ async fn restarting_feroxd_needs_a_login_and_the_settings_permission() {
     assert_eq!(send(&app, anonymous).await.0, StatusCode::UNAUTHORIZED);
     let admin = logged_in(&app).await;
     assert_eq!(
-        send(&app, post_json("/api/restart", &admin, serde_json::json!({}))).await.0,
+        send(
+            &app,
+            post_json("/api/restart", &admin, serde_json::json!({}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn passwords_reach_the_global_level_and_an_account_can_ask_for_more_or_be_exempt() {
+    let (app, _state, _dir) = accounts_app_with_policy(auth::PasswordPolicy {
+        level: auth::PasswordLevel::Medium,
+        ..auth::PasswordPolicy::default()
+    });
+    let admin = logged_in(&app).await;
+    // too weak for the level: the answer says what is missing
+    let weak = serde_json::json!({ "name": "anna", "password": "abcdefgh" });
+    let (status, _, body) = send(&app, post_json("/api/users", &admin, weak)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("letter and a digit"), "{body}");
+    let good = serde_json::json!({ "name": "anna", "password": "abcdefg1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, good)).await.0,
+        StatusCode::OK
+    );
+    let reset = |pw: &str| {
+        post_json(
+            "/api/users/anna/password",
+            &admin,
+            serde_json::json!({ "password": pw }),
+        )
+    };
+    assert_eq!(send(&app, reset("abc12")).await.0, StatusCode::BAD_REQUEST);
+    // exempt: only the length counts for this account
+    let rule = |v: Value| {
+        request(
+            "PUT",
+            "/api/users/anna/requirements",
+            Some(&admin),
+            Some(serde_json::json!({ "password_level": v })),
+        )
+    };
+    assert_eq!(
+        send(&app, rule(serde_json::json!("exempt"))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(send(&app, reset("abc12")).await.0, StatusCode::OK);
+    // asking for high, the account needs more than the global level
+    assert_eq!(
+        send(&app, rule(serde_json::json!("high"))).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&app, reset("abcdefg1")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(send(&app, reset("Abcdefghij1!")).await.0, StatusCode::OK);
+    // nothing more asked
+    assert_eq!(send(&app, rule(Value::Null)).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nobody_is_exempt_from_a_level_that_is_weak() {
+    let (app, _state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    let exempt = request(
+        "PUT",
+        "/api/users/anna/requirements",
+        Some(&admin),
+        Some(serde_json::json!({ "password_level": "exempt" })),
+    );
+    assert_eq!(send(&app, exempt).await.0, StatusCode::BAD_REQUEST);
+}
+
+fn login_with_code(user: &str, password: &str, code: &str) -> Request<Body> {
+    request(
+        "POST",
+        "/api/login",
+        None,
+        Some(serde_json::json!({ "username": user, "password": password, "code": code })),
+    )
+}
+
+/// Sets up an authenticator for a logged-in account; gives the secret and the recovery codes.
+async fn enroll(app: &Router, cookie: &str) -> (String, Vec<String>) {
+    let (status, _, begun) = send(
+        app,
+        post_json("/api/me/totp/begin", cookie, serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{begun}");
+    let secret = begun["secret"].as_str().unwrap().to_owned();
+    assert!(
+        begun["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("otpauth://totp/Feroxd:")
+    );
+    assert!(begun["qr"].as_str().unwrap().starts_with("<svg"));
+    let code = crate::totp::code_now(&secret, crate::auth::unix_now());
+    let (status, _, done) = send(
+        app,
+        post_json(
+            "/api/me/totp/confirm",
+            cookie,
+            serde_json::json!({ "code": code }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let recovery = done["recovery"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_owned())
+        .collect();
+    (secret, recovery)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_account_with_a_one_time_code_must_give_it_and_cannot_use_it_twice() {
+    let (app, _state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    // a wrong code does not turn it on
+    let wrong = post_json("/api/me/totp/begin", &anna, serde_json::json!({}));
+    assert_eq!(send(&app, wrong).await.0, StatusCode::OK);
+    let bad = post_json(
+        "/api/me/totp/confirm",
+        &anna,
+        serde_json::json!({ "code": "000000" }),
+    );
+    assert_eq!(send(&app, bad).await.0, StatusCode::BAD_REQUEST);
+    let (secret, recovery) = enroll(&app, &anna).await;
+    assert_eq!(recovery.len(), 8);
+    // without the code: asked for it, no session
+    let (status, headers, body) = send(&app, login_as("anna", "anna password 1")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["totp"], true);
+    assert!(
+        headers.get("set-cookie").is_none(),
+        "no session before the code"
+    );
+    // with the right code of the next step (the one of the confirmation is used)
+    let now = crate::auth::unix_now();
+    let next = crate::totp::code_now(&secret, now + 30);
+    let (status, headers, _) = send(&app, login_with_code("anna", "anna password 1", &next)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get("set-cookie").is_some());
+    // the same code cannot be used again
+    let (status, _, _) = send(&app, login_with_code("anna", "anna password 1", &next)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // a wrong password with a right code gets nothing
+    let (status, _, _) = send(
+        &app,
+        login_with_code(
+            "anna",
+            "wrong password",
+            &crate::totp::code_now(&secret, now + 60),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // a recovery code opens the account once
+    let (status, _, _) = send(
+        &app,
+        login_with_code("anna", "anna password 1", &recovery[0]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(
+        &app,
+        login_with_code("anna", "anna password 1", &recovery[0]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // turning it off needs the password
+    let off = |pw: &str| {
+        post_json(
+            "/api/me/totp/disable",
+            &anna,
+            serde_json::json!({ "password": pw }),
+        )
+    };
+    assert_eq!(send(&app, off("wrong")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(&app, off("anna password 1")).await.0, StatusCode::OK);
+    let (_, _, body) = send(&app, login_as("anna", "anna password 1")).await;
+    assert_eq!(body["ok"], true);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn where_the_code_is_required_nothing_works_until_it_is_set_up() {
+    let (app, state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    for name in ["anna", "bob"] {
+        let user = serde_json::json!({ "name": name, "password": format!("{name} password 1") });
+        assert_eq!(
+            send(&app, post_json("/api/users", &admin, user)).await.0,
+            StatusCode::OK
+        );
+    }
+    // the exemption exists only where it is required of everybody
+    let exempt = |name: &str| {
+        request(
+            "PUT",
+            &format!("/api/users/{name}/requirements"),
+            Some(&admin),
+            Some(serde_json::json!({ "password_level": null, "totp": "exempt" })),
+        )
+    };
+    assert_eq!(send(&app, exempt("bob")).await.0, StatusCode::BAD_REQUEST);
+    state.set_require_totp(true);
+    // the administrator is asked too: everything waits until they have set theirs up
+    let (_, _, me) = send(&app, get("/api/me", Some(&admin))).await;
+    assert_eq!(me["must_enroll"], true);
+    enroll(&app, &admin).await;
+    assert_eq!(send(&app, exempt("bob")).await.0, StatusCode::OK);
+    // anna logs in, but only the setting up is open to her
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    let (_, _, me) = send(&app, get("/api/me", Some(&anna))).await;
+    assert_eq!(me["must_enroll"], true);
+    let (status, _, body) = send(&app, get("/api/me/home", Some(&anna))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.to_string().contains("one-time code"), "{body}");
+    let (secret, _) = enroll(&app, &anna).await;
+    let (status, _, _) = send(&app, get("/api/me/home", Some(&anna))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, me) = send(&app, get("/api/me", Some(&anna))).await;
+    assert_eq!(me["must_enroll"], false);
+    // required, it cannot be turned off
+    let off = post_json(
+        "/api/me/totp/disable",
+        &anna,
+        serde_json::json!({ "password": "anna password 1" }),
+    );
+    assert_eq!(send(&app, off).await.0, StatusCode::CONFLICT);
+    // bob is exempt: no code, no obligation
+    let (_, _, body) = send(&app, login_as("bob", "bob password 1")).await;
+    assert_eq!(body["ok"], true);
+    // and the secret really is anna's
+    let ok = login_with_code(
+        "anna",
+        "anna password 1",
+        &crate::totp::code_now(&secret, crate::auth::unix_now() + 30),
+    );
+    assert_eq!(send(&app, ok).await.0, StatusCode::OK);
+}
+
+fn link_body(minutes: Option<u32>, reset_totp: bool) -> Value {
+    serde_json::json!({ "minutes": minutes, "base": "https://nas.example.org/", "reset_totp": reset_totp })
+}
+
+fn token_of(url: &str) -> String {
+    url.rsplit("/#/link/").next().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_one_time_link_lets_somebody_choose_a_new_password_once() {
+    let (app, state, _dir) = accounts_app_with_policy(auth::PasswordPolicy {
+        level: auth::PasswordLevel::Medium,
+        ..auth::PasswordPolicy::default()
+    });
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "annapass1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    let anna = cookie_of(&app, "anna", "annapass1").await;
+    enroll(&app, &anna).await;
+    // somebody who may not manage users cannot make a link; nor for somebody who does not exist
+    let nobody = post_json("/api/users/anna/link", &anna, link_body(None, false));
+    assert_eq!(send(&app, nobody).await.0, StatusCode::FORBIDDEN);
+    let ghost = post_json("/api/users/ghost/link", &admin, link_body(None, false));
+    assert_eq!(send(&app, ghost).await.0, StatusCode::NOT_FOUND);
+    // the address must be one that can be opened
+    let bad = serde_json::json!({ "base": "javascript:alert(1)" });
+    assert_eq!(
+        send(&app, post_json("/api/users/anna/link", &admin, bad))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    // a link for anna, that forgets her one-time code
+    let (status, _, made) = send(
+        &app,
+        post_json("/api/users/anna/link", &admin, link_body(Some(30), true)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let url = made["url"].as_str().unwrap();
+    assert!(url.starts_with("https://nas.example.org/#/link/"), "{url}");
+    assert!(made["qr"].as_str().unwrap().starts_with("<svg"));
+    let token = token_of(url);
+    // the page learns whose it is, without logging in
+    let (status, _, who) = send(&app, get(&format!("/api/link/{token}"), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(who["user"], "anna");
+    assert_eq!(who["password_level"], "medium");
+    // a password that is too weak is refused, and the link is not used up
+    let redeem = |pw: &str| {
+        request(
+            "POST",
+            "/api/link/redeem",
+            None,
+            Some(serde_json::json!({ "token": token, "password": pw })),
+        )
+    };
+    assert_eq!(
+        send(&app, redeem("abcdefgh")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(send(&app, redeem("newpass12")).await.0, StatusCode::OK);
+    // once only
+    assert_eq!(
+        send(&app, redeem("another12")).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&app, get(&format!("/api/link/{token}"), None)).await.0,
+        StatusCode::NOT_FOUND
+    );
+    // the new password works and the old one does not; the one-time code is forgotten; her old login ended
+    assert_eq!(
+        send(&app, login_as("anna", "annapass1")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _, body) = send(&app, login_as("anna", "newpass12")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true, "no code is asked any more: {body}");
+    assert_eq!(
+        send(&app, get("/api/me", Some(&anna))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    // a made-up token gets nothing
+    let (status, _, _) = send(&app, get("/api/link/not-a-token", None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let _ = state;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_link_for_the_administrator_needs_the_administrator_and_sets_the_password_of_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(&config, "auth = \"password\"\n").unwrap();
+    let mut state = state_with(reference_nas(), password());
+    {
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.config_path = config.clone();
+        inner.state_dir = dir.path().join("state");
+    }
+    let app = router(state);
+    let admin = logged_in(&app).await;
+    let (status, _, made) = send(
+        &app,
+        post_json("/api/users/admin/link", &admin, link_body(Some(5), false)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let token = token_of(made["url"].as_str().unwrap());
+    let redeem = request(
+        "POST",
+        "/api/link/redeem",
+        None,
+        Some(serde_json::json!({ "token": token, "password": "brand-new-admin" })),
+    );
+    assert_eq!(send(&app, redeem).await.0, StatusCode::OK);
+    assert!(
+        std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("hashed_password")
+    );
+    assert_eq!(
+        send(&app, login_as("admin", PASSWORD)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(&app, login_as("admin", "brand-new-admin")).await.0,
         StatusCode::OK
     );
 }

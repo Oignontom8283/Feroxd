@@ -3,13 +3,61 @@
 import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
-import { panel, properties, field, button, toast, pageBar } from "../components.js";
+import { panel, properties, field, button, toast, pageBar, openDialog } from "../components.js";
+import { totpSetup, recoveryCodes } from "../totp.js";
 import { passwordLimits, permissionCatalog } from "../perm.js";
 import { keysEditor } from "../sshkeys.js";
 
 export async function load() {
   const [me, health] = await Promise.all([api.me(), api.health()]);
-  return { me, health };
+  const totp = health.auth === "password" ? await api.totpStatus().catch(() => null) : null;
+  return { me, health, totp };
+}
+
+/** The one-time code of the account: set up, turned off, new recovery codes. */
+function totpPanel(status, reload) {
+  const askPassword = (title, label, run) => {
+    const password = h("input", { id: "totp-pw", type: "password", autocomplete: "current-password" });
+    openDialog({
+      title,
+      body: field("totp-pw", t("account.password.current"), password),
+      actions: [{ label, kind: "primary", run: () => run(password.value) }],
+    });
+  };
+  const setup = () => {
+    const holder = openDialog({ title: t("totp.title"), body: h("div", {}), actions: [] });
+    const body = holder.dialog.querySelector(".win-body");
+    body.replaceChildren(
+      totpSetup(() => {
+        holder.close();
+        reload();
+      }),
+    );
+  };
+  const off = () =>
+    askPassword(t("totp.off"), t("totp.off"), async (pw) => {
+      await api.totpDisable(pw);
+      toast(t("totp.turned_off"));
+      reload();
+    });
+  const again = () =>
+    askPassword(t("totp.new_recovery"), t("totp.new_recovery"), async (pw) => {
+      const answer = await api.totpRecovery(pw);
+      setTimeout(() => openDialog({ title: t("totp.recovery_title"), body: recoveryCodes(answer.recovery), actions: [] }), 0);
+      reload();
+    });
+  const state = status.enabled ? t("totp.state_on", { left: status.recovery_left }) : t("totp.state_off");
+  return panel(
+    t("totp.title"),
+    properties([[t("totp.state"), state]]),
+    h(
+      "p",
+      {},
+      status.enabled ? button(t("totp.new_recovery"), { onClick: again }) : button(t("totp.setup"), { kind: "primary", onClick: setup }),
+      " ",
+      status.enabled ? button(t("totp.off"), { onClick: off, disabled: status.required }) : null,
+    ),
+  );
 }
 
 function describe(permission) {
@@ -61,7 +109,7 @@ function passwordPanel() {
   return panel(t("account.password"), form);
 }
 
-export function render({ me, health }) {
+export function render({ me, health, totp }, { reload }) {
   const root = h("div", { class: "page" }, pageBar(t("account.title")));
   const perms = me.permissions.length
     ? h("ul", { class: "plain" }, me.permissions.map((p) => h("li", {}, describe(p))))
@@ -86,6 +134,7 @@ export function render({ me, health }) {
         "div",
         { class: "col" },
         health.auth === "none" ? panel(t("account.password"), h("p", { class: "muted" }, t("account.password.none"))) : passwordPanel(),
+        totp ? totpPanel(totp, reload) : null,
         me.sftp ? panel(t("keys.title"), keysEditor({ load: api.ownKeys, save: api.setOwnKeys })) : null,
       ),
     ),

@@ -95,6 +95,31 @@ pub enum HttpMode {
     Off,
 }
 
+/// How long a login lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionMode {
+    /// `session_hours` hours after the login.
+    #[default]
+    Hours,
+    /// Never: the login stays until the person logs out (or their password changes).
+    Never,
+    /// Until the browser is closed: nothing is remembered once it is.
+    Browser,
+}
+
+impl SessionMode {
+    /// The word of the configuration file.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hours => "hours",
+            Self::Never => "never",
+            Self::Browser => "browser",
+        }
+    }
+}
+
 /// All settings.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -126,12 +151,19 @@ pub struct Config {
     /// Addresses of reverse proxies (Cloudflare tunnel, nginx, Caddy) whose `X-Forwarded-For` tells the address of
     /// the client; without them, every request seems to come from the proxy.
     pub trusted_proxies: Vec<String>,
-    /// A login stays valid this many hours.
+    /// How long a login lasts: `hours` (see `session_hours`), `never` or `browser` (until it is closed).
+    pub session: SessionMode,
+    /// With `session = "hours"`, a login stays valid this many hours (a year by default).
     pub session_hours: u32,
     /// Fewest characters in a password (at least 1).
     pub password_min_length: u16,
     /// Most characters in a password.
     pub password_max_length: u16,
+    /// How strong a password must be: `weak` (its length only), `medium` or `high`.
+    pub password_level: auth::PasswordLevel,
+    /// Every account must set up an authenticator application (a one-time code at each login). An account can be
+    /// exempt (Users, Requirements).
+    pub require_totp: bool,
     /// Wrong passwords per minute from one address before it is paused.
     pub login_failures_per_address: u16,
     /// Wrong passwords per minute from everybody together before every login is paused.
@@ -165,9 +197,12 @@ impl Default for Config {
             https_bind: "0.0.0.0:8443".to_owned(),
             http: HttpMode::Serve,
             trusted_proxies: Vec::new(),
-            session_hours: 12,
+            session: SessionMode::Hours,
+            session_hours: 24 * 365,
             password_min_length: auth::DEFAULT_PASSWORD_MIN,
             password_max_length: auth::DEFAULT_PASSWORD_MAX,
+            password_level: auth::PasswordLevel::Weak,
+            require_totp: false,
             login_failures_per_address: auth::DEFAULT_FAILURES_PER_ADDRESS,
             login_failures_total: auth::DEFAULT_FAILURES_TOTAL,
             log_dir: PathBuf::from("/var/log/feroxd"),
@@ -312,8 +347,10 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         self.bind_addr()?;
-        if self.session_hours == 0 || self.session_hours > 24 * 30 {
-            return Err(invalid("session_hours must be between 1 and 720"));
+        if self.session_hours == 0 || self.session_hours > 24 * 3650 {
+            return Err(invalid(
+                "session_hours must be between 1 and 87600 (ten years)",
+            ));
         }
         if self.password_min_length == 0 || self.password_min_length > self.password_max_length {
             return Err(invalid(
@@ -399,6 +436,7 @@ impl Config {
         PasswordPolicy {
             min: self.password_min_length,
             max: self.password_max_length,
+            level: self.password_level,
         }
     }
 
@@ -439,12 +477,18 @@ pub struct Settings {
     pub auth: &'static str,
     /// How the password is written in the file (never the password itself).
     pub password: &'static str,
-    /// How long a login lasts.
+    /// How long a login lasts: in hours, never, or until the browser is closed.
+    pub session: SessionMode,
+    /// The hours of a login, when it lasts hours.
     pub session_hours: u32,
     /// Fewest characters in a password.
     pub password_min_length: u16,
     /// Most characters in a password.
     pub password_max_length: u16,
+    /// How strong a password must be.
+    pub password_level: auth::PasswordLevel,
+    /// Every account must use a one-time code at login.
+    pub require_totp: bool,
     /// Wrong passwords per minute from one address.
     pub login_failures_per_address: u16,
     /// Wrong passwords per minute from everybody together.
@@ -482,9 +526,12 @@ impl Config {
             web: self.web,
             auth: self.auth.as_str(),
             password: self.password_state(),
+            session: self.session,
             session_hours: self.session_hours,
             password_min_length: self.password_min_length,
             password_max_length: self.password_max_length,
+            password_level: self.password_level,
+            require_totp: self.require_totp,
             login_failures_per_address: self.login_failures_per_address,
             login_failures_total: self.login_failures_total,
             log_dir: self.log_dir.display().to_string(),
@@ -534,12 +581,20 @@ password = \"{password}\"
 # Reverse proxies (Cloudflare tunnel, nginx...) whose X-Forwarded-For gives the address of the client.
 # trusted_proxies = [\"127.0.0.1\"]
 
-# A login stays valid this many hours.
-# session_hours = 12
+# How long a login lasts.
+# session = \"hours\"        # hours, never, or browser (until the browser is closed)
+# session_hours = 8760     # with \"hours\": a year
 
 # How many characters a password has: at least 1, at most 65535.
 # password_min_length = 5
 # password_max_length = 128
+# How strong a password must be: \"weak\" (its length only), \"medium\" (8 characters, a letter and a digit) or
+# \"high\" (12 characters, lower case, upper case, a digit and a symbol). An account can ask for more, or be exempt.
+# password_level = \"weak\"
+
+# Every account must set up an authenticator application: a one-time code is asked at each login of the interface.
+# An account can be exempt (Users, Requirements).
+# require_totp = false
 
 # Protection against password guessing, per minute: wrong passwords from one address, and from everybody together
 # (a botnet). Past the first, that address is paused; past the second, every login is paused.
@@ -608,9 +663,12 @@ pub fn store_hashed_password(path: &Path, hash: &str) -> Result<(), ConfigError>
 pub const EDITABLE: &[(&str, bool)] = &[
     ("bind", false),
     ("web", false),
+    ("session", false),
     ("session_hours", false),
     ("password_min_length", true),
     ("password_max_length", true),
+    ("password_level", true),
+    ("require_totp", true),
     ("login_failures_per_address", false),
     ("login_failures_total", false),
     ("log_dir", false),
@@ -745,6 +803,20 @@ pub fn store_admin_disabled(path: &Path) -> Result<(), ConfigError> {
             "   # turned off from the interface: set it to true (or remove the line) to log in as admin again",
         );
     }
+    crate::fsutil::write_private(path, &doc.to_string())
+        .map_err(|e| ConfigError::Write(path.to_owned(), e))
+}
+
+/// Turns the administrator of the file back on (`admin_enabled = true`), keeping the rest of the file.
+///
+/// # Errors
+/// If the file cannot be read, understood or written.
+pub fn store_admin_enabled(path: &Path) -> Result<(), ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))?;
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| ConfigError::Parse(e.to_string()))?;
+    doc.remove("admin_enabled");
     crate::fsutil::write_private(path, &doc.to_string())
         .map_err(|e| ConfigError::Write(path.to_owned(), e))
 }

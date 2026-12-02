@@ -78,3 +78,72 @@ feroxd share set Photos --read-only --no-guest
 
 A new share is open to **nobody** until you choose: `--user` for some users or groups, `--everyone` for everybody who
 has a password for the shares. The web interface does the same (Shares, then Edit). See [shares.md](shares.md).
+
+## Strength of passwords
+
+The setting `password_level` (Settings, **Password level**) asks every new password to reach a level:
+
+| Level | A password needs |
+|---|---|
+| `weak` (default) | only the number of characters (`password_min_length`) |
+| `medium` | 8 characters, with a letter and a digit |
+| `high` | 12 characters, with a lower case letter, an upper case letter, a digit and a symbol |
+
+It applies when a password is chosen (a new user, a reset, a change of one's own password); the passwords already set are
+not asked again. When a password is refused, the answer says what is missing.
+
+An account can be asked for more than the global level, or be let off it. This is not a permission: it is kept apart
+(Users, **Requirements**, or `feroxd user require NAME --password-level LEVEL`):
+
+- `medium` or `high`: this account needs at least that level (the stronger of it and the global level counts);
+- `exempt`: this account does not need the global level, only the length. It can only be chosen while the global level is
+  above `weak`;
+- `none`: nothing more than the global level.
+
+Only the administrator changes the requirements of their own account.
+
+## One-time codes (two-step login)
+
+An account can ask for a one-time code at each login of the interface, on top of its password: a 6 digit number that an
+authenticator application (any TOTP application: Aegis, Google Authenticator, a password manager...) shows and changes
+every 30 seconds. It works without a domain name and without the internet.
+
+Each person sets it up for themselves, on the page of their account (**Two-step login**): scan the QR code, or type the
+secret, then give a code the application shows. Feroxd then shows **8 recovery codes** once: each replaces the code of
+the application once, if the phone is lost. Keep them somewhere safe. The code covers the interface only; Samba, SFTP
+and WebDAV still use the password.
+
+- `require_totp = true` (Settings, **Everybody must use a one-time code**) asks it of every account. An account that has
+  none yet can log in, but nothing else works until it has set it up.
+- An account can be required to have it whatever the global setting says, or be exempt from it (Users,
+  **Requirements**, or `feroxd user require NAME --totp required|exempt|none`). Like the level of the password, this is
+  not a permission. The exemption can only be chosen while the global setting asks for it.
+- A code is accepted once: the same one cannot be used twice. Wrong codes count with the wrong passwords against the
+  limit of failures per address.
+- A lost phone and lost recovery codes: `feroxd user totp-reset NAME` (as root on the machine) forgets the code of the
+  account, which sets it up again at its next login. This works for `admin` too.
+
+## One-time links
+
+To give somebody a new password without knowing the old one (a first login, a forgotten password, a lost phone), make a
+**one-time link**: Users, select the account, **One-time link**. Choose how long it works (15 minutes by default, a week
+at most) and the address of the interface as the person will reach it (a domain, or an IP address and port); the window
+shows the link and a QR code of it, to send. The person opens it, chooses a new password (it must follow the level asked,
+see above), and the link is used up: it works once. Their other logins end. With **Also forget the one-time code**, the
+code of their authenticator is forgotten too (they set it up again).
+
+The link carries a long random secret after the `#`, which a browser never sends to a server; Feroxd keeps only a
+fingerprint of it, until it ends. A new link for the same account replaces the old one. Making one is written in the
+journal.
+
+### The account `admin`
+
+`admin` has a link too (Users, **admin**, needs the permission `*`), and `root` can make one on the machine, which is how
+a lost administrator password is recovered without editing a file:
+
+```
+feroxd admin enable            # only if the account was turned off (admin_enabled = false)
+feroxd admin link              # prints the link; --minutes 5, --base https://nas.example.org, --reset-totp
+```
+
+The account must be turned on first: a link for a turned off account is refused.
