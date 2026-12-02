@@ -1,8 +1,8 @@
 //! Login: password hashing, sessions and a limit on password guessing.
 //!
 //! The interface is meant for a private network, so there is one administrator password (or none at all when
-//! the configuration says `auth = "none"`). Only its Argon2id hash is kept in memory. Sessions live in memory
-//! too: restarting the daemon logs everyone out.
+//! the configuration says `auth = "none"`). Only its Argon2id hash is kept in memory. Sessions are kept in a private
+//! file (fingerprints of the tokens), so that restarting the daemon logs nobody out.
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -179,32 +179,146 @@ impl PasswordPolicy {
     }
 }
 
-/// Logged-in browsers.
+/// One logged-in browser.
+#[derive(Debug, Clone)]
+struct Session {
+    user: String,
+    /// When it ends (seconds since 1970); none: never.
+    expires: Option<u64>,
+    created: u64,
+}
+
+/// Seconds since 1970.
+#[must_use]
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The fingerprint of a token: only this is kept, in memory and in the file, never the token itself.
+fn fingerprint(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Logged-in browsers. They are kept in a private file when there is one (`with_store`), so that a restart of the
+/// service does not log anybody out: a session of a year or without end means little otherwise.
 pub struct Sessions {
-    ttl: Duration,
-    map: Mutex<HashMap<String, (Instant, String)>>,
+    /// How long a session lasts (none: never).
+    ttl: Option<Duration>,
+    /// Where the sessions are kept (none: in memory only).
+    store: Option<std::path::PathBuf>,
+    /// The cookie is forgotten by the browser when it is closed.
+    browser_only: bool,
+    map: Mutex<HashMap<String, Session>>,
 }
 
 impl Sessions {
-    /// Sessions that last `ttl`.
+    /// Sessions that last `ttl`, in memory only.
     #[must_use]
     pub fn new(ttl: Duration) -> Self {
         Self {
-            ttl,
+            ttl: Some(ttl),
+            store: None,
+            browser_only: false,
             map: Mutex::new(HashMap::new()),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, (Instant, String)>> {
+    /// Sessions that never end by themselves.
+    #[must_use]
+    pub fn unlimited() -> Self {
+        Self {
+            ttl: None,
+            store: None,
+            browser_only: false,
+            map: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Keeps the sessions in `file`, and takes back those it holds that are still alive.
+    #[must_use]
+    pub fn with_store(self, file: std::path::PathBuf) -> Self {
+        let mut map = HashMap::new();
+        let now = unix_now();
+        if let Ok(text) = std::fs::read_to_string(&file) {
+            for line in text.lines() {
+                let mut f = line.split('\t');
+                let (Some(hash), Some(user), Some(expires), Some(created)) =
+                    (f.next(), f.next(), f.next(), f.next())
+                else {
+                    continue;
+                };
+                let expires = if expires == "-" {
+                    None
+                } else {
+                    match expires.parse::<u64>() {
+                        Ok(e) => Some(e),
+                        Err(_) => continue,
+                    }
+                };
+                if expires.is_some_and(|e| e <= now) {
+                    continue;
+                }
+                map.insert(
+                    hash.to_owned(),
+                    Session {
+                        user: user.to_owned(),
+                        expires,
+                        created: created.parse().unwrap_or(0),
+                    },
+                );
+            }
+        }
+        Self {
+            ttl: self.ttl,
+            store: Some(file),
+            browser_only: self.browser_only,
+            map: Mutex::new(map),
+        }
+    }
+
+    /// The cookie of a session lives until the browser is closed (and the sessions are not kept in a file).
+    #[must_use]
+    pub fn until_browser_closes(mut self) -> Self {
+        self.browser_only = true;
+        self
+    }
+
+    /// The `Max-Age` of the cookie, in seconds (none: the browser forgets it when it is closed). Browsers keep a
+    /// cookie 400 days at most.
+    #[must_use]
+    pub fn cookie_max_age(&self) -> Option<u64> {
+        const LIMIT: u64 = 400 * 24 * 3600;
+        if self.browser_only {
+            None
+        } else {
+            Some(self.ttl.map_or(LIMIT, |t| t.as_secs().min(LIMIT)))
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Session>> {
         self.map
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// How long a session lasts.
-    #[must_use]
-    pub fn ttl(&self) -> Duration {
-        self.ttl
+    /// Writes the sessions down (one line each: fingerprint, user, end, start). A failure is not an error: the
+    /// sessions still work until the next restart.
+    fn save(&self, map: &HashMap<String, Session>) {
+        let Some(file) = &self.store else {
+            return;
+        };
+        let mut text = String::new();
+        for (hash, s) in map {
+            let end = s.expires.map_or_else(|| "-".to_owned(), |e| e.to_string());
+            text.push_str(&format!("{hash}\t{}\t{end}\t{}\n", s.user, s.created));
+        }
+        let _ = crate::fsutil::write_private(file, &text);
     }
 
     /// Opens a session for a user and returns its secret token.
@@ -212,58 +326,72 @@ impl Sessions {
     /// # Errors
     /// If random numbers are unavailable.
     pub fn create(&self, user: &str) -> Result<String, AuthError> {
-        self.create_at(user, Instant::now())
+        self.create_at(user, unix_now())
     }
 
-    pub(crate) fn create_at(&self, user: &str, now: Instant) -> Result<String, AuthError> {
+    pub(crate) fn create_at(&self, user: &str, now: u64) -> Result<String, AuthError> {
         let mut raw = [0_u8; 32];
         random_bytes(&mut raw)?;
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let mut map = self.lock();
-        map.retain(|_, (expires, _)| *expires > now);
+        map.retain(|_, s| s.expires.is_none_or(|e| e > now));
         if map.len() >= MAX_SESSIONS {
             if let Some(oldest) = map
                 .iter()
-                .min_by_key(|(_, (e, _))| *e)
+                .min_by_key(|(_, s)| s.created)
                 .map(|(k, _)| k.clone())
             {
                 map.remove(&oldest);
             }
         }
-        map.insert(token.clone(), (now + self.ttl, user.to_owned()));
+        map.insert(
+            fingerprint(&token),
+            Session {
+                user: user.to_owned(),
+                expires: self.ttl.map(|t| now.saturating_add(t.as_secs())),
+                created: now,
+            },
+        );
+        self.save(&map);
         Ok(token)
     }
 
     /// Who is logged in with this token, if the session is alive.
     #[must_use]
     pub fn user_of(&self, token: &str) -> Option<String> {
-        self.user_at(token, Instant::now())
+        self.user_at(token, unix_now())
     }
 
-    pub(crate) fn user_at(&self, token: &str, now: Instant) -> Option<String> {
-        let mut map = self.lock();
-        map.retain(|_, (expires, _)| *expires > now);
-        map.get(token).map(|(_, user)| user.clone())
+    pub(crate) fn user_at(&self, token: &str, now: u64) -> Option<String> {
+        let map = self.lock();
+        map.get(&fingerprint(token))
+            .filter(|s| s.expires.is_none_or(|e| e > now))
+            .map(|s| s.user.clone())
     }
 
     /// Ends every session of a user (after their password changed, for example).
     pub fn revoke_user(&self, user: &str) {
-        self.lock().retain(|_, (_, u)| u != user);
+        let mut map = self.lock();
+        map.retain(|_, s| s.user != user);
+        self.save(&map);
     }
 
     /// Ends the other sessions of a user and keeps one (after their password changed).
     pub fn revoke_user_except(&self, user: &str, keep: &str) {
-        self.lock()
-            .retain(|token, (_, u)| u != user || token == keep);
+        let keep = fingerprint(keep);
+        let mut map = self.lock();
+        map.retain(|hash, s| s.user != user || *hash == keep);
+        self.save(&map);
     }
 
     /// Ends a session.
     pub fn revoke(&self, token: &str) {
-        self.lock().remove(token);
+        let mut map = self.lock();
+        map.remove(&fingerprint(token));
+        self.save(&map);
     }
 }
 
-/// How many addresses the limiter remembers at once (a small machine has no room for more).
 const MAX_TRACKED_ADDRESSES: u16 = 512;
 
 /// Wrong passwords per minute from one address, unless the configuration says otherwise.
@@ -480,39 +608,27 @@ mod tests {
     #[test]
     fn sessions_expire() {
         let sessions = Sessions::new(Duration::from_secs(3600));
-        let t0 = Instant::now();
+        let t0 = 1_000_000;
         let token = sessions.create_at("admin", t0).unwrap();
         assert_eq!(token.len(), 64);
-        assert!(
-            sessions
-                .user_at(&token, t0 + Duration::from_secs(3599))
-                .is_some()
-        );
-        assert!(
-            sessions
-                .user_at(&token, t0 + Duration::from_secs(3601))
-                .is_none()
-        );
+        assert!(sessions.user_at(&token, t0 + 3599).is_some());
+        assert!(sessions.user_at(&token, t0 + 3601).is_none());
         assert!(sessions.user_at("forged", t0).is_none());
     }
 
     #[test]
     fn revoking_ends_a_session_and_the_table_is_bounded() {
-        let sessions = Sessions::new(Duration::from_secs(60));
-        let t0 = Instant::now();
+        let sessions = Sessions::new(Duration::from_secs(3600));
+        let t0 = 1_000_000;
         let first = sessions.create_at("admin", t0).unwrap();
         sessions.revoke(&first);
         assert!(sessions.user_at(&first, t0).is_none());
         let tokens: Vec<String> = (0..MAX_SESSIONS + 5)
-            .map(|i| {
-                sessions
-                    .create_at("admin", t0 + Duration::from_millis(i as u64))
-                    .unwrap()
-            })
+            .map(|i| sessions.create_at("admin", t0 + i as u64).unwrap())
             .collect();
         let alive = tokens
             .iter()
-            .filter(|t| sessions.user_at(t, t0).is_some())
+            .filter(|t| sessions.user_at(t, t0 + 1).is_some())
             .count();
         assert_eq!(alive, MAX_SESSIONS);
         assert!(
@@ -524,12 +640,40 @@ mod tests {
     #[test]
     fn the_other_sessions_can_be_ended_and_one_kept() {
         let sessions = Sessions::new(Duration::from_secs(60));
-        let t0 = Instant::now();
+        let t0 = 1_000_000;
         let mine = sessions.create_at("admin", t0).unwrap();
         let other = sessions.create_at("admin", t0).unwrap();
         sessions.revoke_user_except("admin", &mine);
         assert!(sessions.user_at(&mine, t0).is_some());
         assert!(sessions.user_at(&other, t0).is_none());
+    }
+
+    #[test]
+    fn sessions_survive_a_restart_and_only_fingerprints_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sessions");
+        let first = Sessions::new(Duration::from_secs(3600)).with_store(file.clone());
+        let token = first.create("anna").unwrap();
+        let forever = Sessions::unlimited().with_store(dir.path().join("forever"));
+        let kept = forever.create("bob").unwrap();
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !written.contains(&token),
+            "the token itself is never written"
+        );
+        // a new process reads them back
+        let second = Sessions::new(Duration::from_secs(3600)).with_store(file.clone());
+        assert_eq!(second.user_of(&token).as_deref(), Some("anna"));
+        let again = Sessions::unlimited().with_store(dir.path().join("forever"));
+        assert_eq!(again.user_of(&kept).as_deref(), Some("bob"));
+        assert!(
+            again.user_at(&kept, u64::MAX - 1).is_some(),
+            "it never ends"
+        );
+        // ended for good once revoked
+        second.revoke(&token);
+        let third = Sessions::new(Duration::from_secs(3600)).with_store(file);
+        assert!(third.user_of(&token).is_none());
     }
 
     const A: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 10));

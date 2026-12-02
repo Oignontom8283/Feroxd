@@ -719,7 +719,8 @@ async fn the_settings_are_shown_without_any_password() {
     drop(raw_headers);
     assert_eq!(body["settings"]["bind"], "0.0.0.0:8080");
     assert_eq!(body["settings"]["auth"], "password");
-    assert_eq!(body["settings"]["session_hours"], 12);
+    assert_eq!(body["settings"]["session_hours"], 8760);
+    assert_eq!(body["settings"]["session"], "hours");
     assert!(body["version"].is_string());
     assert!(
         !body.to_string().contains("argon2"),
@@ -2936,13 +2937,24 @@ async fn a_share_with_its_own_webdav_port_is_the_root_of_that_port_only() {
             .unwrap()
     };
     // on the interface, nothing is served under /dav/ (the only share has a port of its own)
-    let r = app.clone().oneshot(dav("PROPFIND", "/dav/", "")).await.unwrap();
+    let r = app
+        .clone()
+        .oneshot(dav("PROPFIND", "/dav/", ""))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     // on its port, it is the root
     let own = crate::api::webdav_router(state.clone(), "Music".to_owned());
-    let put = own.clone().oneshot(dav("PUT", "/song.txt", "la")).await.unwrap();
+    let put = own
+        .clone()
+        .oneshot(dav("PUT", "/song.txt", "la"))
+        .await
+        .unwrap();
     assert_eq!(put.status(), StatusCode::CREATED);
-    assert_eq!(std::fs::read_to_string(folder.join("song.txt")).unwrap(), "la");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("song.txt")).unwrap(),
+        "la"
+    );
     let r = own.clone().oneshot(dav("PROPFIND", "/", "")).await.unwrap();
     assert_eq!(r.status().as_u16(), 207);
     let listing =
@@ -2952,7 +2964,8 @@ async fn a_share_with_its_own_webdav_port_is_the_root_of_that_port_only() {
     // a browser (a plain GET on the folder) gets a list, not "405"
     let r = own.clone().oneshot(dav("GET", "/", "")).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let page = String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    let page =
+        String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(page.contains("song.txt"), "{page}");
     // another share's port shows nothing of this one
     let other = crate::api::webdav_router(state, "Other".to_owned());
@@ -2967,7 +2980,12 @@ async fn restarting_feroxd_needs_a_login_and_the_settings_permission() {
     assert_eq!(send(&app, anonymous).await.0, StatusCode::UNAUTHORIZED);
     let admin = logged_in(&app).await;
     assert_eq!(
-        send(&app, post_json("/api/restart", &admin, serde_json::json!({}))).await.0,
+        send(
+            &app,
+            post_json("/api/restart", &admin, serde_json::json!({}))
+        )
+        .await
+        .0,
         StatusCode::OK
     );
 }

@@ -2485,6 +2485,7 @@ fn config_show(cli: &Cli) -> ExitCode {
             "password": config.password_state(),
             "cert": path(&config.cert),
             "cert_key": path(&config.cert_key),
+            "session": config.session.as_str(),
             "session_hours": config.session_hours,
             "password_min_length": config.password_min_length,
             "password_max_length": config.password_max_length,
@@ -2517,6 +2518,7 @@ fn config_show(cli: &Cli) -> ExitCode {
         if let (Some(cert), Some(key)) = (&config.cert, &config.cert_key) {
             println!("cert = {}\ncert_key = {}", cert.display(), key.display());
         }
+        println!("session = {}", config.session.as_str());
         println!("session_hours = {}", config.session_hours);
         println!("password_min_length = {}", config.password_min_length);
         println!("password_max_length = {}", config.password_max_length);

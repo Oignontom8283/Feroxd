@@ -917,7 +917,10 @@ async fn login(
         let journal = state.journal.clone();
         tokio::task::spawn_blocking(move || {
             if let Err(e) = crate::accounts::sync_admin_account(runner.as_ref(), &password, true) {
-                journal.warn("login", &format!("the account of the administrator for the shares: {e}"));
+                journal.warn(
+                    "login",
+                    &format!("the account of the administrator for the shares: {e}"),
+                );
             }
         });
     }
@@ -928,10 +931,11 @@ async fn login(
     state
         .journal
         .info("login", &format!("{username} logged in"));
-    let cookie = format!(
-        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-        state.sessions.ttl().as_secs()
-    );
+    let lifetime = state
+        .sessions
+        .cookie_max_age()
+        .map_or_else(String::new, |s| format!("; Max-Age={s}"));
+    let cookie = format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{lifetime}");
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -1121,7 +1125,13 @@ async fn metrics(State(state): State<Shared>, who: Authed) -> Result<Json<Metric
     let sensors = feroxd_sys::sensors::read_sensors(state.source.as_ref());
     let regulation = {
         let state = state.clone();
-        blocking(move || Ok(crate::fans::regulation(state.source.as_ref(), state.runner.as_ref()))).await?
+        blocking(move || {
+            Ok(crate::fans::regulation(
+                state.source.as_ref(),
+                state.runner.as_ref(),
+            ))
+        })
+        .await?
     };
     let mut temperatures = sensors.temperatures;
     // the temperature the regulator goes by is the one of the board
@@ -1435,9 +1445,10 @@ async fn restart_service(
                 "feroxd",
                 &format!("systemctl restart failed: {}", out.explanation()),
             ),
-            Err(e) => shared
-                .journal
-                .error("feroxd", &format!("systemctl: {e} (is Feroxd run by systemd?)")),
+            Err(e) => shared.journal.error(
+                "feroxd",
+                &format!("systemctl: {e} (is Feroxd run by systemd?)"),
+            ),
         }
     });
     Ok(Json(Changed {

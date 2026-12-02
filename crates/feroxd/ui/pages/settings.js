@@ -25,6 +25,7 @@ const FIELDS = [
   ["http", "choice:serve,redirect,off", "settings.http", "settings.h.http"],
   ["trusted_proxies", "list", "settings.proxies", "settings.h.proxies"],
   ["web", "bool", "settings.web", "settings.h.web"],
+  ["session", "choice:hours,never,browser", "settings.session", ""],
   ["session_hours", "number", "settings.session_h", "settings.h.session"],
   ["password_min_length", "number", "settings.pw_min", "settings.h.pw"],
   ["password_max_length", "number", "settings.pw_max", "settings.h.pw"],

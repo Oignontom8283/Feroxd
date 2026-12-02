@@ -12,7 +12,7 @@ see only the pages they have a permission for ([permissions.md](permissions.md))
 change their password.
 
 With `auth = "password"` the interface asks for the administrator password. After five wrong passwords in a minute from
-the same address, logins from it are paused for a while; see [fail2ban.md](fail2ban.md) to ban such addresses. A login lasts `session_hours` hours; restarting Feroxd logs everybody out.
+the same address, logins from it are paused for a while; see [fail2ban.md](fail2ban.md) to ban such addresses. A login lasts a year by default (`session` and `session_hours` in [configuration.md](configuration.md): a number of hours, never, or until the browser is closed). The logins are kept in a private file of the state folder (only a fingerprint of each), so restarting Feroxd logs nobody out; changing a password ends the logins of that account.
 
 With `auth = "none"` there is no login screen. Only do that on a machine that nobody else can reach.
 

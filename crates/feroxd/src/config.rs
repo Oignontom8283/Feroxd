@@ -95,6 +95,31 @@ pub enum HttpMode {
     Off,
 }
 
+/// How long a login lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionMode {
+    /// `session_hours` hours after the login.
+    #[default]
+    Hours,
+    /// Never: the login stays until the person logs out (or their password changes).
+    Never,
+    /// Until the browser is closed: nothing is remembered once it is.
+    Browser,
+}
+
+impl SessionMode {
+    /// The word of the configuration file.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hours => "hours",
+            Self::Never => "never",
+            Self::Browser => "browser",
+        }
+    }
+}
+
 /// All settings.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -126,7 +151,9 @@ pub struct Config {
     /// Addresses of reverse proxies (Cloudflare tunnel, nginx, Caddy) whose `X-Forwarded-For` tells the address of
     /// the client; without them, every request seems to come from the proxy.
     pub trusted_proxies: Vec<String>,
-    /// A login stays valid this many hours.
+    /// How long a login lasts: `hours` (see `session_hours`), `never` or `browser` (until it is closed).
+    pub session: SessionMode,
+    /// With `session = "hours"`, a login stays valid this many hours (a year by default).
     pub session_hours: u32,
     /// Fewest characters in a password (at least 1).
     pub password_min_length: u16,
@@ -165,7 +192,8 @@ impl Default for Config {
             https_bind: "0.0.0.0:8443".to_owned(),
             http: HttpMode::Serve,
             trusted_proxies: Vec::new(),
-            session_hours: 12,
+            session: SessionMode::Hours,
+            session_hours: 24 * 365,
             password_min_length: auth::DEFAULT_PASSWORD_MIN,
             password_max_length: auth::DEFAULT_PASSWORD_MAX,
             login_failures_per_address: auth::DEFAULT_FAILURES_PER_ADDRESS,
@@ -312,8 +340,10 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         self.bind_addr()?;
-        if self.session_hours == 0 || self.session_hours > 24 * 30 {
-            return Err(invalid("session_hours must be between 1 and 720"));
+        if self.session_hours == 0 || self.session_hours > 24 * 3650 {
+            return Err(invalid(
+                "session_hours must be between 1 and 87600 (ten years)",
+            ));
         }
         if self.password_min_length == 0 || self.password_min_length > self.password_max_length {
             return Err(invalid(
@@ -439,7 +469,9 @@ pub struct Settings {
     pub auth: &'static str,
     /// How the password is written in the file (never the password itself).
     pub password: &'static str,
-    /// How long a login lasts.
+    /// How long a login lasts: in hours, never, or until the browser is closed.
+    pub session: SessionMode,
+    /// The hours of a login, when it lasts hours.
     pub session_hours: u32,
     /// Fewest characters in a password.
     pub password_min_length: u16,
@@ -482,6 +514,7 @@ impl Config {
             web: self.web,
             auth: self.auth.as_str(),
             password: self.password_state(),
+            session: self.session,
             session_hours: self.session_hours,
             password_min_length: self.password_min_length,
             password_max_length: self.password_max_length,
@@ -534,8 +567,9 @@ password = \"{password}\"
 # Reverse proxies (Cloudflare tunnel, nginx...) whose X-Forwarded-For gives the address of the client.
 # trusted_proxies = [\"127.0.0.1\"]
 
-# A login stays valid this many hours.
-# session_hours = 12
+# How long a login lasts.
+# session = \"hours\"        # hours, never, or browser (until the browser is closed)
+# session_hours = 8760     # with \"hours\": a year
 
 # How many characters a password has: at least 1, at most 65535.
 # password_min_length = 5
@@ -608,6 +642,7 @@ pub fn store_hashed_password(path: &Path, hash: &str) -> Result<(), ConfigError>
 pub const EDITABLE: &[(&str, bool)] = &[
     ("bind", false),
     ("web", false),
+    ("session", false),
     ("session_hours", false),
     ("password_min_length", true),
     ("password_max_length", true),
