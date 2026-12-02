@@ -2123,7 +2123,11 @@ async fn a_failed_login_is_logged_for_fail2ban_and_punishes_only_its_address() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_length_of_passwords_follows_the_configuration_and_the_forms_know_it() {
-    let (app, state, _dir) = accounts_app_with_policy(auth::PasswordPolicy { min: 3, max: 6 });
+    let (app, state, _dir) = accounts_app_with_policy(auth::PasswordPolicy {
+        min: 3,
+        max: 6,
+        ..auth::PasswordPolicy::default()
+    });
     let _ = state;
     let admin = logged_in(&app).await;
     let (_, _, me) = send(&app, get("/api/me", Some(&admin))).await;
@@ -2988,4 +2992,42 @@ async fn restarting_feroxd_needs_a_login_and_the_settings_permission() {
         .0,
         StatusCode::OK
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn passwords_reach_the_global_level_and_an_account_can_ask_for_more_or_be_exempt() {
+    let (app, _state, _dir) = accounts_app_with_policy(auth::PasswordPolicy {
+        level: auth::PasswordLevel::Medium,
+        ..auth::PasswordPolicy::default()
+    });
+    let admin = logged_in(&app).await;
+    // too weak for the level: the answer says what is missing
+    let weak = serde_json::json!({ "name": "anna", "password": "abcdefgh" });
+    let (status, _, body) = send(&app, post_json("/api/users", &admin, weak)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains("letter and a digit"), "{body}");
+    let good = serde_json::json!({ "name": "anna", "password": "abcdefg1" });
+    assert_eq!(send(&app, post_json("/api/users", &admin, good)).await.0, StatusCode::OK);
+    let reset = |pw: &str| post_json("/api/users/anna/password", &admin, serde_json::json!({ "password": pw }));
+    assert_eq!(send(&app, reset("abc12")).await.0, StatusCode::BAD_REQUEST);
+    // exempt: only the length counts for this account
+    let rule = |v: Value| request("PUT", "/api/users/anna/requirements", Some(&admin), Some(serde_json::json!({ "password_level": v })));
+    assert_eq!(send(&app, rule(serde_json::json!("exempt"))).await.0, StatusCode::OK);
+    assert_eq!(send(&app, reset("abc12")).await.0, StatusCode::OK);
+    // asking for high, the account needs more than the global level
+    assert_eq!(send(&app, rule(serde_json::json!("high"))).await.0, StatusCode::OK);
+    assert_eq!(send(&app, reset("abcdefg1")).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, reset("Abcdefghij1!")).await.0, StatusCode::OK);
+    // nothing more asked
+    assert_eq!(send(&app, rule(Value::Null)).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nobody_is_exempt_from_a_level_that_is_weak() {
+    let (app, _state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(send(&app, post_json("/api/users", &admin, user)).await.0, StatusCode::OK);
+    let exempt = request("PUT", "/api/users/anna/requirements", Some(&admin), Some(serde_json::json!({ "password_level": "exempt" })));
+    assert_eq!(send(&app, exempt).await.0, StatusCode::BAD_REQUEST);
 }

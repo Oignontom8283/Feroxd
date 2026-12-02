@@ -71,6 +71,7 @@ export const api = {
   me: () => request("GET", "/api/me"),
   permissions: () => request("GET", "/api/permissions"),
   changeOwnPassword: (current, password) => request("POST", "/api/me/password", { current, password }),
+  setUserRequirements: (name, requirements) => request("PUT", `/api/users/${encodeURIComponent(name)}/requirements`, requirements),
   setUserPermissions: (name, permissions) => request("PUT", `/api/users/${encodeURIComponent(name)}/permissions`, { permissions }),
   logout: () => request("POST", "/api/logout"),
   summary: () => request("GET", "/api/summary"),

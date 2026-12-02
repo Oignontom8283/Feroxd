@@ -29,6 +29,7 @@ const FIELDS = [
   ["session_hours", "number", "settings.session_h", "settings.h.session"],
   ["password_min_length", "number", "settings.pw_min", "settings.h.pw"],
   ["password_max_length", "number", "settings.pw_max", "settings.h.pw"],
+  ["password_level", "choice:weak,medium,high", "settings.pw_level", "settings.h.pw_level"],
   ["login_failures_per_address", "number", "settings.fail_address", "settings.h.fail"],
   ["login_failures_total", "number", "settings.fail_total", "settings.h.fail"],
   ["log_dir", "text", "settings.log_dir", ""],

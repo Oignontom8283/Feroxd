@@ -44,6 +44,7 @@ does not start on a file it only half understands.
 | `session_hours` | `8760` | With `session = "hours"`: how long a login stays valid, from 1 to 87600 (a year by default). |
 | `password_min_length` | `5` | The fewest characters in a password, from 1 to 65535. Applies to every password Feroxd sets. |
 | `password_max_length` | `128` | The most characters in a password, up to 65535. Not less than `password_min_length`. |
+| `password_level` | `weak` | How strong a new password must be: `weak` (its length only), `medium` (8 characters, a letter and a digit) or `high` (12 characters, a lower case letter, an upper case letter, a digit and a symbol). See [users.md](users.md). |
 | `login_failures_per_address` | `5` | Wrong passwords per minute from one address before it is paused: see [fail2ban.md](fail2ban.md). |
 | `login_failures_total` | `50` | Wrong passwords per minute from everybody together before every login is paused. |
 | `log_dir` | `"/var/log/feroxd"` | Where the journal is kept. |

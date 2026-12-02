@@ -174,6 +174,18 @@ impl AppState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// The policy of one account: the global one, as what the account asks of its password changes it.
+    #[must_use]
+    pub fn policy_for(&self, user: &str) -> auth::PasswordPolicy {
+        let rule = self
+            .webusers
+            .get(user)
+            .ok()
+            .flatten()
+            .and_then(|r| r.password_level);
+        self.policy().for_account(rule)
+    }
+
     /// Sets the length of passwords.
     pub fn set_policy(&self, policy: auth::PasswordPolicy) {
         *self
@@ -312,6 +324,7 @@ pub fn router(state: Shared) -> Router {
         auth::PasswordPolicy {
             min: 1,
             max: u16::MAX,
+            ..auth::PasswordPolicy::default()
         }
         .request_bytes(),
     )
@@ -466,6 +479,10 @@ pub fn router(state: Shared) -> Router {
         .route(
             "/api/users/{name}/permissions",
             put(user_permissions).layer(DefaultBodyLimit::max(limit)),
+        )
+        .route(
+            "/api/users/{name}/requirements",
+            put(user_requirements).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/api/users/{name}/password",
@@ -1784,7 +1801,7 @@ async fn change_own_password(
     }
     blocking(move || {
         state
-            .policy()
+            .policy_for(&who.user)
             .check(&body.password)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
         let current_hash = if who.user == ADMIN {
@@ -1871,6 +1888,29 @@ async fn change_own_password(
 #[serde(deny_unknown_fields)]
 struct PermissionsBody {
     permissions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequirementsBody {
+    /// What the account asks of its password: `null` nothing more, or `medium`, `high`, `exempt`.
+    password_level: Option<auth::LevelRule>,
+}
+
+/// What an account is asked beside its permissions (the level of its password).
+async fn user_requirements(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<RequirementsBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "users.manage")?;
+    let actor = who.user.clone();
+    let done = format!("what is asked of {name} changed");
+    account_change(state, done, move |a| {
+        a.set_password_rule(&actor, &name, body.password_level)
+    })
+    .await
 }
 
 async fn user_permissions(
@@ -3082,6 +3122,7 @@ async fn accounts_overview(
             state.account_files.0.clone(),
             state.account_files.1.clone(),
         )
+        .with_policy(state.policy())
         .overview()
         .map(|mut overview| {
             // only who may see the users sees what they are allowed to do

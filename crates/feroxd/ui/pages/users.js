@@ -61,6 +61,34 @@ function permissionsDialog(target, reload) {
   });
 }
 
+/** What this account is asked beside its permissions (not a permission): the level of its password. */
+function requirementsDialog(target, global, reload) {
+  const level = h(
+    "select",
+    { id: "req-level" },
+    h("option", { value: "" }, t("req.follow_global", { level: t(`level.${global.password_level}`) })),
+    h("option", { value: "medium" }, t("level.medium")),
+    h("option", { value: "high" }, t("level.high")),
+    h("option", { value: "exempt", disabled: global.password_level === "weak" }, t("req.exempt")),
+  );
+  level.value = target.password_level && target.password_level !== "weak" ? target.password_level : "";
+  openDialog({
+    title: t("req.title", { name: target.name }),
+    body: h("div", {}, field("req-level", t("req.password_level"), level)),
+    actions: [
+      {
+        label: t("users.save"),
+        kind: "primary",
+        run: async () => {
+          await api.setUserRequirements(target.name, { password_level: level.value || null });
+          toast(t("req.saved", { name: target.name }));
+          reload();
+        },
+      },
+    ],
+  });
+}
+
 function confirmRow(cautious, id) {
   return cautious ? checkbox(id, t("shares.f.confirm"), false) : null;
 }
@@ -275,6 +303,7 @@ export function render(data, { reload }) {
         onClick: () => (isAdmin ? removeAdminDialog(data.configFile, reload) : removeUserDialog(user, cautious, reload)),
       }),
       button(t("users.permissions_button"), { iconName: "lock", disabled: !(canChange && user && user.web_login), onClick: () => permissionsDialog(user, reload) }),
+      button(t("req.button"), { iconName: "lock", disabled: !(canChange && user && user.web_login), onClick: () => requirementsDialog(user, accounts.global, reload) }),
       button(t("app.reload"), { iconName: "refresh", onClick: reload }),
     ),
   );
@@ -305,6 +334,7 @@ export function render(data, { reload }) {
             : [
                 { label: t("users.password"), iconName: "gear", disabled: !canChange, reason: t("app.not_allowed"), onClick: () => passwordDialog(u, cautious, reload) },
                 { label: t("users.permissions_button"), iconName: "lock", disabled: !(canChange && u.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => permissionsDialog(u, reload) },
+                { label: t("req.button"), iconName: "lock", disabled: !(canChange && u.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => requirementsDialog(u, accounts.global, reload) },
                 { label: t("keys.edit"), iconName: "lock", onClick: () => keysDialog(u, canChange) },
                 { separator: true },
                 { label: t("users.remove"), iconName: "trash", danger: true, disabled: !canChange, reason: t("app.not_allowed"), onClick: () => removeUserDialog(u, cautious, reload) },

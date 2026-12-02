@@ -66,6 +66,8 @@ pub struct UserInfo {
     pub web_login: bool,
     /// What the user may do in the interface.
     pub permissions: Vec<String>,
+    /// What this account asks of its password, beside the global level.
+    pub password_level: Option<crate::auth::LevelRule>,
 }
 
 /// A group created by Feroxd.
@@ -96,9 +98,18 @@ pub struct OtherInfo {
     pub permissions: Vec<String>,
 }
 
+/// What is asked of every account, from the configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct GlobalRules {
+    /// How strong a password must be.
+    pub password_level: crate::auth::PasswordLevel,
+}
+
 /// Users and groups.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Overview {
+    /// What is asked of every account (the interface shows it beside what each account asks for itself).
+    pub global: GlobalRules,
     /// The users.
     pub users: Vec<UserInfo>,
     /// The other accounts of the machine that people use.
@@ -474,6 +485,7 @@ impl<'a> Accounts<'a> {
                 permissions: login_of(&u.name)
                     .map(|r| r.permissions.clone())
                     .unwrap_or_default(),
+                password_level: login_of(&u.name).and_then(|r| r.password_level),
             })
             .collect();
         users.sort_by(|a, b| a.name.cmp(&b.name));
@@ -503,6 +515,9 @@ impl<'a> Accounts<'a> {
             .collect();
         others.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(Overview {
+            global: GlobalRules {
+                password_level: self.policy.level,
+            },
             users,
             others,
             groups,
@@ -771,6 +786,44 @@ impl<'a> Accounts<'a> {
             .map_err(|e| AccountError::new(ErrorKind::Failed, e))
     }
 
+    /// The password policy of an account: the global one, as the account's own requirement changes it.
+    fn policy_of(&self, name: &str) -> crate::auth::PasswordPolicy {
+        let rule = self
+            .web
+            .get(name)
+            .ok()
+            .flatten()
+            .and_then(|r| r.password_level);
+        self.policy.for_account(rule)
+    }
+
+    /// Sets what an account asks of its password. Only the administrator changes their own.
+    ///
+    /// # Errors
+    /// If the user has no login for the interface, or the file cannot be written.
+    pub fn set_password_rule(
+        &self,
+        actor: &str,
+        target: &str,
+        rule: Option<crate::auth::LevelRule>,
+    ) -> Result<(), AccountError> {
+        if actor == target && actor != ADMIN {
+            return Err(AccountError::new(
+                ErrorKind::Forbidden,
+                "you cannot change what is asked of your own password",
+            ));
+        }
+        if rule == Some(crate::auth::LevelRule::Exempt) && self.policy.level == crate::auth::PasswordLevel::Weak {
+            return Err(AccountError::new(
+                ErrorKind::Invalid,
+                "there is nothing to be exempt from: the global level of passwords is weak",
+            ));
+        }
+        self.web
+            .set_password_rule(target, rule)
+            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+    }
+
     /// Sets what a user may do in the interface. Nobody can give or take away a permission they do not have
     /// themselves (the ones that stay as they are do not matter), and only the administrator can change their own.
     ///
@@ -856,7 +909,7 @@ impl<'a> Accounts<'a> {
         password: &str,
         confirmed: bool,
     ) -> Result<(), AccountError> {
-        self.policy
+        self.policy_of(name)
             .check(password)
             .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
         let _lock = CHANGE_LOCK
@@ -914,7 +967,7 @@ impl<'a> Accounts<'a> {
         password: &str,
         confirmed: bool,
     ) -> Result<(), AccountError> {
-        self.policy
+        self.policy_of(name)
             .check(password)
             .map_err(|e| AccountError::new(ErrorKind::Invalid, e.to_string()))?;
         let _lock = CHANGE_LOCK

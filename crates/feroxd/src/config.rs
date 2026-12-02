@@ -159,6 +159,8 @@ pub struct Config {
     pub password_min_length: u16,
     /// Most characters in a password.
     pub password_max_length: u16,
+    /// How strong a password must be: `weak` (its length only), `medium` or `high`.
+    pub password_level: auth::PasswordLevel,
     /// Wrong passwords per minute from one address before it is paused.
     pub login_failures_per_address: u16,
     /// Wrong passwords per minute from everybody together before every login is paused.
@@ -196,6 +198,7 @@ impl Default for Config {
             session_hours: 24 * 365,
             password_min_length: auth::DEFAULT_PASSWORD_MIN,
             password_max_length: auth::DEFAULT_PASSWORD_MAX,
+            password_level: auth::PasswordLevel::Weak,
             login_failures_per_address: auth::DEFAULT_FAILURES_PER_ADDRESS,
             login_failures_total: auth::DEFAULT_FAILURES_TOTAL,
             log_dir: PathBuf::from("/var/log/feroxd"),
@@ -429,6 +432,7 @@ impl Config {
         PasswordPolicy {
             min: self.password_min_length,
             max: self.password_max_length,
+            level: self.password_level,
         }
     }
 
@@ -477,6 +481,8 @@ pub struct Settings {
     pub password_min_length: u16,
     /// Most characters in a password.
     pub password_max_length: u16,
+    /// How strong a password must be.
+    pub password_level: auth::PasswordLevel,
     /// Wrong passwords per minute from one address.
     pub login_failures_per_address: u16,
     /// Wrong passwords per minute from everybody together.
@@ -518,6 +524,7 @@ impl Config {
             session_hours: self.session_hours,
             password_min_length: self.password_min_length,
             password_max_length: self.password_max_length,
+            password_level: self.password_level,
             login_failures_per_address: self.login_failures_per_address,
             login_failures_total: self.login_failures_total,
             log_dir: self.log_dir.display().to_string(),
@@ -574,6 +581,9 @@ password = \"{password}\"
 # How many characters a password has: at least 1, at most 65535.
 # password_min_length = 5
 # password_max_length = 128
+# How strong a password must be: \"weak\" (its length only), \"medium\" (8 characters, a letter and a digit) or
+# \"high\" (12 characters, lower case, upper case, a digit and a symbol). An account can ask for more, or be exempt.
+# password_level = \"weak\"
 
 # Protection against password guessing, per minute: wrong passwords from one address, and from everybody together
 # (a botnet). Past the first, that address is paused; past the second, every login is paused.
@@ -646,6 +656,7 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("session_hours", false),
     ("password_min_length", true),
     ("password_max_length", true),
+    ("password_level", true),
     ("login_failures_per_address", false),
     ("login_failures_total", false),
     ("log_dir", false),

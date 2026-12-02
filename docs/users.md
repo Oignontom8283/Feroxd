@@ -78,3 +78,26 @@ feroxd share set Photos --read-only --no-guest
 
 A new share is open to **nobody** until you choose: `--user` for some users or groups, `--everyone` for everybody who
 has a password for the shares. The web interface does the same (Shares, then Edit). See [shares.md](shares.md).
+
+## Strength of passwords
+
+The setting `password_level` (Settings, **Password level**) asks every new password to reach a level:
+
+| Level | A password needs |
+|---|---|
+| `weak` (default) | only the number of characters (`password_min_length`) |
+| `medium` | 8 characters, with a letter and a digit |
+| `high` | 12 characters, with a lower case letter, an upper case letter, a digit and a symbol |
+
+It applies when a password is chosen (a new user, a reset, a change of one's own password); the passwords already set are
+not asked again. When a password is refused, the answer says what is missing.
+
+An account can be asked for more than the global level, or be let off it. This is not a permission: it is kept apart
+(Users, **Requirements**, or `feroxd user require NAME --password-level LEVEL`):
+
+- `medium` or `high`: this account needs at least that level (the stronger of it and the global level counts);
+- `exempt`: this account does not need the global level, only the length. It can only be chosen while the global level is
+  above `weak`;
+- `none`: nothing more than the global level.
+
+Only the administrator changes the requirements of their own account.

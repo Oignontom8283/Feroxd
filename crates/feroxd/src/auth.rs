@@ -6,6 +6,7 @@
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
@@ -32,6 +33,8 @@ pub enum AuthError {
     TooShort(u16),
     /// The password has more characters than the maximum.
     TooLong(u16),
+    /// The password does not reach the level asked.
+    TooWeak(PasswordLevel),
 }
 
 impl fmt::Display for AuthError {
@@ -45,6 +48,12 @@ impl fmt::Display for AuthError {
             Self::TooLong(max) => {
                 write!(f, "the password must have at most {max} characters")
             }
+            Self::TooWeak(level) => write!(
+                f,
+                "the password is too weak: a {} password {}",
+                level.as_str(),
+                level.describe()
+            ),
         }
     }
 }
@@ -136,13 +145,86 @@ pub fn is_valid_hash(text: &str) -> bool {
     })
 }
 
-/// How many characters a password must have. Counts are `u16`: no size that depends on the machine.
+/// How strong a password must be, beyond its number of characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PasswordLevel {
+    /// Only the number of characters (`password_min_length`).
+    #[default]
+    Weak,
+    /// 8 characters at least, with a letter and a digit.
+    Medium,
+    /// 12 characters at least, with a lower case letter, an upper case letter, a digit and a symbol.
+    High,
+}
+
+impl PasswordLevel {
+    /// The word of the files and of the interface.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Weak => "weak",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// What the level asks, as the end of a sentence.
+    #[must_use]
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Weak => "needs nothing more than its length",
+            Self::Medium => "has at least 8 characters, with a letter and a digit",
+            Self::High => {
+                "has at least 12 characters, with a lower case letter, an upper case letter, a digit and a symbol"
+            }
+        }
+    }
+
+    /// Does the password reach this level?
+    #[must_use]
+    pub fn accepts(self, password: &str) -> bool {
+        let count = password.chars().count();
+        let letter = password.chars().any(char::is_alphabetic);
+        let digit = password.chars().any(|c| c.is_ascii_digit());
+        let lower = password.chars().any(char::is_lowercase);
+        let upper = password.chars().any(char::is_uppercase);
+        let symbol = password
+            .chars()
+            .any(|c| !c.is_alphanumeric() && !c.is_whitespace());
+        match self {
+            Self::Weak => true,
+            Self::Medium => count >= 8 && letter && digit,
+            Self::High => count >= 12 && lower && upper && digit && symbol,
+        }
+    }
+}
+
+/// What one account asks of its password, beside what everybody must do (it is not a permission).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LevelRule {
+    /// At least this level (more than the global one: the stronger of the two counts).
+    Weak,
+    /// See [`PasswordLevel::Medium`].
+    Medium,
+    /// See [`PasswordLevel::High`].
+    High,
+    /// This account does not need the global level (only its length counts). Only meaningful while the global level
+    /// is above weak.
+    Exempt,
+}
+
+/// How many characters a password must have, and how strong it must be. Counts are `u16`: no size that depends on
+/// the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PasswordPolicy {
     /// Fewest characters (at least 1).
     pub min: u16,
     /// Most characters.
     pub max: u16,
+    /// How strong it must be.
+    pub level: PasswordLevel,
 }
 
 impl Default for PasswordPolicy {
@@ -150,15 +232,29 @@ impl Default for PasswordPolicy {
         Self {
             min: DEFAULT_PASSWORD_MIN,
             max: DEFAULT_PASSWORD_MAX,
+            level: PasswordLevel::Weak,
         }
     }
 }
 
 impl PasswordPolicy {
-    /// Refuses a new password that is too short or too long.
+    /// The policy of one account: the global level, raised by what the account asks, or dropped by its exemption.
+    #[must_use]
+    pub fn for_account(self, rule: Option<LevelRule>) -> Self {
+        let level = match rule {
+            None => self.level,
+            Some(LevelRule::Exempt) => PasswordLevel::Weak,
+            Some(LevelRule::Weak) => self.level,
+            Some(LevelRule::Medium) => self.level.max(PasswordLevel::Medium),
+            Some(LevelRule::High) => PasswordLevel::High,
+        };
+        Self { level, ..self }
+    }
+
+    /// Refuses a new password that is too short, too long or too weak.
     ///
     /// # Errors
-    /// [`AuthError::TooShort`] or [`AuthError::TooLong`].
+    /// [`AuthError::TooShort`], [`AuthError::TooLong`] or [`AuthError::TooWeak`].
     pub fn check(&self, password: &str) -> Result<(), AuthError> {
         // counted in characters, and saturated: a huge text is just "more than the maximum"
         let n = u32::try_from(password.chars().count()).unwrap_or(u32::MAX);
@@ -166,6 +262,8 @@ impl PasswordPolicy {
             Err(AuthError::TooShort(self.min))
         } else if n > u32::from(self.max) {
             Err(AuthError::TooLong(self.max))
+        } else if !self.level.accepts(password) {
+            Err(AuthError::TooWeak(self.level))
         } else {
             Ok(())
         }
@@ -553,7 +651,11 @@ mod tests {
 
     #[test]
     fn a_new_password_must_have_the_right_number_of_characters() {
-        let policy = PasswordPolicy { min: 5, max: 8 };
+        let policy = PasswordPolicy {
+            min: 5,
+            max: 8,
+            ..PasswordPolicy::default()
+        };
         assert!(matches!(policy.check("tiny"), Err(AuthError::TooShort(5))));
         assert!(policy.check("fives").is_ok());
         assert!(policy.check("eight888").is_ok());
@@ -563,12 +665,21 @@ mod tests {
         ));
         // characters, not bytes
         assert!(policy.check("éééééééé").is_ok());
-        assert!(PasswordPolicy { min: 1, max: 1 }.check("x").is_ok());
+        assert!(
+            PasswordPolicy {
+                min: 1,
+                max: 1,
+                ..PasswordPolicy::default()
+            }
+            .check("x")
+            .is_ok()
+        );
         assert!(PasswordPolicy::default().check(&"x".repeat(129)).is_err());
         assert_eq!(
             PasswordPolicy {
                 min: 1,
-                max: u16::MAX
+                max: u16::MAX,
+                ..PasswordPolicy::default()
             }
             .request_bytes(),
             263_164
@@ -674,6 +785,38 @@ mod tests {
         second.revoke(&token);
         let third = Sessions::new(Duration::from_secs(3600)).with_store(file);
         assert!(third.user_of(&token).is_none());
+    }
+
+    #[test]
+    fn the_level_of_a_password_and_what_an_account_asks_of_it() {
+        let global = |level| PasswordPolicy {
+            level,
+            ..PasswordPolicy::default()
+        };
+        // weak: only the length
+        assert!(global(PasswordLevel::Weak).check("abcdef").is_ok());
+        // medium: 8 characters, a letter and a digit
+        let medium = global(PasswordLevel::Medium);
+        assert!(matches!(medium.check("abcdefgh"), Err(AuthError::TooWeak(_))));
+        assert!(matches!(medium.check("12345678"), Err(AuthError::TooWeak(_))));
+        assert!(medium.check("abcdefg1").is_ok());
+        assert!(matches!(medium.check("abc12"), Err(AuthError::TooWeak(_))));
+        // high: 12 characters, lower, upper, digit, symbol
+        let high = global(PasswordLevel::High);
+        assert!(high.check("Abcdefghij1").is_err());
+        assert!(high.check("Abcdefghijk1").is_err(), "no symbol");
+        assert!(high.check("Abcdefghij1!").is_ok());
+        assert!(high.check("abcdefghij1!").is_err(), "no upper case");
+        // an account can ask for more, never less than the global level, unless it is exempt
+        let weak = global(PasswordLevel::Weak);
+        assert_eq!(weak.for_account(Some(LevelRule::Medium)).level, PasswordLevel::Medium);
+        assert_eq!(high.for_account(Some(LevelRule::Medium)).level, PasswordLevel::High);
+        assert_eq!(high.for_account(Some(LevelRule::Weak)).level, PasswordLevel::High);
+        assert_eq!(high.for_account(Some(LevelRule::Exempt)).level, PasswordLevel::Weak);
+        assert_eq!(high.for_account(None).level, PasswordLevel::High);
+        // the message says what is missing
+        let text = AuthError::TooWeak(PasswordLevel::Medium).to_string();
+        assert!(text.contains("letter and a digit"), "{text}");
     }
 
     const A: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 10));

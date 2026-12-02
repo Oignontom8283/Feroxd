@@ -28,6 +28,8 @@ pub struct Record {
     pub hashed_password: String,
     /// What the user may do.
     pub permissions: Vec<String>,
+    /// What this account asks of its password, beside the global level (not a permission).
+    pub password_level: Option<crate::auth::LevelRule>,
 }
 
 /// What a person chose to see, kept apart from their permissions.
@@ -399,6 +401,38 @@ impl WebUsers {
                 array.push(p.as_str());
             }
             user["permissions"] = value(array);
+            Ok(())
+        })
+    }
+
+    /// Sets what an account asks of its password (`None`: nothing more than the global level).
+    ///
+    /// # Errors
+    /// If the user has no login, or the file cannot be read or written.
+    pub fn set_password_rule(
+        &self,
+        name: &str,
+        rule: Option<crate::auth::LevelRule>,
+    ) -> Result<(), String> {
+        self.edit(|users| {
+            let user = users
+                .get_mut(name)
+                .and_then(Item::as_table_mut)
+                .ok_or_else(|| format!("{name} has no login for the interface"))?;
+            match rule {
+                Some(r) => {
+                    let word = match r {
+                        crate::auth::LevelRule::Weak => "weak",
+                        crate::auth::LevelRule::Medium => "medium",
+                        crate::auth::LevelRule::High => "high",
+                        crate::auth::LevelRule::Exempt => "exempt",
+                    };
+                    user["password_level"] = value(word);
+                }
+                None => {
+                    user.remove("password_level");
+                }
+            }
             Ok(())
         })
     }

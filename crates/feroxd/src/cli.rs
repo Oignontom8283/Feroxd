@@ -129,6 +129,14 @@ pub enum UserAction {
         #[arg(long)]
         all: bool,
     },
+    /// Change what is asked of an account, beside its permissions: the level of its password
+    Require {
+        /// The user
+        name: String,
+        /// `medium` or `high` (at least that level), `exempt` (not the global level), or `none` (nothing more)
+        #[arg(long, value_name = "LEVEL")]
+        password_level: String,
+    },
     /// Show or change what a user may do in the interface (a new user may do nothing)
     Perms {
         /// The user
@@ -787,6 +795,29 @@ pub fn main() -> ExitCode {
                 remove,
                 none,
             } => user_perms(&cli, name, set, add, remove, *none),
+            UserAction::Require {
+                name,
+                password_level,
+            } => {
+                let rule = match password_level.as_str() {
+                    "none" => None,
+                    "weak" => Some(crate::auth::LevelRule::Weak),
+                    "medium" => Some(crate::auth::LevelRule::Medium),
+                    "high" => Some(crate::auth::LevelRule::High),
+                    "exempt" => Some(crate::auth::LevelRule::Exempt),
+                    other => {
+                        return report_error(
+                            &cli,
+                            &format!("{other:?} is not a level: none, medium, high or exempt"),
+                        );
+                    }
+                };
+                account_change(
+                    &cli,
+                    &format!("what is asked of the password of {name} changed"),
+                    |a| a.set_password_rule(ADMIN, name, rule),
+                )
+            }
             UserAction::Revoke { name, confirm } => account_change(
                 &cli,
                 &format!("account {name} can no longer open shares"),
@@ -2489,6 +2520,7 @@ fn config_show(cli: &Cli) -> ExitCode {
             "session_hours": config.session_hours,
             "password_min_length": config.password_min_length,
             "password_max_length": config.password_max_length,
+            "password_level": config.password_level.as_str(),
             "login_failures_per_address": config.login_failures_per_address,
             "login_failures_total": config.login_failures_total,
             "log_dir": config.log_dir.display().to_string(),
@@ -2522,6 +2554,7 @@ fn config_show(cli: &Cli) -> ExitCode {
         println!("session_hours = {}", config.session_hours);
         println!("password_min_length = {}", config.password_min_length);
         println!("password_max_length = {}", config.password_max_length);
+        println!("password_level = {}", config.password_level.as_str());
         println!(
             "login_failures_per_address = {}",
             config.login_failures_per_address
@@ -2966,6 +2999,7 @@ mod tests {
                 samba: Some(true),
                 web_login: false,
                 permissions: vec![],
+                password_level: None,
             },
             UserInfo {
                 name: "paul".to_owned(),
@@ -2974,6 +3008,7 @@ mod tests {
                 samba: Some(false),
                 web_login: true,
                 permissions: vec!["shares.view".to_owned()],
+                password_level: None,
             },
             UserInfo {
                 name: "zoe".to_owned(),
@@ -2982,6 +3017,7 @@ mod tests {
                 samba: None,
                 web_login: false,
                 permissions: vec![],
+                password_level: None,
             },
         ];
         let text = format_users(&users);
