@@ -853,7 +853,9 @@ impl<'a> Accounts<'a> {
                 "you cannot change what is asked of your own password",
             ));
         }
-        if rule == Some(crate::auth::LevelRule::Exempt) && self.policy.level == crate::auth::PasswordLevel::Weak {
+        if rule == Some(crate::auth::LevelRule::Exempt)
+            && self.policy.level == crate::auth::PasswordLevel::Weak
+        {
             return Err(AccountError::new(
                 ErrorKind::Invalid,
                 "there is nothing to be exempt from: the global level of passwords is weak",

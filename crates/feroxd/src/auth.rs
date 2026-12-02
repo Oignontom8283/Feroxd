@@ -797,8 +797,14 @@ mod tests {
         assert!(global(PasswordLevel::Weak).check("abcdef").is_ok());
         // medium: 8 characters, a letter and a digit
         let medium = global(PasswordLevel::Medium);
-        assert!(matches!(medium.check("abcdefgh"), Err(AuthError::TooWeak(_))));
-        assert!(matches!(medium.check("12345678"), Err(AuthError::TooWeak(_))));
+        assert!(matches!(
+            medium.check("abcdefgh"),
+            Err(AuthError::TooWeak(_))
+        ));
+        assert!(matches!(
+            medium.check("12345678"),
+            Err(AuthError::TooWeak(_))
+        ));
         assert!(medium.check("abcdefg1").is_ok());
         assert!(matches!(medium.check("abc12"), Err(AuthError::TooWeak(_))));
         // high: 12 characters, lower, upper, digit, symbol
@@ -809,10 +815,22 @@ mod tests {
         assert!(high.check("abcdefghij1!").is_err(), "no upper case");
         // an account can ask for more, never less than the global level, unless it is exempt
         let weak = global(PasswordLevel::Weak);
-        assert_eq!(weak.for_account(Some(LevelRule::Medium)).level, PasswordLevel::Medium);
-        assert_eq!(high.for_account(Some(LevelRule::Medium)).level, PasswordLevel::High);
-        assert_eq!(high.for_account(Some(LevelRule::Weak)).level, PasswordLevel::High);
-        assert_eq!(high.for_account(Some(LevelRule::Exempt)).level, PasswordLevel::Weak);
+        assert_eq!(
+            weak.for_account(Some(LevelRule::Medium)).level,
+            PasswordLevel::Medium
+        );
+        assert_eq!(
+            high.for_account(Some(LevelRule::Medium)).level,
+            PasswordLevel::High
+        );
+        assert_eq!(
+            high.for_account(Some(LevelRule::Weak)).level,
+            PasswordLevel::High
+        );
+        assert_eq!(
+            high.for_account(Some(LevelRule::Exempt)).level,
+            PasswordLevel::Weak
+        );
         assert_eq!(high.for_account(None).level, PasswordLevel::High);
         // the message says what is missing
         let text = AuthError::TooWeak(PasswordLevel::Medium).to_string();

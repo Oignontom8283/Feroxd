@@ -68,6 +68,9 @@ function upload(url, data, onProgress) {
 export const api = {
   health: () => request("GET", "/api/health"),
   login: (username, password, code = "") => request("POST", "/api/login", { username, password, code }),
+  makeLink: (name, body) => request("POST", `/api/users/${encodeURIComponent(name)}/link`, body),
+  linkLook: (token) => request("GET", `/api/link/${encodeURIComponent(token)}`),
+  linkRedeem: (token, password) => request("POST", "/api/link/redeem", { token, password }),
   totpStatus: () => request("GET", "/api/me/totp"),
   totpBegin: () => request("POST", "/api/me/totp/begin", {}),
   totpConfirm: (code) => request("POST", "/api/me/totp/confirm", { code }),

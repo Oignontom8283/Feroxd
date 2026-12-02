@@ -666,3 +666,4 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .qr { display: block; width: 200px; height: 200px; margin: 0 auto 8px; background: #fff; border-radius: 4px; image-rendering: pixelated; }
 .totp-secret { word-break: break-all; user-select: all; }
 .recovery { columns: 2; margin: 8px 0; padding: 8px 12px; user-select: all; font-family: ui-monospace, monospace; }
+.link-url { width: 100%; }

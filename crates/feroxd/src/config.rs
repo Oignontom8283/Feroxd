@@ -807,6 +807,20 @@ pub fn store_admin_disabled(path: &Path) -> Result<(), ConfigError> {
         .map_err(|e| ConfigError::Write(path.to_owned(), e))
 }
 
+/// Turns the administrator of the file back on (`admin_enabled = true`), keeping the rest of the file.
+///
+/// # Errors
+/// If the file cannot be read, understood or written.
+pub fn store_admin_enabled(path: &Path) -> Result<(), ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_owned(), e))?;
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| ConfigError::Parse(e.to_string()))?;
+    doc.remove("admin_enabled");
+    crate::fsutil::write_private(path, &doc.to_string())
+        .map_err(|e| ConfigError::Write(path.to_owned(), e))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

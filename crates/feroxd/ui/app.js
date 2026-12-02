@@ -5,7 +5,7 @@ import { h, icon, clear, movable } from "./dom.js";
 import { api, ApiError } from "./api.js";
 import { initLanguage, t, lang, setLanguage } from "./i18n.js";
 import * as fmt from "./format.js";
-import { grid, button, dropdown, openDialog, notice, toast, pageBar } from "./components.js";
+import { grid, button, dropdown, openDialog, notice, toast, pageBar, field } from "./components.js";
 import { can, canAny, setMe, whoAmI } from "./perm.js";
 import { splitter } from "./splitter.js";
 import { totpSetup } from "./totp.js";
@@ -84,6 +84,12 @@ async function boot() {
     app.health = await api.health();
   } catch {
     showUnreachable();
+    return;
+  }
+  // a one-time link (#/link/TOKEN) is answered whatever the state of the login
+  const link = location.hash.match(/^#\/link\/([0-9a-f]{64})$/);
+  if (link) {
+    showRedeem(link[1]);
     return;
   }
   try {
@@ -268,6 +274,65 @@ function showLogin(message = "") {
   clear(root).append(h("div", { class: "login-bg" }, form));
   movable(form, form.querySelector("header"));
   username.focus();
+}
+
+/** Choosing a new password with a one-time link, without logging in. */
+async function showRedeem(token) {
+  stopTimers();
+  const leave = (message) => {
+    location.hash = "";
+    if (message) toast(message);
+    boot();
+  };
+  let info;
+  try {
+    info = await api.linkLook(token);
+  } catch (e) {
+    clear(root).append(h("div", { class: "login-bg" }, h("div", { class: "login-win" }, h("header", {}, h("h1", {}, `Feroxd – ${t("link.page_title")}`)), h("div", { class: "win-body" }, notice("error", "", e.status === 404 ? t("link.invalid") : e.message)), h("footer", {}, button(t("link.to_login"), { kind: "primary", onClick: () => leave() })))));
+    return;
+  }
+  const first = h("input", { id: "link-pw1", type: "password", autocomplete: "new-password", required: true });
+  const second = h("input", { id: "link-pw2", type: "password", autocomplete: "new-password", required: true });
+  const error = h("p", { class: "win-error", role: "alert" });
+  error.hidden = true;
+  const submit = h("button", { type: "submit", class: "btn primary" }, t("link.choose"));
+  const form = h(
+    "form",
+    {
+      class: "login-win",
+      onsubmit: async (event) => {
+        event.preventDefault();
+        error.hidden = true;
+        if (first.value !== second.value) {
+          error.textContent = t("account.password.differ");
+          error.hidden = false;
+          return;
+        }
+        submit.disabled = true;
+        try {
+          await api.linkRedeem(token, first.value);
+          leave(t("link.done"));
+        } catch (e) {
+          error.textContent = e.message;
+          error.hidden = false;
+          submit.disabled = false;
+        }
+      },
+    },
+    h("header", {}, h("img", { src: "/logo.svg", alt: "", width: "20", height: "20" }), h("h1", {}, `Feroxd – ${t("link.page_title")}`)),
+    h(
+      "div",
+      { class: "win-body" },
+      h("div", { class: "frow" }, h("label", {}, t("login.username")), h("div", { class: "fcontrol" }, h("strong", {}, info.user))),
+      field("link-pw1", t("account.password.new"), first, t("account.password.help", { min: info.password_min_length, max: info.password_max_length })),
+      field("link-pw2", t("account.password.repeat"), second),
+    ),
+    error,
+    h("footer", {}, submit),
+  );
+  clear(root).append(h("div", { class: "login-bg" }, form));
+  movable(form, form.querySelector("header"));
+  first.focus();
 }
 
 /** The one-time code is required of this account and not set up: nothing else is open until it is. */

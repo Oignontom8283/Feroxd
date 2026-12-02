@@ -59,8 +59,12 @@ pub async fn second_step(state: &Shared, user: &str, code: &str, ip: IpAddr) -> 
     if code.trim().is_empty() {
         return Step::NeedCode;
     }
-    if let Some(step) = totp::verify(&record.totp_secret, code, auth::unix_now(), record.totp_last)
-    {
+    if let Some(step) = totp::verify(
+        &record.totp_secret,
+        code,
+        auth::unix_now(),
+        record.totp_last,
+    ) {
         let _ = state.webusers.set_second_step(user, |s| s.last = step);
         return Step::Pass;
     }
@@ -91,7 +95,12 @@ struct Status {
 }
 
 async fn status(State(state): State<Shared>, who: Authed) -> Json<Status> {
-    let record = state.webusers.get(&who.user).ok().flatten().unwrap_or_default();
+    let record = state
+        .webusers
+        .get(&who.user)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     Json(Status {
         enabled: record.has_totp(),
         required: state.totp_required_for(&who.user),
@@ -130,7 +139,7 @@ async fn begin(State(state): State<Shared>, who: Authed) -> Result<Json<Begun>, 
         .set_second_step(&who.user, |s| s.pending.clone_from(&secret))
         .map_err(|e| internal(&e))?;
     let uri = totp::otpauth_uri(&who.user, "Feroxd", &secret);
-    let qr = totp::qr_svg(&uri).map_err(|e| internal(&e))?;
+    let qr = crate::qr::qr_svg(&uri).map_err(|e| internal(&e))?;
     Ok(Json(Begun { secret, uri, qr }))
 }
 
@@ -152,7 +161,12 @@ async fn confirm(
     who: Authed,
     Json(body): Json<CodeBody>,
 ) -> Result<Json<Confirmed>, ApiError> {
-    let record = state.webusers.get(&who.user).ok().flatten().unwrap_or_default();
+    let record = state
+        .webusers
+        .get(&who.user)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     if record.totp_pending.is_empty() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -206,7 +220,10 @@ async fn password_is(state: &Shared, user: &str, password: String) -> Result<(),
     if ok {
         Ok(())
     } else {
-        Err(ApiError::new(StatusCode::FORBIDDEN, "the password is not the right one"))
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "the password is not the right one",
+        ))
     }
 }
 
@@ -227,9 +244,10 @@ async fn disable(
         .webusers
         .set_second_step(&who.user, |s| *s = crate::webusers::SecondStep::default())
         .map_err(|e| internal(&e))?;
-    state
-        .journal
-        .info("login", &format!("{} turned the one-time code off", who.user));
+    state.journal.info(
+        "login",
+        &format!("{} turned the one-time code off", who.user),
+    );
     Ok(Json(Changed {
         ok: true,
         warning: None,
@@ -243,7 +261,10 @@ async fn recovery(
     Json(body): Json<PasswordBody>,
 ) -> Result<Json<Confirmed>, ApiError> {
     if !state.totp_enabled_for(&who.user) {
-        return Err(ApiError::new(StatusCode::CONFLICT, "no one-time code is set up"));
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no one-time code is set up",
+        ));
     }
     password_is(&state, &who.user, body.password).await?;
     let (given, kept) = totp::new_recovery_codes().map_err(|e| internal(&e))?;

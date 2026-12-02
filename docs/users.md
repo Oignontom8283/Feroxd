@@ -122,3 +122,28 @@ and WebDAV still use the password.
   limit of failures per address.
 - A lost phone and lost recovery codes: `feroxd user totp-reset NAME` (as root on the machine) forgets the code of the
   account, which sets it up again at its next login. This works for `admin` too.
+
+## One-time links
+
+To give somebody a new password without knowing the old one (a first login, a forgotten password, a lost phone), make a
+**one-time link**: Users, select the account, **One-time link**. Choose how long it works (15 minutes by default, a week
+at most) and the address of the interface as the person will reach it (a domain, or an IP address and port); the window
+shows the link and a QR code of it, to send. The person opens it, chooses a new password (it must follow the level asked,
+see above), and the link is used up: it works once. Their other logins end. With **Also forget the one-time code**, the
+code of their authenticator is forgotten too (they set it up again).
+
+The link carries a long random secret after the `#`, which a browser never sends to a server; Feroxd keeps only a
+fingerprint of it, until it ends. A new link for the same account replaces the old one. Making one is written in the
+journal.
+
+### The account `admin`
+
+`admin` has a link too (Users, **admin**, needs the permission `*`), and `root` can make one on the machine, which is how
+a lost administrator password is recovered without editing a file:
+
+```
+feroxd admin enable            # only if the account was turned off (admin_enabled = false)
+feroxd admin link              # prints the link; --minutes 5, --base https://nas.example.org, --reset-totp
+```
+
+The account must be turned on first: a link for a turned off account is refused.

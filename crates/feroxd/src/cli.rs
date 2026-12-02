@@ -59,6 +59,11 @@ pub enum Command {
     },
     /// Set the administrator password in the configuration file (reads one line on the standard input)
     SetPassword,
+    /// The account `admin` of the configuration file: turn it back on, or make a one-time link to choose a new password
+    Admin {
+        #[command(subcommand)]
+        action: AdminAction,
+    },
     /// Look at the configuration file
     Config {
         #[command(subcommand)]
@@ -630,6 +635,14 @@ pub fn main() -> ExitCode {
         Command::Disks => disks(&cli),
         Command::CheckPath { path } => check_path(&cli, path),
         Command::SetPassword => set_password(&cli.config),
+        Command::Admin { action } => match action {
+            AdminAction::Enable => admin_enable(&cli),
+            AdminAction::Link {
+                minutes,
+                base,
+                reset_totp,
+            } => admin_link(&cli, *minutes, base.as_deref(), *reset_totp),
+        },
         Command::Config { action } => match action {
             ConfigAction::Path => {
                 println!("{}", cli.config.display());
@@ -2351,7 +2364,10 @@ fn user_totp_reset(cli: &Cli, name: &str) -> ExitCode {
     match web.set_second_step(name, |s| *s = crate::webusers::SecondStep::default()) {
         Ok(()) => {
             if let Some(j) = journal_of(cli) {
-                j.warn("accounts", &format!("the one-time code of {name} was forgotten (command line)"));
+                j.warn(
+                    "accounts",
+                    &format!("the one-time code of {name} was forgotten (command line)"),
+                );
             }
             tell_service_of(cli);
             print_applied(
@@ -2525,6 +2541,103 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
 }
 
 // ---------------------------------------------------------------------------------------- configuration
+
+/// What `feroxd admin` does.
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+pub enum AdminAction {
+    /// Turn the account admin back on (`admin_enabled` in the configuration file), after it was turned off
+    Enable,
+    /// Make a one-time link that lets whoever opens it choose a new administrator password (and, with
+    /// --reset-totp, forget the one-time code). The account must be turned on first
+    Link {
+        /// How long the link works, in minutes (15 by default, a week at most)
+        #[arg(long, default_value_t = crate::links::DEFAULT_MINUTES)]
+        minutes: u32,
+        /// The address of the interface as it is reached (https://nas.example.org); by default this machine's name
+        #[arg(long)]
+        base: Option<String>,
+        /// Also forget the one-time code of the account
+        #[arg(long)]
+        reset_totp: bool,
+    },
+}
+
+fn admin_enable(cli: &Cli) -> ExitCode {
+    if let Err(e) = config::store_admin_enabled(&cli.config) {
+        return fail(&describe(&e));
+    }
+    tell_service_of(cli);
+    print_applied(
+        cli,
+        "the account admin is turned on",
+        None,
+        serde_json::json!({}),
+    );
+    ExitCode::SUCCESS
+}
+
+/// Where the interface is reached, as best the machine knows: its name, and the port of HTTPS or of plain HTTP.
+fn default_base(config: &Config, config_path: &Path) -> String {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "localhost".to_owned());
+    let https = config.cert_files(config_path).is_some();
+    let addr = if https {
+        config.https_addr().ok()
+    } else {
+        config.bind_addr().ok()
+    };
+    let port = addr.map_or(80, |a| a.port());
+    let scheme = if https { "https" } else { "http" };
+    if (https && port == 443) || (!https && port == 80) {
+        format!("{scheme}://{name}")
+    } else {
+        format!("{scheme}://{name}:{port}")
+    }
+}
+
+fn admin_link(cli: &Cli, minutes: u32, base: Option<&str>, reset_totp: bool) -> ExitCode {
+    let config = match Config::load(&cli.config) {
+        Ok(c) => c,
+        Err(e) => return fail(&describe(&e)),
+    };
+    if !config.admin_enabled {
+        return fail(&format!(
+            "the account admin is turned off: run `feroxd --config {} admin enable` first",
+            cli.config.display()
+        ));
+    }
+    let base = match crate::api::check_link_base(
+        &base.map_or_else(|| default_base(&config, &cli.config), str::to_owned),
+    ) {
+        Ok(b) => b,
+        Err(e) => return fail(&e),
+    };
+    let links = crate::links::Links::in_dir(&config.state_dir);
+    match links.create(ADMIN, minutes, reset_totp, auth::unix_now()) {
+        Ok((token, expires)) => {
+            if let Some(j) = journal_of(cli) {
+                j.warn(
+                    "accounts",
+                    &format!(
+                        "a one-time link for admin was made on the machine ({minutes} minutes)"
+                    ),
+                );
+            }
+            let url = crate::api::link_url(&base, &token);
+            if cli.json {
+                print_json(&serde_json::json!({ "url": url, "expires": expires }));
+            } else {
+                println!("{url}");
+                eprintln!("It works once, for {minutes} minutes.");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&e),
+    }
+}
 
 fn set_password(config_path: &Path) -> ExitCode {
     // The file must be understood before it is modified.

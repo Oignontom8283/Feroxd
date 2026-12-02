@@ -206,6 +206,14 @@ impl AppState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Replaces how the administrator logs in (the password was changed).
+    pub fn set_credentials(&self, credentials: Credentials) {
+        *self
+            .credentials
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = credentials;
+    }
+
     /// Asks every account for a one-time code, or not.
     pub fn set_require_totp(&self, on: bool) {
         *self
@@ -549,6 +557,7 @@ pub fn router(state: Shared) -> Router {
         )
         .merge(files::routes())
         .merge(signin::routes())
+        .merge(recovery::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
         .layer(axum::middleware::from_fn(same_site_only))
@@ -3002,7 +3011,7 @@ async fn account_change(
             state.account_files.1.clone(),
         )
         .with_policy(state.policy())
-            .with_require_totp(state.totp_global())
+        .with_require_totp(state.totp_global())
         .with_shares(&state.shares);
         change(&accounts).map_err(|e| {
             state
@@ -3205,7 +3214,7 @@ async fn accounts_overview(
             state.account_files.1.clone(),
         )
         .with_policy(state.policy())
-            .with_require_totp(state.totp_global())
+        .with_require_totp(state.totp_global())
         .overview()
         .map(|mut overview| {
             // only who may see the users sees what they are allowed to do
@@ -3378,6 +3387,8 @@ async fn member_remove(
 }
 
 pub(crate) mod files;
+mod recovery;
+pub use recovery::{check_base as check_link_base, url_of as link_url};
 mod signin;
 
 #[cfg(test)]
