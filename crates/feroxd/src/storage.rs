@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 pub const VOLUMES_DIR: &str = "/srv/volumes";
 /// Where the file systems to mount at boot are listed.
 pub const FSTAB: &str = "/etc/fstab";
+
+/// The list of arrays mdadm assembles at start. Debian's `AUTO -all` there means an array that is not in it stays
+/// stopped after a restart, and so does what is mounted from it.
+pub const MDADM_CONF: &str = "/etc/mdadm/mdadm.conf";
 const MARK: &str = "# feroxd:volume ";
 const SHORT: Duration = Duration::from_secs(60);
 const LONG: Duration = Duration::from_secs(30 * 60);
@@ -556,6 +560,8 @@ pub struct Storage<'a> {
     settle: Duration,
     /// Where a copy of a partition table is kept before it is changed (none: no copy is made).
     backups: Option<PathBuf>,
+    /// The list of arrays to assemble at start, where a new array is written (none: nothing is written).
+    mdadm_conf: Option<PathBuf>,
 }
 
 impl<'a> Storage<'a> {
@@ -568,6 +574,14 @@ impl<'a> Storage<'a> {
             PathBuf::from(VOLUMES_DIR),
             Duration::from_secs(10),
         )
+        .with_mdadm_conf(PathBuf::from(MDADM_CONF))
+    }
+
+    /// The same, writing the arrays that are made in `file`, so that they are assembled again at the next start.
+    #[must_use]
+    pub fn with_mdadm_conf(mut self, file: PathBuf) -> Self {
+        self.mdadm_conf = Some(file);
+        self
     }
 
     /// Storage with chosen places (for the tests).
@@ -584,6 +598,7 @@ impl<'a> Storage<'a> {
             volumes_dir,
             settle,
             backups: None,
+            mdadm_conf: None,
         }
     }
 
@@ -1145,7 +1160,88 @@ impl<'a> Storage<'a> {
             "--metadata=1.2",
         ];
         args.extend(paths.iter().map(String::as_str));
-        self.run(task, "mdadm", &args, None)
+        self.run(task, "mdadm", &args, None)?;
+        self.remember_array(&device, task)
+    }
+
+    /// The line `mdadm.conf` needs for an array (`ARRAY /dev/md1 metadata=1.2 name=... UUID=...`).
+    fn array_line(&self, device: &str, task: &TaskHandle) -> Result<String, StorageError> {
+        task.log(&format!("$ mdadm --detail --brief {device}"));
+        let out = self
+            .runner
+            .run(
+                "mdadm",
+                &["--detail", "--brief", device],
+                SHORT,
+            )
+            .map_err(|e| StorageError::new(ErrorKind::Failed, format!("mdadm: {e}")))?;
+        out.stdout
+            .lines()
+            .find(|l| l.starts_with("ARRAY ") && l.contains("UUID="))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                StorageError::new(
+                    ErrorKind::Failed,
+                    format!("mdadm did not tell the identity of {device}: {}", out.explanation()),
+                )
+            })
+    }
+
+    /// Writes a new array in the list that mdadm reads at start, unless it is there. Without it, `AUTO -all` leaves
+    /// the array stopped after a restart, and what is mounted from it with it.
+    fn remember_array(&self, device: &str, task: &TaskHandle) -> Result<(), StorageError> {
+        let Some(file) = &self.mdadm_conf else {
+            return Ok(());
+        };
+        let line = self.array_line(device, task)?;
+        let uuid = line
+            .split_whitespace()
+            .find(|w| w.starts_with("UUID="))
+            .unwrap_or_default();
+        let mut text = std::fs::read_to_string(file).unwrap_or_default();
+        if text.split_whitespace().any(|w| w == uuid) {
+            return Ok(());
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        text.push('\n');
+        crate::fsutil::write_atomic(file, &text, 0o644).map_err(|e| {
+            StorageError::new(
+                ErrorKind::Failed,
+                format!(
+                    "the array {device} is made, but it could not be written in {} (it would not be assembled after a restart): {e}",
+                    file.display()
+                ),
+            )
+        })?;
+        task.log(&format!("{device} written in {}", file.display()));
+        Ok(())
+    }
+
+    /// Takes an array out of the list that mdadm reads at start (it is being dissolved).
+    fn forget_array(&self, device: &str, task: &TaskHandle) {
+        let Some(file) = &self.mdadm_conf else {
+            return;
+        };
+        let Ok(line) = self.array_line(device, task) else {
+            return;
+        };
+        let Some(uuid) = line.split_whitespace().find(|w| w.starts_with("UUID=")) else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return;
+        };
+        let kept: Vec<&str> = text
+            .lines()
+            .filter(|l| !(l.starts_with("ARRAY ") && l.split_whitespace().any(|w| w == uuid)))
+            .collect();
+        if kept.len() != text.lines().count() {
+            let _ = crate::fsutil::write_atomic(file, &(kept.join("\n") + "\n"), 0o644);
+            task.log(&format!("{device} taken out of {}", file.display()));
+        }
     }
 
     /// Adds a free disk to an array (a spare, or the replacement of a failed disk). The array may carry the system.
@@ -1208,6 +1304,7 @@ impl<'a> Storage<'a> {
                 format!("{bad:?} is not a device name"),
             ));
         }
+        self.forget_array(&array.path(), task);
         self.raid_stop(array, task)?;
         for member in members {
             self.run(

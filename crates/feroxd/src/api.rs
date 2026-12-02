@@ -1933,6 +1933,12 @@ fn start_storage_task(
             shared.storage_settle,
         )
         .with_backups(shared.state_dir.join("partition-backups"));
+        // the arrays made here are written where mdadm reads them at start (the real machine only)
+        let storage = if shared.runner.is_real() {
+            storage.with_mdadm_conf(std::path::PathBuf::from(crate::storage::MDADM_CONF))
+        } else {
+            storage
+        };
         match work(&storage, &task) {
             Ok(()) => task.succeed(),
             Err(e) => {

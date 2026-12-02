@@ -55,7 +55,8 @@ feroxd raid add md1 sde1 --confirm sde1
 feroxd raid stop md1
 ```
 
-Levels 0, 1, 5, 6 and 10. `raid add` adds a disk as a spare, or as the replacement of a failed disk (the array
+An array that is made is written in `/etc/mdadm/mdadm.conf`, so that it is assembled again at every start (Debian
+assembles nothing that is not listed there), and taken out of it by `raid dissolve`. Levels 0, 1, 5, 6 and 10. `raid add` adds a disk as a spare, or as the replacement of a failed disk (the array
 rebuilds by itself). `raid stop` stops an array that nothing uses; the disks and their data stay as they are. The
 array that carries the system cannot be stopped. `raid dissolve md1 --confirm md1` goes further: it stops the array and
 erases the RAID signature of its members, which are free again (what the array held is lost).
