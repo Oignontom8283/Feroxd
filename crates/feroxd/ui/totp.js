@@ -5,6 +5,20 @@ import { h } from "./dom.js";
 import { t } from "./i18n.js";
 import { api } from "./api.js";
 import { button, field, notice, toast } from "./components.js";
+import { whoAmI } from "./perm.js";
+
+/** The text file of the recovery codes, named after the NAS: `{name}_feroxd-recovery.txt`. */
+function saveCodes(codes) {
+  const me = whoAmI();
+  const name = (me.hostname || location.hostname || "feroxd").replace(/[^A-Za-z0-9._-]/g, "_");
+  const text = [`${t("totp.file_title")} - ${me.hostname || location.hostname}`, `${t("login.username")}: ${me.user}`, new Date().toISOString().slice(0, 16).replace("T", " ") + " UTC", "", t("totp.recovery_text"), "", ...codes, ""].join("\n");
+  const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+  const a = h("a", { href: url, download: `${name}_feroxd-recovery.txt` });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
 
 /** The recovery codes, to keep. */
 export function recoveryCodes(codes) {
@@ -19,7 +33,8 @@ export function recoveryCodes(codes) {
       }
     },
   });
-  return h("div", {}, notice("warn", t("totp.recovery_title"), h("p", {}, t("totp.recovery_text"))), list, h("p", {}, copy));
+  const save = button(t("totp.download"), { iconName: "download", onClick: () => saveCodes(codes) });
+  return h("div", {}, notice("warn", t("totp.recovery_title"), h("p", {}, t("totp.recovery_text"))), list, h("p", { class: "btnrow" }, save, copy));
 }
 
 /**

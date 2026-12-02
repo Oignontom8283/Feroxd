@@ -122,7 +122,7 @@ function configPanel(info, reload) {
       [t("settings.https"), s.certificate || s.cert ? h("code", {}, s.certificate || s.cert) : t("settings.https_off")],
     ]),
     h("form", { class: "settings-form", onsubmit: (e) => e.preventDefault() }, ...rows),
-    editable ? h("p", {}, save, " ", restartButton(reload)) : null,
+    editable ? h("p", { class: "btnrow" }, save, restartButton(reload)) : null,
     editable ? null : h("p", { class: "muted small" }, t("settings.edit_hint")),
   );
 }
