@@ -72,15 +72,24 @@ function requirementsDialog(target, global, reload) {
     h("option", { value: "exempt", disabled: global.password_level === "weak" }, t("req.exempt")),
   );
   level.value = target.password_level && target.password_level !== "weak" ? target.password_level : "";
+  // the one-time code: required of this account whatever the global setting, or exempt (only where it is global)
+  const totp = h(
+    "select",
+    { id: "req-totp" },
+    h("option", { value: "" }, t(global.totp ? "req.totp_global_on" : "req.totp_global_off")),
+    h("option", { value: "required" }, t("req.totp_required")),
+    h("option", { value: "exempt", disabled: !global.totp }, t("req.totp_exempt")),
+  );
+  totp.value = target.totp || "";
   openDialog({
     title: t("req.title", { name: target.name }),
-    body: h("div", {}, field("req-level", t("req.password_level"), level)),
+    body: h("div", {}, field("req-level", t("req.password_level"), level), field("req-totp", t("req.totp"), totp)),
     actions: [
       {
         label: t("users.save"),
         kind: "primary",
         run: async () => {
-          await api.setUserRequirements(target.name, { password_level: level.value || null });
+          await api.setUserRequirements(target.name, { password_level: level.value || null, totp: totp.value || null });
           toast(t("req.saved", { name: target.name }));
           reload();
         },

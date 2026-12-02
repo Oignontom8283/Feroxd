@@ -19,7 +19,10 @@ use std::time::Duration;
 
 /// What an account that must set up its code can still reach.
 pub fn open_to_enrolling(path: &str) -> bool {
-    path == "/api/me" || path == "/api/logout" || path.starts_with("/api/me/totp")
+    path == "/api/me"
+        || path == "/api/permissions"
+        || path == "/api/logout"
+        || path.starts_with("/api/me/totp")
 }
 
 /// The routes of the setting up.

@@ -8,6 +8,7 @@ import * as fmt from "./format.js";
 import { grid, button, dropdown, openDialog, notice, toast, pageBar } from "./components.js";
 import { can, canAny, setMe, whoAmI } from "./perm.js";
 import { splitter } from "./splitter.js";
+import { totpSetup } from "./totp.js";
 import * as home from "./pages/home.js";
 import * as disks from "./pages/disks.js";
 import * as shares from "./pages/shares.js";
@@ -90,7 +91,8 @@ async function boot() {
     const [me, catalog] = await Promise.all([api.me(), api.permissions()]);
     setMe(me, catalog);
     app.hostname = me.hostname || "";
-    showApp();
+    if (me.must_enroll) showEnrollment();
+    else showApp();
   } catch (e) {
     if (e instanceof ApiError && e.status === 401) showLogin();
     else showUnreachable();
@@ -211,6 +213,10 @@ function showLogin(message = "") {
   stopTimers();
   const username = h("input", { id: "username", type: "text", autocomplete: "username", placeholder: "admin", autocapitalize: "none", spellcheck: "false" });
   const password = h("input", { id: "password", type: "password", autocomplete: "current-password", required: true });
+  // asked only once the password is right, for an account that set up an authenticator
+  const code = h("input", { id: "login-code", type: "text", inputmode: "numeric", autocomplete: "one-time-code", maxlength: "11", spellcheck: "false" });
+  const codeRow = h("div", { class: "frow" }, h("label", { for: "login-code" }, t("login.code")), h("div", { class: "fcontrol" }, code));
+  codeRow.hidden = true;
   const error = h("p", { class: "win-error", role: "alert" }, message);
   error.hidden = !message;
   const submit = h("button", { type: "submit", class: "btn primary" }, t("login.submit"));
@@ -229,13 +235,20 @@ function showLogin(message = "") {
         submit.disabled = true;
         error.hidden = true;
         try {
-          await api.login(username.value.trim(), password.value);
+          const answer = await api.login(username.value.trim(), password.value, code.value.trim());
+          if (answer && answer.totp) {
+            codeRow.hidden = false;
+            submit.disabled = false;
+            code.focus();
+            return;
+          }
           boot();
         } catch (e) {
           error.textContent = e.status === 401 ? t("login.wrong") : e.status === 429 ? t("login.wait", { seconds: e.retryAfter || 60 }) : e.message;
           error.hidden = false;
           submit.disabled = false;
-          password.select();
+          if (codeRow.hidden) password.select();
+          else code.select();
         }
       },
     },
@@ -245,6 +258,7 @@ function showLogin(message = "") {
       { class: "win-body" },
       h("div", { class: "frow" }, h("label", { for: "username" }, t("login.username")), h("div", { class: "fcontrol" }, username)),
       h("div", { class: "frow" }, h("label", { for: "password" }, t("login.password")), h("div", { class: "fcontrol" }, password)),
+      codeRow,
       h("div", { class: "frow" }, h("label", { for: "language" }, t("login.language")), h("div", { class: "fcontrol" }, language)),
       h("p", { class: "help" }, t("login.hint")),
     ),
@@ -254,6 +268,20 @@ function showLogin(message = "") {
   clear(root).append(h("div", { class: "login-bg" }, form));
   movable(form, form.querySelector("header"));
   username.focus();
+}
+
+/** The one-time code is required of this account and not set up: nothing else is open until it is. */
+function showEnrollment() {
+  stopTimers();
+  const form = h(
+    "div",
+    { class: "login-win" },
+    h("header", {}, h("img", { src: "/logo.svg", alt: "", width: "20", height: "20" }), h("h1", {}, `Feroxd – ${t("totp.title")}`)),
+    h("div", { class: "win-body" }, totpSetup(() => boot())),
+    h("footer", {}, button(t("app.logout"), { onClick: logout })),
+  );
+  clear(root).append(h("div", { class: "login-bg" }, form));
+  movable(form, form.querySelector("header"));
 }
 
 // ------------------------------------------------------------------------------------------------ frame

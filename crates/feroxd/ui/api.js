@@ -67,7 +67,12 @@ function upload(url, data, onProgress) {
 
 export const api = {
   health: () => request("GET", "/api/health"),
-  login: (username, password) => request("POST", "/api/login", { username, password }),
+  login: (username, password, code = "") => request("POST", "/api/login", { username, password, code }),
+  totpStatus: () => request("GET", "/api/me/totp"),
+  totpBegin: () => request("POST", "/api/me/totp/begin", {}),
+  totpConfirm: (code) => request("POST", "/api/me/totp/confirm", { code }),
+  totpDisable: (password) => request("POST", "/api/me/totp/disable", { password }),
+  totpRecovery: (password) => request("POST", "/api/me/totp/recovery", { password }),
   me: () => request("GET", "/api/me"),
   permissions: () => request("GET", "/api/permissions"),
   changeOwnPassword: (current, password) => request("POST", "/api/me/password", { current, password }),
