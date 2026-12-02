@@ -28,6 +28,7 @@ mod storage;
 mod tar;
 mod thumbs;
 mod tls;
+mod totp;
 mod ui;
 mod updates;
 mod uploads;

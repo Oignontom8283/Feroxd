@@ -68,6 +68,10 @@ pub struct UserInfo {
     pub permissions: Vec<String>,
     /// What this account asks of its password, beside the global level.
     pub password_level: Option<crate::auth::LevelRule>,
+    /// What this account is asked about the one-time code.
+    pub totp: Option<crate::webusers::TotpRule>,
+    /// The account has set up an authenticator.
+    pub totp_enabled: bool,
 }
 
 /// A group created by Feroxd.
@@ -103,6 +107,8 @@ pub struct OtherInfo {
 pub struct GlobalRules {
     /// How strong a password must be.
     pub password_level: crate::auth::PasswordLevel,
+    /// Every account must use a one-time code (unless exempt).
+    pub totp: bool,
 }
 
 /// Users and groups.
@@ -373,6 +379,8 @@ pub struct Accounts<'a> {
     passwd: PathBuf,
     group: PathBuf,
     policy: crate::auth::PasswordPolicy,
+    /// Every account must use a one-time code.
+    require_totp: bool,
     shares: Option<&'a crate::shares::ShareFile>,
 }
 
@@ -393,6 +401,7 @@ impl<'a> Accounts<'a> {
             passwd,
             group,
             policy: crate::auth::PasswordPolicy::default(),
+            require_totp: false,
             shares: None,
         }
     }
@@ -408,6 +417,13 @@ impl<'a> Accounts<'a> {
     #[must_use]
     pub fn with_policy(mut self, policy: crate::auth::PasswordPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Tells whether every account must use a one-time code.
+    #[must_use]
+    pub fn with_require_totp(mut self, on: bool) -> Self {
+        self.require_totp = on;
         self
     }
 
@@ -486,6 +502,8 @@ impl<'a> Accounts<'a> {
                     .map(|r| r.permissions.clone())
                     .unwrap_or_default(),
                 password_level: login_of(&u.name).and_then(|r| r.password_level),
+                totp: login_of(&u.name).and_then(|r| r.totp),
+                totp_enabled: login_of(&u.name).is_some_and(|r| r.has_totp()),
             })
             .collect();
         users.sort_by(|a, b| a.name.cmp(&b.name));
@@ -517,6 +535,7 @@ impl<'a> Accounts<'a> {
         Ok(Overview {
             global: GlobalRules {
                 password_level: self.policy.level,
+                totp: self.require_totp,
             },
             users,
             others,
@@ -797,11 +816,32 @@ impl<'a> Accounts<'a> {
         self.policy.for_account(rule)
     }
 
-    /// Sets what an account asks of its password. Only the administrator changes their own.
+    /// Sets what an account is asked beside its permissions: the level of its password and the one-time code. Only
+    /// the administrator changes their own.
     ///
     /// # Errors
-    /// If the user has no login for the interface, or the file cannot be written.
-    pub fn set_password_rule(
+    /// If the user has no login for the interface, an exemption is asked where there is nothing to be exempt from,
+    /// or the file cannot be written.
+    pub fn set_requirements(
+        &self,
+        actor: &str,
+        target: &str,
+        rule: Option<crate::auth::LevelRule>,
+        totp: Option<crate::webusers::TotpRule>,
+    ) -> Result<(), AccountError> {
+        if totp == Some(crate::webusers::TotpRule::Exempt) && !self.require_totp {
+            return Err(AccountError::new(
+                ErrorKind::Invalid,
+                "there is nothing to be exempt from: the one-time code is not required of everybody",
+            ));
+        }
+        self.set_password_rule(actor, target, rule)?;
+        self.web
+            .set_totp_rule(target, totp)
+            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+    }
+
+    fn set_password_rule(
         &self,
         actor: &str,
         target: &str,

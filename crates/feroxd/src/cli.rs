@@ -135,7 +135,15 @@ pub enum UserAction {
         name: String,
         /// `medium` or `high` (at least that level), `exempt` (not the global level), or `none` (nothing more)
         #[arg(long, value_name = "LEVEL")]
-        password_level: String,
+        password_level: Option<String>,
+        /// `required` (the one-time code is required of this account), `exempt` (not, though it is asked of everybody) or `none`
+        #[arg(long, value_name = "RULE")]
+        totp: Option<String>,
+    },
+    /// Forget the one-time code of an account (it sets one up again at its next login). For a lost authenticator
+    TotpReset {
+        /// The user, or `admin`
+        name: String,
     },
     /// Show or change what a user may do in the interface (a new user may do nothing)
     Perms {
@@ -798,26 +806,9 @@ pub fn main() -> ExitCode {
             UserAction::Require {
                 name,
                 password_level,
-            } => {
-                let rule = match password_level.as_str() {
-                    "none" => None,
-                    "weak" => Some(crate::auth::LevelRule::Weak),
-                    "medium" => Some(crate::auth::LevelRule::Medium),
-                    "high" => Some(crate::auth::LevelRule::High),
-                    "exempt" => Some(crate::auth::LevelRule::Exempt),
-                    other => {
-                        return report_error(
-                            &cli,
-                            &format!("{other:?} is not a level: none, medium, high or exempt"),
-                        );
-                    }
-                };
-                account_change(
-                    &cli,
-                    &format!("what is asked of the password of {name} changed"),
-                    |a| a.set_password_rule(ADMIN, name, rule),
-                )
-            }
+                totp,
+            } => user_require(&cli, name, password_level.as_deref(), totp.as_deref()),
+            UserAction::TotpReset { name } => user_totp_reset(&cli, name),
             UserAction::Revoke { name, confirm } => account_change(
                 &cli,
                 &format!("account {name} can no longer open shares"),
@@ -1892,10 +1883,22 @@ fn account_change(
     done: &str,
     change: impl FnOnce(&Accounts<'_>) -> Result<(), crate::samba::SambaError>,
 ) -> ExitCode {
+    account_change_with(cli, done, false, change)
+}
+
+/// Like [`account_change`], telling whether the one-time code is required of everybody.
+fn account_change_with(
+    cli: &Cli,
+    done: &str,
+    require_totp: bool,
+    change: impl FnOnce(&Accounts<'_>) -> Result<(), crate::samba::SambaError>,
+) -> ExitCode {
     let runner = RealRunner::new();
     let samba = Samba::standard(&runner);
     let web = web_of(cli);
-    let accounts = Accounts::standard(&runner, &samba, &web).with_policy(policy_of(cli));
+    let accounts = Accounts::standard(&runner, &samba, &web)
+        .with_policy(policy_of(cli))
+        .with_require_totp(require_totp);
     let journal = journal_of(cli);
     match change(&accounts) {
         Ok(()) => {
@@ -2294,6 +2297,75 @@ fn permissions_list(cli: &Cli) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn user_require(
+    cli: &Cli,
+    name: &str,
+    password_level: Option<&str>,
+    totp: Option<&str>,
+) -> ExitCode {
+    let web = web_of(cli);
+    let Some(current) = web.get(name).ok().flatten() else {
+        return report_error(cli, &format!("{name} has no login for the interface"));
+    };
+    // what is not given stays as it is
+    let level = match password_level {
+        None => current.password_level,
+        Some("none") => None,
+        Some("weak") => Some(crate::auth::LevelRule::Weak),
+        Some("medium") => Some(crate::auth::LevelRule::Medium),
+        Some("high") => Some(crate::auth::LevelRule::High),
+        Some("exempt") => Some(crate::auth::LevelRule::Exempt),
+        Some(other) => {
+            return report_error(
+                cli,
+                &format!("{other:?} is not a level: none, medium, high or exempt"),
+            );
+        }
+    };
+    let totp = match totp {
+        None => current.totp,
+        Some("none") => None,
+        Some("required") => Some(crate::webusers::TotpRule::Required),
+        Some("exempt") => Some(crate::webusers::TotpRule::Exempt),
+        Some(other) => {
+            return report_error(
+                cli,
+                &format!("{other:?} is not a rule: none, required or exempt"),
+            );
+        }
+    };
+    let global = load_config(&cli.config).is_ok_and(|c| c.require_totp);
+    account_change_with(
+        cli,
+        &format!("what is asked of {name} changed"),
+        global,
+        |a| a.set_requirements(ADMIN, name, level, totp),
+    )
+}
+
+fn user_totp_reset(cli: &Cli, name: &str) -> ExitCode {
+    let web = web_of(cli);
+    if name != ADMIN && web.get(name).ok().flatten().is_none() {
+        return report_error(cli, &format!("{name} has no login for the interface"));
+    }
+    match web.set_second_step(name, |s| *s = crate::webusers::SecondStep::default()) {
+        Ok(()) => {
+            if let Some(j) = journal_of(cli) {
+                j.warn("accounts", &format!("the one-time code of {name} was forgotten (command line)"));
+            }
+            tell_service_of(cli);
+            print_applied(
+                cli,
+                &format!("the one-time code of {name} is forgotten"),
+                None,
+                serde_json::json!({}),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
+    }
+}
+
 fn user_perms(
     cli: &Cli,
     name: &str,
@@ -2521,6 +2593,7 @@ fn config_show(cli: &Cli) -> ExitCode {
             "password_min_length": config.password_min_length,
             "password_max_length": config.password_max_length,
             "password_level": config.password_level.as_str(),
+            "require_totp": config.require_totp,
             "login_failures_per_address": config.login_failures_per_address,
             "login_failures_total": config.login_failures_total,
             "log_dir": config.log_dir.display().to_string(),
@@ -2555,6 +2628,7 @@ fn config_show(cli: &Cli) -> ExitCode {
         println!("password_min_length = {}", config.password_min_length);
         println!("password_max_length = {}", config.password_max_length);
         println!("password_level = {}", config.password_level.as_str());
+        println!("require_totp = {}", config.require_totp);
         println!(
             "login_failures_per_address = {}",
             config.login_failures_per_address
@@ -3000,6 +3074,8 @@ mod tests {
                 web_login: false,
                 permissions: vec![],
                 password_level: None,
+                totp: None,
+                totp_enabled: false,
             },
             UserInfo {
                 name: "paul".to_owned(),
@@ -3009,6 +3085,8 @@ mod tests {
                 web_login: true,
                 permissions: vec!["shares.view".to_owned()],
                 password_level: None,
+                totp: None,
+                totp_enabled: false,
             },
             UserInfo {
                 name: "zoe".to_owned(),
@@ -3018,6 +3096,8 @@ mod tests {
                 web_login: false,
                 permissions: vec![],
                 password_level: None,
+                totp: None,
+                totp_enabled: false,
             },
         ];
         let text = format_users(&users);

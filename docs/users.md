@@ -101,3 +101,24 @@ An account can be asked for more than the global level, or be let off it. This i
 - `none`: nothing more than the global level.
 
 Only the administrator changes the requirements of their own account.
+
+## One-time codes (two-step login)
+
+An account can ask for a one-time code at each login of the interface, on top of its password: a 6 digit number that an
+authenticator application (any TOTP application: Aegis, Google Authenticator, a password manager...) shows and changes
+every 30 seconds. It works without a domain name and without the internet.
+
+Each person sets it up for themselves, on the page of their account (**Two-step login**): scan the QR code, or type the
+secret, then give a code the application shows. Feroxd then shows **8 recovery codes** once: each replaces the code of
+the application once, if the phone is lost. Keep them somewhere safe. The code covers the interface only; Samba, SFTP
+and WebDAV still use the password.
+
+- `require_totp = true` (Settings, **Everybody must use a one-time code**) asks it of every account. An account that has
+  none yet can log in, but nothing else works until it has set it up.
+- An account can be required to have it whatever the global setting says, or be exempt from it (Users,
+  **Requirements**, or `feroxd user require NAME --totp required|exempt|none`). Like the level of the password, this is
+  not a permission. The exemption can only be chosen while the global setting asks for it.
+- A code is accepted once: the same one cannot be used twice. Wrong codes count with the wrong passwords against the
+  limit of failures per address.
+- A lost phone and lost recovery codes: `feroxd user totp-reset NAME` (as root on the machine) forgets the code of the
+  account, which sets it up again at its next login. This works for `admin` too.

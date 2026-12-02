@@ -161,6 +161,9 @@ pub struct Config {
     pub password_max_length: u16,
     /// How strong a password must be: `weak` (its length only), `medium` or `high`.
     pub password_level: auth::PasswordLevel,
+    /// Every account must set up an authenticator application (a one-time code at each login). An account can be
+    /// exempt (Users, Requirements).
+    pub require_totp: bool,
     /// Wrong passwords per minute from one address before it is paused.
     pub login_failures_per_address: u16,
     /// Wrong passwords per minute from everybody together before every login is paused.
@@ -199,6 +202,7 @@ impl Default for Config {
             password_min_length: auth::DEFAULT_PASSWORD_MIN,
             password_max_length: auth::DEFAULT_PASSWORD_MAX,
             password_level: auth::PasswordLevel::Weak,
+            require_totp: false,
             login_failures_per_address: auth::DEFAULT_FAILURES_PER_ADDRESS,
             login_failures_total: auth::DEFAULT_FAILURES_TOTAL,
             log_dir: PathBuf::from("/var/log/feroxd"),
@@ -483,6 +487,8 @@ pub struct Settings {
     pub password_max_length: u16,
     /// How strong a password must be.
     pub password_level: auth::PasswordLevel,
+    /// Every account must use a one-time code at login.
+    pub require_totp: bool,
     /// Wrong passwords per minute from one address.
     pub login_failures_per_address: u16,
     /// Wrong passwords per minute from everybody together.
@@ -525,6 +531,7 @@ impl Config {
             password_min_length: self.password_min_length,
             password_max_length: self.password_max_length,
             password_level: self.password_level,
+            require_totp: self.require_totp,
             login_failures_per_address: self.login_failures_per_address,
             login_failures_total: self.login_failures_total,
             log_dir: self.log_dir.display().to_string(),
@@ -584,6 +591,10 @@ password = \"{password}\"
 # How strong a password must be: \"weak\" (its length only), \"medium\" (8 characters, a letter and a digit) or
 # \"high\" (12 characters, lower case, upper case, a digit and a symbol). An account can ask for more, or be exempt.
 # password_level = \"weak\"
+
+# Every account must set up an authenticator application: a one-time code is asked at each login of the interface.
+# An account can be exempt (Users, Requirements).
+# require_totp = false
 
 # Protection against password guessing, per minute: wrong passwords from one address, and from everybody together
 # (a botnet). Past the first, that address is paused; past the second, every login is paused.
@@ -657,6 +668,7 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("password_min_length", true),
     ("password_max_length", true),
     ("password_level", true),
+    ("require_totp", true),
     ("login_failures_per_address", false),
     ("login_failures_total", false),
     ("log_dir", false),

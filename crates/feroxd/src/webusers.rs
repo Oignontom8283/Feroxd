@@ -30,6 +30,47 @@ pub struct Record {
     pub permissions: Vec<String>,
     /// What this account asks of its password, beside the global level (not a permission).
     pub password_level: Option<crate::auth::LevelRule>,
+    /// What this account is asked about the second step of the login (not a permission).
+    pub totp: Option<TotpRule>,
+    /// The secret of the authenticator application, once the person has proved they have it (base32).
+    pub totp_secret: String,
+    /// A secret being set up: not used until a code of it is typed.
+    pub totp_pending: String,
+    /// Fingerprints of the recovery codes that were not used yet.
+    pub totp_recovery: Vec<String>,
+    /// The last step (30 seconds since 1970) of a code accepted: a code is never accepted twice.
+    pub totp_last: u64,
+}
+
+/// What an account is asked about the one-time code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TotpRule {
+    /// The account must have it, whatever the global setting says.
+    Required,
+    /// The account does not need it, though the global setting asks for it.
+    Exempt,
+}
+
+impl Record {
+    /// Has the person set up an authenticator application?
+    #[must_use]
+    pub fn has_totp(&self) -> bool {
+        !self.totp_secret.is_empty()
+    }
+}
+
+/// The second step of a login, as it is kept for an account.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SecondStep {
+    /// The secret in use (base32; empty: none).
+    pub secret: String,
+    /// A secret being set up.
+    pub pending: String,
+    /// Fingerprints of the recovery codes not used yet.
+    pub recovery: Vec<String>,
+    /// The last step of a code accepted.
+    pub last: u64,
 }
 
 /// What a person chose to see, kept apart from their permissions.
@@ -432,6 +473,84 @@ impl WebUsers {
                 None => {
                     user.remove("password_level");
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// Sets what an account is asked about the one-time code (`None`: what the global setting says).
+    ///
+    /// # Errors
+    /// If the user has no login, or the file cannot be read or written.
+    pub fn set_totp_rule(&self, name: &str, rule: Option<TotpRule>) -> Result<(), String> {
+        self.edit(|users| {
+            let user = users
+                .get_mut(name)
+                .and_then(Item::as_table_mut)
+                .ok_or_else(|| format!("{name} has no login for the interface"))?;
+            match rule {
+                Some(TotpRule::Required) => user["totp"] = value("required"),
+                Some(TotpRule::Exempt) => user["totp"] = value("exempt"),
+                None => {
+                    user.remove("totp");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Changes the second step of an account: the secret being set up, the secret in use, the recovery codes (their
+    /// fingerprints), the last step accepted. The entry of the administrator, who has no password here, is made when
+    /// it is needed.
+    ///
+    /// # Errors
+    /// If the user has no login, or the file cannot be read or written.
+    pub fn set_second_step(
+        &self,
+        name: &str,
+        change: impl FnOnce(&mut SecondStep),
+    ) -> Result<(), String> {
+        let current = self.get(name)?.unwrap_or_default();
+        let mut step = SecondStep {
+            secret: current.totp_secret,
+            pending: current.totp_pending,
+            recovery: current.totp_recovery,
+            last: current.totp_last,
+        };
+        change(&mut step);
+        self.edit(|users| {
+            if !users.contains_key(name) {
+                if name != ADMIN {
+                    return Err(format!("{name} has no login for the interface"));
+                }
+                users.insert(name, Item::Table(Table::new()));
+            }
+            let user = users
+                .get_mut(name)
+                .and_then(Item::as_table_mut)
+                .ok_or_else(|| format!("{name} is not a table in the file"))?;
+            let set = |user: &mut Table, key: &str, text: &str| {
+                if text.is_empty() {
+                    user.remove(key);
+                } else {
+                    user[key] = value(text);
+                }
+            };
+            set(user, "totp_secret", &step.secret);
+            set(user, "totp_pending", &step.pending);
+            if step.recovery.is_empty() {
+                user.remove("totp_recovery");
+            } else {
+                let mut array = Array::new();
+                for code in &step.recovery {
+                    array.push(code.as_str());
+                }
+                user["totp_recovery"] = value(array);
+            }
+            if step.last == 0 {
+                user.remove("totp_last");
+            } else {
+                user["totp_last"] = value(i64::try_from(step.last).unwrap_or(i64::MAX));
             }
             Ok(())
         })

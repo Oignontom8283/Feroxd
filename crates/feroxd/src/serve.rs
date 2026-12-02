@@ -138,6 +138,7 @@ pub fn run(config_path: &Path) -> ExitCode {
         };
         inner.state_dir = config.state_dir.clone();
         inner.set_policy(config.password_policy());
+        inner.set_require_totp(config.require_totp);
         inner.set_admin_enabled(config.admin_enabled);
         inner.limiter = crate::auth::LoginLimiter::new(
             config.login_failures_per_address,

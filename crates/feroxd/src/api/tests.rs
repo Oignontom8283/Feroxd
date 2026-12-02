@@ -3031,3 +3031,110 @@ async fn nobody_is_exempt_from_a_level_that_is_weak() {
     let exempt = request("PUT", "/api/users/anna/requirements", Some(&admin), Some(serde_json::json!({ "password_level": "exempt" })));
     assert_eq!(send(&app, exempt).await.0, StatusCode::BAD_REQUEST);
 }
+
+fn login_with_code(user: &str, password: &str, code: &str) -> Request<Body> {
+    request(
+        "POST",
+        "/api/login",
+        None,
+        Some(serde_json::json!({ "username": user, "password": password, "code": code })),
+    )
+}
+
+/// Sets up an authenticator for a logged-in account; gives the secret and the recovery codes.
+async fn enroll(app: &Router, cookie: &str) -> (String, Vec<String>) {
+    let (status, _, begun) = send(app, post_json("/api/me/totp/begin", cookie, serde_json::json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{begun}");
+    let secret = begun["secret"].as_str().unwrap().to_owned();
+    assert!(begun["uri"].as_str().unwrap().starts_with("otpauth://totp/Feroxd:"));
+    assert!(begun["qr"].as_str().unwrap().starts_with("<svg"));
+    let code = crate::totp::code_now(&secret, crate::auth::unix_now());
+    let (status, _, done) = send(app, post_json("/api/me/totp/confirm", cookie, serde_json::json!({ "code": code }))).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let recovery = done["recovery"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned()).collect();
+    (secret, recovery)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_account_with_a_one_time_code_must_give_it_and_cannot_use_it_twice() {
+    let (app, _state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(send(&app, post_json("/api/users", &admin, user)).await.0, StatusCode::OK);
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    // a wrong code does not turn it on
+    let wrong = post_json("/api/me/totp/begin", &anna, serde_json::json!({}));
+    assert_eq!(send(&app, wrong).await.0, StatusCode::OK);
+    let bad = post_json("/api/me/totp/confirm", &anna, serde_json::json!({ "code": "000000" }));
+    assert_eq!(send(&app, bad).await.0, StatusCode::BAD_REQUEST);
+    let (secret, recovery) = enroll(&app, &anna).await;
+    assert_eq!(recovery.len(), 8);
+    // without the code: asked for it, no session
+    let (status, headers, body) = send(&app, login_as("anna", "anna password 1")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["totp"], true);
+    assert!(headers.get("set-cookie").is_none(), "no session before the code");
+    // with the right code of the next step (the one of the confirmation is used)
+    let now = crate::auth::unix_now();
+    let next = crate::totp::code_now(&secret, now + 30);
+    let (status, headers, _) = send(&app, login_with_code("anna", "anna password 1", &next)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.get("set-cookie").is_some());
+    // the same code cannot be used again
+    let (status, _, _) = send(&app, login_with_code("anna", "anna password 1", &next)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // a wrong password with a right code gets nothing
+    let (status, _, _) = send(&app, login_with_code("anna", "wrong password", &crate::totp::code_now(&secret, now + 60))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // a recovery code opens the account once
+    let (status, _, _) = send(&app, login_with_code("anna", "anna password 1", &recovery[0])).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(&app, login_with_code("anna", "anna password 1", &recovery[0])).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // turning it off needs the password
+    let off = |pw: &str| post_json("/api/me/totp/disable", &anna, serde_json::json!({ "password": pw }));
+    assert_eq!(send(&app, off("wrong")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(&app, off("anna password 1")).await.0, StatusCode::OK);
+    let (_, _, body) = send(&app, login_as("anna", "anna password 1")).await;
+    assert_eq!(body["ok"], true);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn where_the_code_is_required_nothing_works_until_it_is_set_up() {
+    let (app, state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    for name in ["anna", "bob"] {
+        let user = serde_json::json!({ "name": name, "password": format!("{name} password 1") });
+        assert_eq!(send(&app, post_json("/api/users", &admin, user)).await.0, StatusCode::OK);
+    }
+    // the exemption exists only where it is required of everybody
+    let exempt = |name: &str| request("PUT", &format!("/api/users/{name}/requirements"), Some(&admin), Some(serde_json::json!({ "password_level": null, "totp": "exempt" })));
+    assert_eq!(send(&app, exempt("bob")).await.0, StatusCode::BAD_REQUEST);
+    state.set_require_totp(true);
+    // the administrator is asked too: everything waits until they have set theirs up
+    let (_, _, me) = send(&app, get("/api/me", Some(&admin))).await;
+    assert_eq!(me["must_enroll"], true);
+    enroll(&app, &admin).await;
+    assert_eq!(send(&app, exempt("bob")).await.0, StatusCode::OK);
+    // anna logs in, but only the setting up is open to her
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    let (_, _, me) = send(&app, get("/api/me", Some(&anna))).await;
+    assert_eq!(me["must_enroll"], true);
+    let (status, _, body) = send(&app, get("/api/me/home", Some(&anna))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.to_string().contains("one-time code"), "{body}");
+    let (secret, _) = enroll(&app, &anna).await;
+    let (status, _, _) = send(&app, get("/api/me/home", Some(&anna))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, me) = send(&app, get("/api/me", Some(&anna))).await;
+    assert_eq!(me["must_enroll"], false);
+    // required, it cannot be turned off
+    let off = post_json("/api/me/totp/disable", &anna, serde_json::json!({ "password": "anna password 1" }));
+    assert_eq!(send(&app, off).await.0, StatusCode::CONFLICT);
+    // bob is exempt: no code, no obligation
+    let (_, _, body) = send(&app, login_as("bob", "bob password 1")).await;
+    assert_eq!(body["ok"], true);
+    // and the secret really is anna's
+    let ok = login_with_code("anna", "anna password 1", &crate::totp::code_now(&secret, crate::auth::unix_now() + 30));
+    assert_eq!(send(&app, ok).await.0, StatusCode::OK);
+}
