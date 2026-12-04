@@ -143,6 +143,41 @@ asks for the **name** and the **volume**, and shows the folder it makes, `/srv/v
 **Manual** in the volume list to type any folder yourself. On the command line, `--volume VOLUME` does the same
 instead of the folder argument. The folder is made if it is not there, and left as it is if it is.
 
+## The size of a share
+
+A share can have a **maximum size**: the most its folder may hold, whatever the room left in the volume.
+
+```
+feroxd share add Photos --volume data --quota 100G
+feroxd share set Photos --quota 200G        # or --no-quota
+```
+
+In the interface it is the **Maximum size** field (empty: no limit), and the grid shows what is used against the limit.
+Writing more is refused with "disk full" for the account that writes (Samba, SFTP, WebDAV), and the explorer too. In
+`shares.toml`: `quota = "100G"` (K, M, G, T; a plain number is bytes).
+
+It is a project quota of the file system (ext4), which costs nothing while nobody writes and survives a restart. The
+volume must have it: the volumes Feroxd makes do, and a volume mounted with **Keep its files** gets it when its file
+system allows it. The command that says whether a volume has it is `findmnt -no OPTIONS /srv/volumes/NAME` (`prjquota`).
+To give it to a volume made some other way: unmount it, `tune2fs -O project,quota -Q prjquota DEVICE`, add `prjquota`
+to its options in `/etc/fstab`, and mount it. `root` is never limited by a quota, as everywhere on Linux. A folder
+moved from another share keeps its old number until the size of its new share is set.
+
+## Disabling a share
+
+A share is **enabled** by default. A disabled share stays in `shares.toml` with all its settings, but nothing serves it:
+Samba, SFTP, WebDAV (a port of its own included) and the file explorer close it, and nothing of Feroxd opens its
+folder any more, so the volume it lives on can be unmounted (see [storage.md](storage.md)). Enable it again and it is
+served as before.
+
+```
+feroxd share set Photos --disable
+feroxd share set Photos --enable
+```
+
+In the interface, **Disable** / **Enable** is in the toolbar and in the right-click menu of the share. In the file,
+`enabled = false`.
+
 ## Preparing the folder
 
 Samba checks the rights of `shares.toml`, and Linux checks the rights of the files. If the folder belongs to root,

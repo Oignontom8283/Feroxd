@@ -140,7 +140,28 @@ export function render(data, { reload }) {
     selection = first ? [first.id] : [];
   }
 
-  const ctx = () => ({ summary, volumes, reload, selection: [...selection] });
+  // what the server says uses each mounted device selected (asked once, when it is selected)
+  const usages = {};
+  const askUsage = () => {
+    if (selection.length !== 1) return;
+    const found = findBlock(summary, selection[0], volumes);
+    const block = found && found.block;
+    if (!block || usages[block.name] !== undefined || !(block.item && block.item.mounted_at && block.item.mounted_at.length)) return;
+    usages[block.name] = null;
+    api
+      .deviceUsage(block.name)
+      .then((u) => {
+        usages[block.name] = u;
+        if (selection.length === 1 && selection[0] === found.block.id) {
+          drawActions();
+        }
+      })
+      .catch(() => {
+        delete usages[block.name];
+      });
+  };
+
+  const ctx = () => ({ summary, volumes, reload, selection: [...selection], usages });
 
   function select(id, additive) {
     if (additive) selection = selection.includes(id) ? selection.filter((x) => x !== id) : [...selection, id];
@@ -149,13 +170,13 @@ export function render(data, { reload }) {
   }
 
   function menuItems() {
-    const entries = actionsFor(summary, selection, volumes).filter((a) => allowedByRole(a.id));
+    const entries = actionsFor(summary, selection, volumes, usages).filter((a) => allowedByRole(a.id));
     const items = entries.map((a) => ({
       label: t(`act.${a.id}`),
       iconName: ACTION_ICON[a.id],
       disabled: !a.enabled,
       reason: a.enabled ? "" : reasonText(a.reason),
-      danger: ["deletePartition", "dissolveRaid", "format", "removeVolume"].includes(a.id),
+      danger: a.blocked || ["deletePartition", "dissolveRaid", "format", "removeVolume"].includes(a.id),
       onClick: () => runAction(a.id, ctx()),
     }));
     if (items.length) items.push({ separator: true });
@@ -196,7 +217,7 @@ export function render(data, { reload }) {
   function allowedByRole(id) {
     if (["format", "deletePartition", "prepareDisk", "newPartition", "resize"].includes(id)) return can("disks.manage");
     if (["createRaid", "addToRaid", "dissolveRaid", "stopRaid"].includes(id)) return can("raid.manage");
-    if (["newVolume", "removeVolume"].includes(id)) return can("volumes.manage");
+    if (["newVolume", "removeVolume", "unmount", "mountVolume"].includes(id)) return can("volumes.manage");
     if (id === "newSimpleVolume") return can("disks.manage");
     return true;
   }
@@ -298,10 +319,16 @@ export function render(data, { reload }) {
 
   // ------------------------------------------------------------------------------------- toolbar and information
   function drawActions() {
-    const entries = actionsFor(summary, selection, volumes).filter((a) => allowedByRole(a.id));
+    const entries = actionsFor(summary, selection, volumes, usages).filter((a) => allowedByRole(a.id));
     clear(actionsBox);
     for (const a of entries) {
       const b = button(t(`act.${a.id}`), { iconName: ACTION_ICON[a.id], disabled: !a.enabled, onClick: () => runAction(a.id, ctx()) });
+      if (a.blocked) {
+        // greyed and red, but it can be clicked: the window tells what uses the volume
+        b.classList.add("blocked");
+        b.setAttribute("aria-disabled", "true");
+        b.title = t("disks.why.unmount_busy");
+      }
       if (!a.enabled && a.reason) b.title = reasonText(a.reason);
       actionsBox.append(b);
     }
@@ -327,6 +354,7 @@ export function render(data, { reload }) {
   }
 
   function draw(focusId, keepFocusOn) {
+    askUsage();
     drawVolumes();
     drawDisks();
     drawActions();

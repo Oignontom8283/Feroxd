@@ -2395,6 +2395,8 @@ async fn the_explorer_opens_only_the_shares_open_to_the_person_with_their_rights
         recycle: true,
         smb_encrypt: true,
         webdav_port: None,
+        enabled: true,
+        quota: None,
     };
     let secret = crate::shares::ShareDef {
         name: "Secret".to_owned(),
@@ -2582,6 +2584,8 @@ async fn a_big_file_arrives_in_parts_goes_on_after_a_cut_and_takes_its_name_whol
             recycle: true,
             smb_encrypt: true,
             webdav_port: None,
+            enabled: true,
+            quota: None,
         }])
         .unwrap();
     let admin = logged_in(&app).await;
@@ -2771,6 +2775,8 @@ async fn webdav_serves_the_shares_of_a_person_with_their_rights() {
         recycle: true,
         smb_encrypt: true,
         webdav_port: None,
+        enabled: true,
+        quota: None,
     };
     let admin = logged_in(&app).await;
     for (name, pw) in [("anna", "anna password 1"), ("bob", "bob password 1")] {
@@ -2922,6 +2928,8 @@ async fn a_share_with_its_own_webdav_port_is_the_root_of_that_port_only() {
         recycle: true,
         smb_encrypt: true,
         webdav_port: Some(8443),
+        enabled: true,
+        quota: None,
     };
     let admin = logged_in(&app).await;
     let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });

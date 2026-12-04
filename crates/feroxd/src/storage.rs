@@ -71,6 +71,12 @@ impl Free {
         &self.name
     }
 
+    /// Where it is mounted.
+    #[must_use]
+    pub fn mounted_at(&self) -> &[String] {
+        &self.mounted_at
+    }
+
     fn path(&self) -> String {
         format!("/dev/{}", self.name)
     }
@@ -1104,6 +1110,17 @@ impl<'a> Storage<'a> {
         label: &str,
         task: &TaskHandle,
     ) -> Result<(), StorageError> {
+        self.format_with(device, label, false, task)
+    }
+
+    /// `format`, with the project quotas that give the shares of a volume a size when `quotas` is set.
+    fn format_with(
+        &self,
+        device: &Free,
+        label: &str,
+        quotas: bool,
+        task: &TaskHandle,
+    ) -> Result<(), StorageError> {
         if !label.is_empty() && !valid_label(label, 16) {
             return Err(StorageError::new(
                 ErrorKind::Invalid,
@@ -1116,6 +1133,9 @@ impl<'a> Storage<'a> {
         let mut args = vec!["-F", "-q"];
         if !label.is_empty() {
             args.extend(["-L", label]);
+        }
+        if quotas {
+            args.extend(["-O", "quota,project", "-E", "quotatype=prjquota"]);
         }
         args.push(&path);
         self.run(task, "mkfs.ext4", &args, None)
@@ -1169,11 +1189,7 @@ impl<'a> Storage<'a> {
         task.log(&format!("$ mdadm --detail --brief {device}"));
         let out = self
             .runner
-            .run(
-                "mdadm",
-                &["--detail", "--brief", device],
-                SHORT,
-            )
+            .run("mdadm", &["--detail", "--brief", device], SHORT)
             .map_err(|e| StorageError::new(ErrorKind::Failed, format!("mdadm: {e}")))?;
         out.stdout
             .lines()
@@ -1182,7 +1198,10 @@ impl<'a> Storage<'a> {
             .ok_or_else(|| {
                 StorageError::new(
                     ErrorKind::Failed,
-                    format!("mdadm did not tell the identity of {device}: {}", out.explanation()),
+                    format!(
+                        "mdadm did not tell the identity of {device}: {}",
+                        out.explanation()
+                    ),
                 )
             })
     }
@@ -1347,6 +1366,63 @@ impl<'a> Storage<'a> {
             .collect())
     }
 
+    /// Unmounts what is mounted from a device, and nothing else: a volume of Feroxd keeps its line in the list of file
+    /// systems (it is mounted again at the next start, or by [`Self::volume_mount`]). What the file system holds is
+    /// not touched, which is what lets a partition shrink.
+    ///
+    /// # Errors
+    /// If the file system is in use, or `umount` fails.
+    pub fn unmount(&self, device: &Free, task: &TaskHandle) -> Result<(), StorageError> {
+        if device.mounted_at.is_empty() {
+            return Err(StorageError::new(
+                ErrorKind::Invalid,
+                format!("{} is not mounted", device.name),
+            ));
+        }
+        for place in &device.mounted_at {
+            self.run(task, "umount", &[place], None)?;
+        }
+        task.log("unmounted; nothing was changed on the disk");
+        Ok(())
+    }
+
+    /// Unmounts a volume of Feroxd by its name, keeping it in the list (see [`Self::unmount`]).
+    ///
+    /// # Errors
+    /// If there is no such volume, or it is in use.
+    pub fn volume_unmount(&self, name: &str, task: &TaskHandle) -> Result<(), StorageError> {
+        let volumes = self.volumes()?;
+        let Some((_, _, mount_point)) = volumes.iter().find(|(n, _, _)| n == name) else {
+            return Err(StorageError::new(
+                ErrorKind::NotFound,
+                format!("there is no volume of Feroxd named {name:?}"),
+            ));
+        };
+        self.run(task, "umount", &[mount_point], None)?;
+        task.log("unmounted; nothing was changed on the disk");
+        Ok(())
+    }
+
+    /// Mounts a volume of Feroxd that was unmounted, where the list of file systems says.
+    ///
+    /// # Errors
+    /// If there is no such volume, or it cannot be mounted.
+    pub fn volume_mount(&self, name: &str, task: &TaskHandle) -> Result<(), StorageError> {
+        let volumes = self.volumes()?;
+        let Some((_, _, mount_point)) = volumes.iter().find(|(n, _, _)| n == name) else {
+            return Err(StorageError::new(
+                ErrorKind::NotFound,
+                format!("there is no volume of Feroxd named {name:?}"),
+            ));
+        };
+        std::fs::create_dir_all(mount_point).map_err(|e| {
+            StorageError::new(ErrorKind::Failed, format!("cannot make {mount_point}: {e}"))
+        })?;
+        self.run(task, "mount", &[mount_point], None)?;
+        task.log("mounted");
+        Ok(())
+    }
+
     /// Makes a file system on a free disk or partition and mounts it, now and at every boot, in a folder of its own.
     /// With `keep`, the ext4 (or ext2, ext3) file system it already holds is mounted as it is: nothing is erased (a
     /// volume removed before comes back with its files).
@@ -1406,10 +1482,14 @@ impl<'a> Storage<'a> {
                     },
                 ));
             }
-            task.log(&format!("{} keeps its {kind} file system and its files", device.name()));
+            task.log(&format!(
+                "{} keeps its {kind} file system and its files",
+                device.name()
+            ));
         } else {
-            self.format(device, name, task)?;
+            self.format_with(device, name, true, task)?;
         }
+        let quotas = self.project_quotas(device, keep, task);
         let blkid = self
             .runner
             .run(
@@ -1441,7 +1521,7 @@ impl<'a> Storage<'a> {
             let _ = this.remove_fstab_entry(name);
             let _ = std::fs::remove_dir(&mount_point);
         };
-        if let Err(e) = self.add_fstab_entry(name, &uuid, &mount_point) {
+        if let Err(e) = self.add_fstab_entry(name, &uuid, &mount_point, quotas) {
             undo(self);
             return Err(e);
         }
@@ -1469,11 +1549,50 @@ impl<'a> Storage<'a> {
                 format!("there is no volume of Feroxd named {name:?}"),
             ));
         };
-        self.run(task, "umount", &[mount_point], None)?;
+        // a volume that was unmounted on purpose has nothing to unmount (only the real machine can tell)
+        let mounted = !self.runner.is_real()
+            || std::fs::read_to_string("/proc/self/mounts").is_ok_and(|t| {
+                t.lines()
+                    .any(|l| l.split_whitespace().nth(1) == Some(mount_point.as_str()))
+            });
+        if mounted {
+            self.run(task, "umount", &[mount_point], None)?;
+        }
         self.remove_fstab_entry(name)?;
         let _ = std::fs::remove_dir(mount_point);
         task.log("unmounted; the data is still on the disk");
         Ok(())
+    }
+
+    /// Has the file system the project quotas? One that was kept from before gets them when it can (it is not mounted
+    /// yet); the mount option is only used when the file system has them, or the volume would not mount.
+    fn project_quotas(&self, device: &Free, keep: bool, task: &TaskHandle) -> bool {
+        let path = device.path();
+        let has = |this: &Self| {
+            this.runner
+                .run("tune2fs", &["-l", &path], SHORT)
+                .ok()
+                .is_some_and(|o| {
+                    o.stdout
+                        .lines()
+                        .filter(|l| l.starts_with("Filesystem features:"))
+                        .any(|l| l.split_whitespace().any(|f| f == "project"))
+                })
+        };
+        if has(self) {
+            return true;
+        }
+        if keep {
+            task.log("adding the project quotas to the file system (the size of the shares)");
+            let _ = self.run(
+                task,
+                "tune2fs",
+                &["-O", "project,quota", "-Q", "prjquota", &path],
+                None,
+            );
+            return has(self);
+        }
+        false
     }
 
     fn add_fstab_entry(
@@ -1481,14 +1600,16 @@ impl<'a> Storage<'a> {
         name: &str,
         uuid: &str,
         mount_point: &std::path::Path,
+        quotas: bool,
     ) -> Result<(), StorageError> {
         let mut text = std::fs::read_to_string(&self.fstab).unwrap_or_default();
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
         text.push_str(&format!(
-            "{MARK}{name}\nUUID={uuid} {} ext4 defaults,nofail 0 2\n",
-            mount_point.display()
+            "{MARK}{name}\nUUID={uuid} {} ext4 defaults,nofail{} 0 2\n",
+            mount_point.display(),
+            if quotas { ",prjquota" } else { "" }
         ));
         crate::fsutil::write_atomic(&self.fstab, &text, 0o644).map_err(|e| {
             StorageError::new(

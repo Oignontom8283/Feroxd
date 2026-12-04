@@ -1002,7 +1002,7 @@ pub fn sweep_uploads(state: &super::AppState) {
             .all()
             .unwrap_or_default()
             .into_iter()
-            .find(|d| d.name.eq_ignore_ascii_case(&s.share))
+            .find(|d| d.enabled && d.name.eq_ignore_ascii_case(&s.share))
             && let Ok(share) = Share::open(&def.path)
         {
             let _ = share.delete(&s.temp);
@@ -1810,7 +1810,7 @@ pub fn purge_bins(state: &super::AppState) {
         .all()
         .unwrap_or_default()
         .into_iter()
-        .filter(|d| d.recycle)
+        .filter(|d| d.recycle && d.enabled)
     {
         let Ok(share) = Share::open(&def.path) else {
             continue;

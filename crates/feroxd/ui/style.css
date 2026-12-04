@@ -181,6 +181,9 @@ h4 { margin: 8px 0 4px; }
 .btn { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 10px; font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--field-line); border-radius: 2px; cursor: pointer; white-space: nowrap; }
 .btn:hover:not(:disabled) { background: var(--hover); border-color: var(--accent); }
 .btnrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.btn.blocked { color: var(--bad); border-color: var(--bad); opacity: 0.65; }
+.btn.blocked:hover:not(:disabled) { opacity: 1; background: var(--panel); border-color: var(--bad); }
+.diag { margin-top: 10px; }
 .btn:disabled { opacity: 0.5; cursor: default; }
 .btn.primary { color: #fff; background: var(--accent); border-color: var(--accent-dark); }
 .btn.primary:hover:not(:disabled) { background: var(--accent-dark); }
@@ -250,7 +253,8 @@ input[type="text"], input[type="password"] { width: 100%; }
 .notice.error { background: var(--msg-error-bg); border-left-color: var(--bad); }
 .notice .icon { margin-top: 2px; }
 .state { display: inline-flex; align-items: center; gap: 4px; }
-.state.protected .icon { color: var(--ink-soft); }
+.state.protected .icon, .state.off { color: var(--ink-soft); }
+.state.off { margin-left: 8px; font-weight: normal; }
 .state.free .icon, .state.mounted .icon { color: var(--ok); }
 
 /* ---- grids */

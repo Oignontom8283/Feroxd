@@ -130,6 +130,9 @@ export const api = {
   dissolveRaid: (array, confirm) => request("POST", `/api/raid/${encodeURIComponent(array)}/dissolve`, { confirm }),
   stopRaid: (array) => request("POST", `/api/raid/${encodeURIComponent(array)}/stop`, {}),
   createVolume: (name, device, confirm, keep = false) => request("POST", "/api/volumes", { name, device, confirm, keep }),
+  deviceUsage: (name) => request("GET", `/api/devices/${encodeURIComponent(name)}/usage`),
+  unmountDevice: (name) => request("POST", `/api/devices/${encodeURIComponent(name)}/unmount`),
+  mountVolume: (name) => request("POST", `/api/volumes/${encodeURIComponent(name)}/mount`),
   removeVolume: (name) => request("DELETE", `/api/volumes/${encodeURIComponent(name)}`),
   accounts: () => request("GET", "/api/accounts"),
   addUser: (body) => request("POST", "/api/users", body),
@@ -143,6 +146,7 @@ export const api = {
   removeMember: (group, user, confirm) =>
     request("DELETE", `/api/groups/${encodeURIComponent(group)}/members/${encodeURIComponent(user)}?confirm=${confirm ? "true" : "false"}`),
   updateShare: (name, share) => request("PUT", `/api/shares/${encodeURIComponent(name)}`, share),
+  setShareEnabled: (name, enabled, confirm = false) => request("POST", `/api/shares/${encodeURIComponent(name)}/enabled`, { enabled, confirm }),
   prepareShare: (name) => request("POST", `/api/shares/${encodeURIComponent(name)}/prepare`),
   samba: () => request("GET", "/api/samba"),
   setSambaSettings: (body) => request("PUT", "/api/samba/settings", body),

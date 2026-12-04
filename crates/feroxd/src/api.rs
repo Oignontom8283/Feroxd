@@ -460,6 +460,9 @@ pub fn router(state: Shared) -> Router {
                 .layer(DefaultBodyLimit::max(limit)),
         )
         .route("/api/volumes/{name}", delete(volume_remove))
+        .route("/api/volumes/{name}/mount", post(volume_mount))
+        .route("/api/devices/{name}/usage", get(device_usage))
+        .route("/api/devices/{name}/unmount", post(device_unmount))
         .route("/api/updates", get(updates_status))
         .route("/api/updates/run", post(updates_run))
         .route("/api/power", get(power_abilities).post(power_do))
@@ -511,6 +514,10 @@ pub fn router(state: Shared) -> Router {
                 .layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/shares/{name}/prepare", post(share_prepare))
+        .route(
+            "/api/shares/{name}/enabled",
+            post(share_enabled).layer(DefaultBodyLimit::max(1024)),
+        )
         .route(
             "/api/admin",
             delete(admin_remove).layer(DefaultBodyLimit::max(limit)),
@@ -1308,7 +1315,14 @@ pub(crate) fn shares_of_user(
     state: &AppState,
     user: &str,
 ) -> Vec<(crate::shares::ShareDef, crate::shares::Right)> {
-    let all = state.shares.all().unwrap_or_default();
+    // a disabled share is closed to everybody, the explorer included
+    let all: Vec<_> = state
+        .shares
+        .all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.enabled)
+        .collect();
     if permissions::allows(&state.permissions_of(user), permissions::ALL) {
         return all
             .into_iter()
@@ -2382,6 +2396,8 @@ async fn raid_dissolve(
 struct VolumeRow {
     name: String,
     device: String,
+    /// The kernel name of the partition or array it is on (`md1p1`), when it can be told, mounted or not.
+    device_name: Option<String>,
     mount_point: String,
     mounted: bool,
 }
@@ -2411,6 +2427,10 @@ async fn volumes_list(
             .into_iter()
             .map(|(name, device, mount_point)| VolumeRow {
                 mounted: mounted.contains(&mount_point),
+                device_name: device
+                    .strip_prefix("UUID=")
+                    .and_then(|uuid| std::fs::read_link(format!("/dev/disk/by-uuid/{uuid}")).ok())
+                    .and_then(|l| l.file_name().map(|n| n.to_string_lossy().into_owned())),
                 name,
                 device,
                 mount_point,
@@ -2488,6 +2508,165 @@ async fn volume_remove(
     .await
 }
 
+/// What a mounted device is used for, to say why it can or cannot be unmounted.
+#[derive(Serialize)]
+struct DeviceUsage {
+    name: String,
+    mounts: Vec<String>,
+    /// The volume of Feroxd that is mounted there.
+    volume: Option<String>,
+    /// The shares whose folder is in it (a disabled one does not keep it busy).
+    shares: Vec<UsingShare>,
+    /// The other programs that hold something of it open.
+    holders: Vec<crate::usage::Holder>,
+    /// Why Feroxd refuses to change it (the system lives on it...).
+    protected: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct UsingShare {
+    name: String,
+    path: String,
+    enabled: bool,
+}
+
+/// What the device holds: its mount points and the reasons it is protected, from a fresh look at the machine.
+fn device_facts(summary: &Summary, name: &str) -> Option<(Vec<String>, Vec<String>)> {
+    for disk in &summary.disks {
+        if disk.name == name {
+            let mut mounts = disk.mounted_at.clone();
+            mounts.extend(disk.partitions.iter().flat_map(|p| p.mounted_at.clone()));
+            return Some((mounts, disk.protected_reasons.clone()));
+        }
+        if let Some(p) = disk.partitions.iter().find(|p| p.name == name) {
+            return Some((p.mounted_at.clone(), p.protected_reasons.clone()));
+        }
+    }
+    None
+}
+
+fn shares_in(state: &AppState, mounts: &[String]) -> Vec<UsingShare> {
+    state
+        .shares
+        .all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            mounts
+                .iter()
+                .any(|m| std::path::Path::new(&s.path).starts_with(m))
+        })
+        .map(|s| UsingShare {
+            name: s.name,
+            path: s.path,
+            enabled: s.enabled,
+        })
+        .collect()
+}
+
+async fn device_usage(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<DeviceUsage>, ApiError> {
+    who.require(&state, "disks.view")?;
+    blocking(move || {
+        let summary = fresh_summary(&state);
+        let Some((mounts, protected)) = device_facts(&summary, &name) else {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("there is no disk or partition named {name:?}"),
+            ));
+        };
+        let passwd = std::fs::read_to_string(crate::accounts::DEFAULT_PASSWD).unwrap_or_default();
+        let mut holders = Vec::new();
+        if state.runner.is_real() {
+            for m in &mounts {
+                holders.extend(crate::usage::holders(
+                    std::path::Path::new("/proc"),
+                    std::path::Path::new(m),
+                    std::process::id(),
+                    &passwd,
+                ));
+            }
+        }
+        holders.dedup_by_key(|h| h.pid);
+        let storage = crate::storage::Storage::new(
+            state.runner.as_ref(),
+            state.fstab.clone(),
+            state.volumes_dir.clone(),
+            Duration::ZERO,
+        );
+        let volume = storage
+            .volumes()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(_, _, mount)| mounts.contains(mount))
+            .map(|(n, _, _)| n);
+        Ok(Json(DeviceUsage {
+            shares: shares_in(&state, &mounts),
+            name,
+            mounts,
+            volume,
+            holders,
+            protected,
+        }))
+    })
+    .await
+}
+
+/// Unmounts a device, when no share that is served keeps it busy (the file system is not changed: it can then be
+/// resized, or mounted again).
+async fn device_unmount(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "volumes.manage")?;
+    blocking(move || {
+        let device =
+            crate::storage::free_device(&fresh_summary(&state), &name).map_err(storage_error)?;
+        let busy: Vec<String> = shares_in(&state, device.mounted_at())
+            .into_iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.name)
+            .collect();
+        if !busy.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "the share {} uses {name}: disable it first",
+                    busy.join(", ")
+                ),
+            ));
+        }
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Unmount {name}"),
+            move |s, t| s.unmount(&device, t),
+        ))
+    })
+    .await
+}
+
+async fn volume_mount(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "volumes.manage")?;
+    blocking(move || {
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Mount volume {name}"),
+            move |s, t| s.volume_mount(&name, t),
+        ))
+    })
+    .await
+}
+
 // ----------------------------------------------------------------------------------------------- Samba
 
 fn samba_error(e: SambaError) -> ApiError {
@@ -2546,6 +2725,8 @@ struct SambaOverview {
     file: String,
     /// The shares whose folder is prepared (see `shares::prepare_folder`).
     prepared: Vec<String>,
+    /// What the folders that have a size use now, in bytes (by share name).
+    quota_used: std::collections::BTreeMap<String, u64>,
     /// The ports of WebDAV shares speak HTTPS (a certificate is served), whatever way the interface was opened.
     webdav_tls: bool,
 }
@@ -2624,8 +2805,22 @@ async fn samba_overview(
             .filter(|s| crate::shares::folder_prepared(&s.path))
             .map(|s| s.name.clone())
             .collect();
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let quota_used = shares
+            .iter()
+            .filter(|s| s.quota.is_some())
+            .filter_map(|s| {
+                crate::quota::used(
+                    state.runner.as_ref(),
+                    &mountinfo,
+                    std::path::Path::new(&s.path),
+                )
+                .map(|used| (s.name.clone(), used))
+            })
+            .collect();
         let smb = state.shares.smb().unwrap_or_default();
         Ok(Json(SambaOverview {
+            quota_used,
             smb,
             status,
             shares,
@@ -2667,6 +2862,12 @@ struct ShareBody {
     /// WebDAV: a port of its own for this share.
     #[serde(default)]
     webdav_port: Option<u16>,
+    /// Served (the default), or kept but closed.
+    #[serde(default = "yes")]
+    enabled: bool,
+    /// The most the folder may hold, in bytes.
+    #[serde(default)]
+    quota: Option<u64>,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
@@ -2693,6 +2894,8 @@ impl ShareBody {
                 recycle: self.recycle,
                 smb_encrypt: self.smb_encrypt,
                 webdav_port: self.webdav_port,
+                enabled: self.enabled,
+                quota: self.quota,
             },
             self.confirm,
         )
@@ -2959,6 +3162,42 @@ async fn share_prepare(
 }
 
 /// Replaces a share with what the interface sends (it may be renamed).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnabledBody {
+    enabled: bool,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Serves a share again, or closes it without forgetting it.
+async fn share_enabled(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<EnabledBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "shares.manage")?;
+    blocking(move || {
+        let what = format!(
+            "share {name:?} {} by {}",
+            if body.enabled { "enabled" } else { "disabled" },
+            who.user
+        );
+        change_shares(&state, &what, body.confirm, move |list| {
+            let Some(share) = list.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&name)) else {
+                return Err(SambaError::new(
+                    SambaErrorKind::NotFound,
+                    format!("there is no share named {name:?} in the shares of Feroxd"),
+                ));
+            };
+            share.enabled = body.enabled;
+            Ok(())
+        })
+    })
+    .await
+}
+
 async fn share_update(
     State(state): State<Shared>,
     who: Authed,

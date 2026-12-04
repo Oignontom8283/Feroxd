@@ -12,6 +12,8 @@ fn share(name: &str, access: &[(&str, Right)]) -> ShareDef {
         recycle: false,
         smb_encrypt: false,
         webdav_port: None,
+        enabled: true,
+        quota: None,
     }
 }
 
@@ -587,4 +589,75 @@ fn the_folder_of_a_share_is_made_in_its_volume() {
     assert!(volume_folder(&dir, "data1", "a/b").is_err());
     assert!(volume_folder(&dir, "../data1", "Main").is_err());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_disabled_share_is_kept_but_served_by_nobody() {
+    let bench = Bench::new(true);
+    let (file, samba) = (bench.file(), bench.samba());
+    let manager = Manager::new(&file, &samba, &allow_all);
+    manager
+        .change(false, |list| {
+            let mut a = share("Photos", &[("anna", Right::Write)]);
+            a.services = vec!["smb".to_owned(), "webdav".to_owned()];
+            list.push(a);
+            Ok(())
+        })
+        .unwrap();
+    assert!(bench.include().contains("[Photos]"));
+    manager
+        .change(false, |list| {
+            list[0].enabled = false;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!bench.include().contains("[Photos]"), "{}", bench.include());
+    let kept = file.reload().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(!kept[0].enabled && !kept[0].served_by("smb") && !kept[0].served_by("webdav"));
+    let written = |text: &str| text.lines().any(|l| l.trim() == "enabled = false");
+    assert!(written(&std::fs::read_to_string(file.path()).unwrap()));
+    manager
+        .change(false, |list| {
+            list[0].enabled = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(bench.include().contains("[Photos]"));
+    assert!(!written(&std::fs::read_to_string(file.path()).unwrap()));
+}
+
+#[test]
+fn a_size_that_cannot_be_given_refuses_the_change_and_writes_nothing() {
+    let bench = Bench::new(true);
+    let (file, samba) = (bench.file(), bench.samba());
+    let manager = Manager::new(&file, &samba, &allow_all);
+    let err = manager
+        .change(false, |list| {
+            let mut a = share("Photos", &[("anna", Right::Write)]);
+            a.quota = Some(1 << 30);
+            list.push(a);
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(err.message.contains("Photos"), "{err}");
+    assert!(file.reload().unwrap().is_empty());
+    assert!(!bench.include().contains("[Photos]"));
+}
+
+#[test]
+fn the_size_of_a_share_is_written_as_a_short_text_and_read_back() {
+    let parsed = parse("[share.Photos]\npath = \"/srv/photos\"\nquota = \"100G\"\n").unwrap();
+    assert_eq!(parsed[0].quota, Some(100 << 30));
+    let parsed = parse("[share.Photos]\npath = \"/srv/photos\"\nquota = 1048576\n").unwrap();
+    assert_eq!(parsed[0].quota, Some(1 << 20));
+    assert!(parse("[share.Photos]\npath = \"/srv/photos\"\nquota = \"lots\"\n").is_err());
+    let bench = Bench::new(true);
+    let file = bench.file();
+    let mut a = share("Photos", &[]);
+    a.quota = Some(500 << 20);
+    file.save(&[a]).unwrap();
+    let text = std::fs::read_to_string(file.path()).unwrap();
+    assert!(text.lines().any(|l| l.trim() == "quota = \"500M\""), "{text}");
+    assert_eq!(file.reload().unwrap()[0].quota, Some(500 << 20));
 }

@@ -9,6 +9,7 @@ import { notice, field, checkbox, openDialog, toast, button, grid, pageBar, pane
 import { accessTags } from "../access-tags.js";
 import { can } from "../perm.js";
 import { isSystem } from "../disk-model.js";
+import * as fmt from "../format.js";
 
 let selectedName = null;
 /** A share to show at once, asked from elsewhere (the explorer's "Edit the share"): selected and lit up. */
@@ -63,6 +64,12 @@ function serviceIcons(share, status) {
       return h("span", { class: `svc ${ready ? "" : "off"}`, title: ready ? s.label : t("shares.svc_off", { service: s.label }) }, icon(s.icon), s.label);
     }),
   );
+}
+
+function quotaCell(share, used) {
+  if (!share.quota) return h("span", { class: "muted" }, "–");
+  const full = used !== undefined && used >= share.quota;
+  return h("span", { class: full ? "state warn" : "" }, used === undefined ? fmt.size(share.quota) : `${fmt.size(used)} / ${fmt.size(share.quota)}`);
 }
 
 function accessCell(share) {
@@ -120,6 +127,21 @@ function shareDialog(data, share, reload, volumes = []) {
     path.required = manual();
   };
   const list = h("datalist", { id: "f-path-list" }, suggestions(data.summary).map((m) => h("option", { value: m })));
+  // the size: a number and its unit (empty: only the room of the volume limits the share)
+  const UNITS = [["MiB", 2 ** 20], ["GiB", 2 ** 30], ["TiB", 2 ** 40]];
+  const quota = h("input", { id: "f-quota", type: "number", min: "0", step: "any", class: "num-input", placeholder: t("shares.f.no_limit"), autocomplete: "off" });
+  const quotaUnit = h("select", { id: "f-quota-unit", "aria-label": t("shares.f.quota") }, UNITS.map(([name]) => h("option", { value: name }, name)));
+  quotaUnit.value = "GiB";
+  if (share && share.quota) {
+    const [name, factor] = [...UNITS].reverse().find(([, f]) => share.quota >= f) || UNITS[0];
+    quotaUnit.value = name;
+    quota.value = String(Math.round((share.quota / factor) * 100) / 100);
+  }
+  const quotaBytes = () => {
+    const n = Number(quota.value);
+    if (!quota.value.trim() || !(n > 0)) return null;
+    return Math.round(n * UNITS.find(([name]) => name === quotaUnit.value)[1]);
+  };
   const description = h("input", { id: "f-description", type: "text", maxlength: "200", autocomplete: "off" });
   if (share) {
     name.value = share.name;
@@ -182,6 +204,7 @@ function shareDialog(data, share, reload, volumes = []) {
     field("f-name", t("shares.f.name"), name, t("shares.f.name_help")),
     isNew && volumes.length ? field("f-volume", t("shares.f.volume"), volume) : null,
     field("f-path", t("shares.f.path"), h("span", {}, folder, path, list)),
+    field("f-quota", t("shares.f.quota"), h("span", {}, quota, " ", quotaUnit)),
     field("f-description", t("shares.f.description"), description),
     field("f-access", t("shares.f.access"), access.node, t("shares.f.access_help")),
     prepare ? prepare.row : null,
@@ -213,6 +236,8 @@ function shareDialog(data, share, reload, volumes = []) {
             recycle: recycle.input.checked,
             smb_encrypt: encrypt.input.checked,
             webdav_port: davPort.value.trim() ? Number(davPort.value) : null,
+            enabled: share ? share.enabled !== false : true,
+            quota: quotaBytes(),
             access: access.value(),
             confirm: confirm ? confirm.input.checked : false,
           };
@@ -228,6 +253,27 @@ function shareDialog(data, share, reload, volumes = []) {
         },
       },
     ],
+  });
+}
+
+/** Closes a share (nothing serves it, everything is kept) or serves it again. */
+function toggleDialog(share, cautious, reload) {
+  const turnOn = share.enabled === false;
+  const apply = async (confirm) => {
+    await api.setShareEnabled(share.name, turnOn, confirm);
+    selectedName = share.name;
+    toast(t(turnOn ? "shares.enabled_done" : "shares.disabled_done", { name: share.name }));
+    reload();
+  };
+  if (!cautious) {
+    apply(false).catch((e) => toast(e.message, "error"));
+    return;
+  }
+  const confirm = checkbox("t-confirm", t("shares.f.confirm"), false);
+  openDialog({
+    title: t(turnOn ? "shares.enable_title" : "shares.disable_title", { name: share.name }),
+    body: h("div", {}, confirm.row),
+    actions: [{ label: t(turnOn ? "shares.enable" : "shares.disable"), kind: "primary", run: () => apply(confirm.input.checked) }],
   });
 }
 
@@ -306,8 +352,9 @@ export function render(data, { reload }) {
   const add = button(t("app.add"), { iconName: "plus", disabled: !manage, onClick: () => openShare(data, null, reload) });
   const edit = button(t("shares.edit"), { iconName: "gear", disabled: !(manage && selected), onClick: () => openShare(data, selected, reload) });
   const prep = button(t("shares.prepare_folder"), { iconName: "folder", disabled: !(manage && selected && !prepared.has(selected.name)), onClick: () => prepareFolderDialog(selected, reload) });
+  const toggle = button(selected && selected.enabled === false ? t("shares.enable") : t("shares.disable"), { iconName: selected && selected.enabled === false ? "check" : "lock", disabled: !(manage && selected), onClick: () => toggleDialog(selected, cautious, reload) });
   const remove = button(t("app.remove"), { iconName: "trash", disabled: !(manage && selected), onClick: () => removeDialog(selected, cautious, reload) });
-  root.append(pageBar(t("shares.title"), add, edit, prep, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
+  root.append(pageBar(t("shares.title"), add, edit, toggle, prep, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
 
   const warning = sambaNotice(status, reload);
   if (warning) root.append(warning);
@@ -315,9 +362,10 @@ export function render(data, { reload }) {
   root.append(
     grid(
       [
-        { title: t("shares.name"), cell: (s) => h("span", { class: "strong" }, icon("folder"), s.name) },
+        { title: t("shares.name"), cell: (s) => h("span", { class: "strong" }, icon("folder"), s.name, s.enabled === false ? h("span", { class: "state off", title: t("shares.disabled_help") }, icon("lock"), t("shares.disabled")) : null) },
         { title: t("shares.services"), cell: (s) => serviceIcons(s, status) },
         { title: t("shares.folder"), cell: (s) => folderCell(s, prepared.has(s.name)) },
+        { title: t("shares.quota"), cell: (s) => quotaCell(s, (samba.quota_used || {})[s.name]) },
         { title: t("shares.access"), cell: accessCell },
         { title: t("shares.f.description"), cell: (s) => s.description || "" },
       ],
@@ -333,7 +381,8 @@ export function render(data, { reload }) {
         rowClass: (s) => (s.name === flash ? "flash" : ""),
         menu: (s) => [
           { label: t("shares.edit"), iconName: "gear", disabled: !manage, reason: t("app.not_allowed"), onClick: () => openShare(data, s, reload) },
-          { label: t("shares.open_files"), iconName: "folder", onClick: () => (location.hash = `#/files/${encodeURIComponent(s.name)}`) },
+          { label: s.enabled === false ? t("shares.enable") : t("shares.disable"), iconName: s.enabled === false ? "check" : "lock", disabled: !manage, reason: t("app.not_allowed"), onClick: () => toggleDialog(s, cautious, reload) },
+          { label: t("shares.open_files"), iconName: "folder", disabled: s.enabled === false, reason: t("shares.disabled"), onClick: () => (location.hash = `#/files/${encodeURIComponent(s.name)}`) },
           { label: t("shares.prepare_folder"), iconName: "folder", disabled: !manage || prepared.has(s.name), reason: manage ? t("shares.prepared_already") : t("app.not_allowed"), onClick: () => prepareFolderDialog(s, reload) },
           { separator: true },
           { label: t("app.remove"), iconName: "trash", danger: true, disabled: !manage, reason: t("app.not_allowed"), onClick: () => removeDialog(s, cautious, reload) },
