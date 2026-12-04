@@ -87,13 +87,38 @@ function folderCell(share, prepared) {
   );
 }
 
+/** Opens the window of a share; a new one asks the volumes first (the ones this account cannot see leave only the manual folder). */
+async function openShare(data, share, reload) {
+  let volumes = [];
+  if (!share) {
+    try {
+      volumes = (await api.volumes()).filter((v) => v.mounted);
+    } catch {
+      // no right to see the volumes: the folder is typed by hand
+    }
+  }
+  shareDialog(data, share, reload, volumes);
+}
+
 /** The window to add or change a share. `share` is null for a new one. */
-function shareDialog(data, share, reload) {
+function shareDialog(data, share, reload, volumes = []) {
   const status = data.samba.status;
   const cautious = status.support === "cautious";
   const isNew = !share;
   const name = h("input", { id: "f-name", type: "text", maxlength: "80", autocomplete: "off", required: true, "aria-describedby": "f-name-help" });
   const path = h("input", { id: "f-path", type: "text", list: "f-path-list", autocomplete: "off", required: true, placeholder: "/srv/volumes/data/photos", "aria-describedby": "f-path-help" });
+  // a new share lives in a volume: the folder is VOLUME/NAME/, shown but not asked; the manual mode types it
+  const MANUAL = "";
+  const volume = h("select", { id: "f-volume" }, [...volumes.map((v) => h("option", { value: v.name }, v.name)), h("option", { value: MANUAL }, t("shares.f.manual"))]);
+  const folder = h("code", { id: "f-folder" });
+  const manual = () => !isNew || volume.value === MANUAL;
+  const showFolder = () => {
+    const v = volumes.find((x) => x.name === volume.value);
+    folder.textContent = v ? `${v.mount_point}/${name.value.trim() || "…"}/` : "";
+    folder.hidden = manual();
+    path.hidden = !manual();
+    path.required = manual();
+  };
   const list = h("datalist", { id: "f-path-list" }, suggestions(data.summary).map((m) => h("option", { value: m })));
   const description = h("input", { id: "f-description", type: "text", maxlength: "200", autocomplete: "off" });
   if (share) {
@@ -101,6 +126,9 @@ function shareDialog(data, share, reload) {
     path.value = share.path;
     description.value = share.description || "";
   }
+  volume.addEventListener("change", showFolder);
+  name.addEventListener("input", showFolder);
+  showFolder();
   const access = accessTags(data.accounts, share ? share.access : {}, { id: "f-access" });
   const services = SERVICES.map((s) => {
     const box = checkbox(`f-svc-${s.id}`, s.label, share ? share.services.includes(s.id) : s.byDefault);
@@ -152,7 +180,8 @@ function shareDialog(data, share, reload) {
     { onsubmit: (e) => e.preventDefault() },
     h("h4", { class: "form-h" }, t("shares.f.common")),
     field("f-name", t("shares.f.name"), name, t("shares.f.name_help")),
-    field("f-path", t("shares.f.path"), h("span", {}, path, list)),
+    isNew && volumes.length ? field("f-volume", t("shares.f.volume"), volume) : null,
+    field("f-path", t("shares.f.path"), h("span", {}, folder, path, list)),
     field("f-description", t("shares.f.description"), description),
     field("f-access", t("shares.f.access"), access.node, t("shares.f.access_help")),
     prepare ? prepare.row : null,
@@ -176,7 +205,8 @@ function shareDialog(data, share, reload) {
         run: async () => {
           const value = {
             name: name.value.trim(),
-            path: path.value.trim(),
+            path: manual() ? path.value.trim() : "",
+            volume: manual() ? null : volume.value,
             description: description.value.trim(),
             services: services.filter((s) => s.box.input.checked).map((s) => s.id),
             guest: guest.input.checked,
@@ -273,8 +303,8 @@ export function render(data, { reload }) {
   const flash = flashName;
   flashName = null;
 
-  const add = button(t("app.add"), { iconName: "plus", disabled: !manage, onClick: () => shareDialog(data, null, reload) });
-  const edit = button(t("shares.edit"), { iconName: "gear", disabled: !(manage && selected), onClick: () => shareDialog(data, selected, reload) });
+  const add = button(t("app.add"), { iconName: "plus", disabled: !manage, onClick: () => openShare(data, null, reload) });
+  const edit = button(t("shares.edit"), { iconName: "gear", disabled: !(manage && selected), onClick: () => openShare(data, selected, reload) });
   const prep = button(t("shares.prepare_folder"), { iconName: "folder", disabled: !(manage && selected && !prepared.has(selected.name)), onClick: () => prepareFolderDialog(selected, reload) });
   const remove = button(t("app.remove"), { iconName: "trash", disabled: !(manage && selected), onClick: () => removeDialog(selected, cautious, reload) });
   root.append(pageBar(t("shares.title"), add, edit, prep, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
@@ -302,14 +332,14 @@ export function render(data, { reload }) {
         isSelected: (s) => s.name === selectedName,
         rowClass: (s) => (s.name === flash ? "flash" : ""),
         menu: (s) => [
-          { label: t("shares.edit"), iconName: "gear", disabled: !manage, reason: t("app.not_allowed"), onClick: () => shareDialog(data, s, reload) },
+          { label: t("shares.edit"), iconName: "gear", disabled: !manage, reason: t("app.not_allowed"), onClick: () => openShare(data, s, reload) },
           { label: t("shares.open_files"), iconName: "folder", onClick: () => (location.hash = `#/files/${encodeURIComponent(s.name)}`) },
           { label: t("shares.prepare_folder"), iconName: "folder", disabled: !manage || prepared.has(s.name), reason: manage ? t("shares.prepared_already") : t("app.not_allowed"), onClick: () => prepareFolderDialog(s, reload) },
           { separator: true },
           { label: t("app.remove"), iconName: "trash", danger: true, disabled: !manage, reason: t("app.not_allowed"), onClick: () => removeDialog(s, cautious, reload) },
         ],
         emptyMenu: () => [
-          { label: t("app.add"), iconName: "plus", disabled: !manage, reason: t("app.not_allowed"), onClick: () => shareDialog(data, null, reload) },
+          { label: t("app.add"), iconName: "plus", disabled: !manage, reason: t("app.not_allowed"), onClick: () => openShare(data, null, reload) },
           { label: t("app.reload"), iconName: "refresh", onClick: reload },
         ],
       },

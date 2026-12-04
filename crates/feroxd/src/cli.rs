@@ -499,8 +499,12 @@ pub enum ShareAction {
     Add {
         /// The name clients see
         name: String,
-        /// The folder to share (it must exist and Feroxd must accept it)
-        path: String,
+        /// The folder to share (it must exist and Feroxd must accept it); not needed with --volume
+        #[arg(required_unless_present = "volume")]
+        path: Option<String>,
+        /// Share the folder NAME of this volume (/srv/volumes/VOLUME/NAME, made if needed)
+        #[arg(long, conflicts_with = "path")]
+        volume: Option<String>,
         /// A description
         #[arg(long)]
         description: Option<String>,
@@ -679,6 +683,7 @@ pub fn main() -> ExitCode {
             ShareAction::Add {
                 name,
                 path,
+                volume,
                 description,
                 allow,
                 services,
@@ -689,7 +694,10 @@ pub fn main() -> ExitCode {
             } => share_add(
                 &cli,
                 name,
-                path,
+                path.as_deref()
+                    .or(volume.as_deref().map(|_| ""))
+                    .unwrap_or(""),
+                volume.as_deref(),
                 description.as_deref(),
                 allow,
                 services,
@@ -1627,6 +1635,7 @@ fn share_add(
     cli: &Cli,
     name: &str,
     path: &str,
+    volume: Option<&str>,
     description: Option<&str>,
     allow: &[String],
     services: &[String],
@@ -1646,11 +1655,27 @@ fn share_add(
         Ok(c) => c,
         Err(code) => return code,
     };
-    let place =
-        match authorize_share_directory(&RealFs::new(), &anchors_for(&config, &cli.config), path) {
-            Ok(place) => place,
-            Err(e) => return report_error(cli, &e.to_string()),
-        };
+    let path = match volume {
+        Some(volume) => {
+            match crate::shares::volume_folder(
+                std::path::Path::new(crate::storage::VOLUMES_DIR),
+                volume,
+                name.trim(),
+            ) {
+                Ok(folder) => folder,
+                Err(e) => return report_error(cli, &e),
+            }
+        }
+        None => path.to_owned(),
+    };
+    let place = match authorize_share_directory(
+        &RealFs::new(),
+        &anchors_for(&config, &cli.config),
+        &path,
+    ) {
+        Ok(place) => place,
+        Err(e) => return report_error(cli, &e.to_string()),
+    };
     let def = crate::shares::ShareDef {
         name: name.trim().to_owned(),
         path: place.path().to_owned(),
@@ -2906,7 +2931,8 @@ mod tests {
             Command::Share {
                 action: ShareAction::Add {
                     name: "Photos".to_owned(),
-                    path: "/srv/photos".to_owned(),
+                    path: Some("/srv/photos".to_owned()),
+                    volume: None,
                     description: Some("Family".to_owned()),
                     allow: vec!["maman=rw".to_owned(), "@family=r".to_owned()],
                     services: vec![],

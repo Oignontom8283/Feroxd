@@ -109,6 +109,7 @@ the name of one of them.
 ```
 feroxd share list
 feroxd share add Photos /srv/volumes/data/photos --description "Family" --allow anna=rw --allow @family=r
+feroxd share add Photos --volume data --allow anna=rw        # the folder is /srv/volumes/data/Photos, made for you
 feroxd share set Photos --allow '*=r' --deny @family
 feroxd share prepare Photos
 feroxd share remove Photos
@@ -134,6 +135,13 @@ Names of shares have at most 80 characters: letters, digits, space, `-`, `_` and
 `feroxd share remove` only stops sharing: the folder and its files are never touched.
 
 `feroxd samba set --signing` or `--no-signing` changes the signing of Samba as a whole.
+
+## A share in a volume
+
+A volume can hold as many shares as you want: you do not need a partition for each. In the web interface, **Add**
+asks for the **name** and the **volume**, and shows the folder it makes, `/srv/volumes/VOLUME/NAME/`. Choose
+**Manual** in the volume list to type any folder yourself. On the command line, `--volume VOLUME` does the same
+instead of the folder argument. The folder is made if it is not there, and left as it is if it is.
 
 ## Preparing the folder
 

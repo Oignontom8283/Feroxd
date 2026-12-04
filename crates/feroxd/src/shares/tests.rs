@@ -513,7 +513,10 @@ fn the_administrator_and_the_users_with_every_permission_open_every_share() {
     let passwd = "admin:x:995:100::/:/usr/sbin/nologin\nboss:x:1001:1001::/:/bin/false\nann:x:1002:1002::/:/bin/false\n";
     assert_eq!(file.superusers_among(passwd), ["admin", "boss"]);
     // an account the machine does not have cannot be let in
-    assert_eq!(file.superusers_among("boss:x:1001:1::/:/bin/false\n"), ["boss"]);
+    assert_eq!(
+        file.superusers_among("boss:x:1001:1::/:/bin/false\n"),
+        ["boss"]
+    );
     // the administrator turned off
     std::fs::write(dir.path().join("config.toml"), "admin_enabled = false\n").unwrap();
     assert_eq!(file.superusers_among(passwd), ["boss"]);
@@ -532,9 +535,17 @@ fn the_administrator_and_the_users_with_every_permission_open_every_share() {
 fn a_share_open_to_visitors_is_read_only_for_them_and_the_list_names_who_writes() {
     let mut s = share("V", &[("ann", Right::Write), ("bob", Right::Read)]);
     s.guest = true;
-    let text = samba_section(&s).params.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
+    let text = samba_section(&s)
+        .params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(!text.contains("valid users"), "{text}");
-    assert!(text.contains("read only=yes") && text.contains("write list=ann"), "{text}");
+    assert!(
+        text.contains("read only=yes") && text.contains("write list=ann"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -555,6 +566,25 @@ fn a_webdav_port_is_checked_and_kept_in_the_file() {
     b.webdav_port = Some(8443);
     a.webdav_port = Some(8443);
     assert!(check_all(&[a.clone(), b]).unwrap_err().contains("8443"));
-    let parsed = parse("[share.Photos]\npath = \"/srv/photos\"\nservices = [\"webdav\"]\nwebdav_port = 9000\n").unwrap();
+    let parsed = parse(
+        "[share.Photos]\npath = \"/srv/photos\"\nservices = [\"webdav\"]\nwebdav_port = 9000\n",
+    )
+    .unwrap();
     assert_eq!(parsed[0].webdav_port, Some(9000));
+}
+
+#[test]
+fn the_folder_of_a_share_is_made_in_its_volume() {
+    let dir = std::env::temp_dir().join(format!("feroxd-volfolder-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("data1")).unwrap();
+    let path = volume_folder(&dir, "data1", "Main").unwrap();
+    assert_eq!(path, format!("{}/data1/Main", dir.display()));
+    assert!(dir.join("data1/Main").is_dir());
+    // again: the folder is kept as it is
+    assert_eq!(volume_folder(&dir, "data1", "Main").unwrap(), path);
+    assert!(volume_folder(&dir, "absent", "Main").is_err());
+    assert!(volume_folder(&dir, "data1", "..").is_err());
+    assert!(volume_folder(&dir, "data1", "a/b").is_err());
+    assert!(volume_folder(&dir, "../data1", "Main").is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

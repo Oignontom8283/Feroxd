@@ -2644,7 +2644,12 @@ async fn samba_overview(
 #[serde(deny_unknown_fields)]
 struct ShareBody {
     name: String,
+    /// The folder to share; empty when `volume` is given (the folder is then `VOLUMES/volume/name/`).
+    #[serde(default)]
     path: String,
+    /// The volume that holds the folder of the share, made if it is not there yet.
+    #[serde(default)]
+    volume: Option<String>,
     #[serde(default)]
     description: String,
     #[serde(default = "smb_only")]
@@ -2755,7 +2760,12 @@ async fn share_add(
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "shares.manage")?;
     blocking(move || {
+        let volume = body.volume.clone().filter(|v| !v.is_empty());
         let (mut def, confirmed) = body.into_def();
+        if let Some(volume) = volume {
+            def.path = crate::shares::volume_folder(&state.volumes_dir, &volume, &def.name)
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        }
         checked_folder(&state, &mut def)?;
         let what = format!(
             "share {:?} created on {} by {}",

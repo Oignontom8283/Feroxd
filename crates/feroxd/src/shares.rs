@@ -223,6 +223,31 @@ pub fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The folder of a share that lives in a volume: `VOLUMES/volume/name/`. The folder is made when it is not there yet.
+///
+/// # Errors
+/// The volume is not mounted, or the name cannot be a folder name.
+pub fn volume_folder(volumes_dir: &Path, volume: &str, name: &str) -> Result<String, String> {
+    check_name(name)?;
+    if name.starts_with('.') {
+        return Err(format!(
+            "{name:?} cannot start with a dot: it is the name of a folder"
+        ));
+    }
+    crate::storage::check_volume_name(volume).map_err(|e| e.to_string())?;
+    let root = volumes_dir.join(volume);
+    if !root.is_dir() {
+        return Err(format!("there is no mounted volume named {volume:?}"));
+    }
+    let folder = root.join(name);
+    std::fs::create_dir_all(&folder)
+        .map_err(|e| format!("cannot make {}: {e}", folder.display()))?;
+    folder
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "the folder name is not valid text".to_owned())
+}
+
 /// Checks a name in the access list: a user, `@group` or `*`.
 fn check_who(who: &str) -> Result<(), String> {
     let name = who.strip_prefix('@').unwrap_or(who);
@@ -612,7 +637,11 @@ impl ShareFile {
                 }
             }
         }
-        out.retain(|n| passwd.lines().any(|l| l.split(':').next() == Some(n.as_str())));
+        out.retain(|n| {
+            passwd
+                .lines()
+                .any(|l| l.split(':').next() == Some(n.as_str()))
+        });
         out
     }
 
