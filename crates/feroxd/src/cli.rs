@@ -567,6 +567,12 @@ pub enum ShareAction {
         /// WebDAV back under /dav/ of the interface
         #[arg(long)]
         no_webdav_port: bool,
+        /// Serve the share again
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        /// Close the share: nothing serves it, but it is kept (its volume can then be unmounted)
+        #[arg(long)]
+        disable: bool,
         /// Accept to change a Samba newer than the tested versions
         #[arg(long)]
         confirm: bool,
@@ -718,6 +724,8 @@ pub fn main() -> ExitCode {
                 no_smb_encrypt,
                 webdav_port,
                 no_webdav_port,
+                enable,
+                disable,
                 confirm,
             } => {
                 let change = ShareEdit {
@@ -734,6 +742,7 @@ pub fn main() -> ExitCode {
                     } else {
                         webdav_port.map(Some)
                     },
+                    enabled: (*enable || *disable).then_some(*enable),
                 };
                 share_set(&cli, name, &change, *confirm)
             }
@@ -1690,6 +1699,7 @@ fn share_add(
         recycle: true,
         smb_encrypt,
         webdav_port,
+        enabled: true,
     };
     let done = format!("share {} created on {}", def.name, def.path);
     change_shares(cli, &done, confirm, move |list| {
@@ -1717,6 +1727,7 @@ pub struct ShareEdit {
     smb_encrypt: Option<bool>,
     /// `Some(None)` takes the port away.
     webdav_port: Option<Option<u16>>,
+    enabled: Option<bool>,
 }
 
 fn share_prepare(cli: &Cli, name: &str) -> ExitCode {
@@ -2560,6 +2571,9 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
             if let Some(port) = change.webdav_port {
                 share.webdav_port = port;
             }
+            if let Some(on) = change.enabled {
+                share.enabled = on;
+            }
             Ok(())
         },
     )
@@ -2980,6 +2994,7 @@ mod tests {
             recycle: true,
             smb_encrypt: true,
             webdav_port: None,
+            enabled: true,
         };
         let public = Share {
             name: "Public".to_owned(),

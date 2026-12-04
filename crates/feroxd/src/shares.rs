@@ -42,6 +42,7 @@ const HEADER: &str = "\
 # guest = false                       # true: no password needed (Samba)
 # smb_encrypt = true                  # Samba: the traffic is encrypted (slow on an old processor)
 # webdav_port = 8443                  # WebDAV: this share alone on its own port (else under /dav/ of the interface)
+# enabled = false                     # the share is kept but nothing serves it (the default is true)
 #
 # [smb]                               # Samba as a whole (SMB 3 at least, always)
 # signing = true                      # every exchange signed (slower on an old processor; no guest share then)
@@ -102,6 +103,10 @@ pub struct ShareDef {
     /// share is one of those the interface's port serves under `/dav/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webdav_port: Option<u16>,
+    /// Is it served. A disabled share stays in the file with all its settings, but no service serves it: its folder
+    /// is closed to everybody and is free to be unmounted.
+    #[serde(default = "yes")]
+    pub enabled: bool,
 }
 
 /// Samba as a whole, beside the shares (`[smb]` of the file).
@@ -146,7 +151,7 @@ impl ShareDef {
     /// Is it served by this service?
     #[must_use]
     pub fn served_by(&self, service: &str) -> bool {
-        self.services.iter().any(|s| s == service)
+        self.enabled && self.services.iter().any(|s| s == service)
     }
 
     /// The port its WebDAV is served on, when it has one of its own and WebDAV serves it.
@@ -565,6 +570,7 @@ pub fn import_from_samba(sections: &[Section]) -> Vec<ShareDef> {
                 recycle: true,
                 smb_encrypt: true,
                 webdav_port: None,
+                enabled: true,
             })
         })
         .collect()
@@ -845,6 +851,11 @@ impl ShareFile {
                 entry.remove("smb_encrypt");
             } else {
                 set_kept(entry, "smb_encrypt", false.into());
+            }
+            if share.enabled {
+                entry.remove("enabled");
+            } else {
+                set_kept(entry, "enabled", false.into());
             }
             match share.webdav_port {
                 Some(port) => set_kept(entry, "webdav_port", i64::from(port).into()),

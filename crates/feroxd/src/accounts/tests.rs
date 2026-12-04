@@ -600,5 +600,6 @@ fn photos_for(names: &[&str]) -> crate::shares::ShareDef {
         recycle: true,
         smb_encrypt: true,
         webdav_port: None,
+        enabled: true,
     }
 }

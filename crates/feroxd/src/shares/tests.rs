@@ -12,6 +12,7 @@ fn share(name: &str, access: &[(&str, Right)]) -> ShareDef {
         recycle: false,
         smb_encrypt: false,
         webdav_port: None,
+        enabled: true,
     }
 }
 
@@ -587,4 +588,40 @@ fn the_folder_of_a_share_is_made_in_its_volume() {
     assert!(volume_folder(&dir, "data1", "a/b").is_err());
     assert!(volume_folder(&dir, "../data1", "Main").is_err());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_disabled_share_is_kept_but_served_by_nobody() {
+    let bench = Bench::new(true);
+    let (file, samba) = (bench.file(), bench.samba());
+    let manager = Manager::new(&file, &samba, &allow_all);
+    manager
+        .change(false, |list| {
+            let mut a = share("Photos", &[("anna", Right::Write)]);
+            a.services = vec!["smb".to_owned(), "webdav".to_owned()];
+            list.push(a);
+            Ok(())
+        })
+        .unwrap();
+    assert!(bench.include().contains("[Photos]"));
+    manager
+        .change(false, |list| {
+            list[0].enabled = false;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!bench.include().contains("[Photos]"), "{}", bench.include());
+    let kept = file.reload().unwrap();
+    assert_eq!(kept.len(), 1);
+    assert!(!kept[0].enabled && !kept[0].served_by("smb") && !kept[0].served_by("webdav"));
+    let written = |text: &str| text.lines().any(|l| l.trim() == "enabled = false");
+    assert!(written(&std::fs::read_to_string(file.path()).unwrap()));
+    manager
+        .change(false, |list| {
+            list[0].enabled = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(bench.include().contains("[Photos]"));
+    assert!(!written(&std::fs::read_to_string(file.path()).unwrap()));
 }

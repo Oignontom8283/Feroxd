@@ -512,6 +512,10 @@ pub fn router(state: Shared) -> Router {
         )
         .route("/api/shares/{name}/prepare", post(share_prepare))
         .route(
+            "/api/shares/{name}/enabled",
+            post(share_enabled).layer(DefaultBodyLimit::max(1024)),
+        )
+        .route(
             "/api/admin",
             delete(admin_remove).layer(DefaultBodyLimit::max(limit)),
         )
@@ -1308,7 +1312,14 @@ pub(crate) fn shares_of_user(
     state: &AppState,
     user: &str,
 ) -> Vec<(crate::shares::ShareDef, crate::shares::Right)> {
-    let all = state.shares.all().unwrap_or_default();
+    // a disabled share is closed to everybody, the explorer included
+    let all: Vec<_> = state
+        .shares
+        .all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.enabled)
+        .collect();
     if permissions::allows(&state.permissions_of(user), permissions::ALL) {
         return all
             .into_iter()
@@ -2667,6 +2678,9 @@ struct ShareBody {
     /// WebDAV: a port of its own for this share.
     #[serde(default)]
     webdav_port: Option<u16>,
+    /// Served (the default), or kept but closed.
+    #[serde(default = "yes")]
+    enabled: bool,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
@@ -2693,6 +2707,7 @@ impl ShareBody {
                 recycle: self.recycle,
                 smb_encrypt: self.smb_encrypt,
                 webdav_port: self.webdav_port,
+                enabled: self.enabled,
             },
             self.confirm,
         )
@@ -2959,6 +2974,42 @@ async fn share_prepare(
 }
 
 /// Replaces a share with what the interface sends (it may be renamed).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnabledBody {
+    enabled: bool,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// Serves a share again, or closes it without forgetting it.
+async fn share_enabled(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<EnabledBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "shares.manage")?;
+    blocking(move || {
+        let what = format!(
+            "share {name:?} {} by {}",
+            if body.enabled { "enabled" } else { "disabled" },
+            who.user
+        );
+        change_shares(&state, &what, body.confirm, move |list| {
+            let Some(share) = list.iter_mut().find(|s| s.name.eq_ignore_ascii_case(&name)) else {
+                return Err(SambaError::new(
+                    SambaErrorKind::NotFound,
+                    format!("there is no share named {name:?} in the shares of Feroxd"),
+                ));
+            };
+            share.enabled = body.enabled;
+            Ok(())
+        })
+    })
+    .await
+}
+
 async fn share_update(
     State(state): State<Shared>,
     who: Authed,

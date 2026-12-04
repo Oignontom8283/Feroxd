@@ -143,6 +143,21 @@ asks for the **name** and the **volume**, and shows the folder it makes, `/srv/v
 **Manual** in the volume list to type any folder yourself. On the command line, `--volume VOLUME` does the same
 instead of the folder argument. The folder is made if it is not there, and left as it is if it is.
 
+## Disabling a share
+
+A share is **enabled** by default. A disabled share stays in `shares.toml` with all its settings, but nothing serves it:
+Samba, SFTP, WebDAV (a port of its own included) and the file explorer close it, and nothing of Feroxd opens its
+folder any more, so the volume it lives on can be unmounted (see [storage.md](storage.md)). Enable it again and it is
+served as before.
+
+```
+feroxd share set Photos --disable
+feroxd share set Photos --enable
+```
+
+In the interface, **Disable** / **Enable** is in the toolbar and in the right-click menu of the share. In the file,
+`enabled = false`.
+
 ## Preparing the folder
 
 Samba checks the rights of `shares.toml`, and Linux checks the rights of the files. If the folder belongs to root,

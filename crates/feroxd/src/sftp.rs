@@ -594,6 +594,7 @@ mod tests {
             recycle: true,
             smb_encrypt: true,
             webdav_port: None,
+            enabled: true,
         }
     }
 

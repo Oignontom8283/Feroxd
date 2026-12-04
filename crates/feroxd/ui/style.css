@@ -250,7 +250,8 @@ input[type="text"], input[type="password"] { width: 100%; }
 .notice.error { background: var(--msg-error-bg); border-left-color: var(--bad); }
 .notice .icon { margin-top: 2px; }
 .state { display: inline-flex; align-items: center; gap: 4px; }
-.state.protected .icon { color: var(--ink-soft); }
+.state.protected .icon, .state.off { color: var(--ink-soft); }
+.state.off { margin-left: 8px; font-weight: normal; }
 .state.free .icon, .state.mounted .icon { color: var(--ok); }
 
 /* ---- grids */

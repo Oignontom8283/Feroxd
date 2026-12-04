@@ -213,6 +213,7 @@ function shareDialog(data, share, reload, volumes = []) {
             recycle: recycle.input.checked,
             smb_encrypt: encrypt.input.checked,
             webdav_port: davPort.value.trim() ? Number(davPort.value) : null,
+            enabled: share ? share.enabled !== false : true,
             access: access.value(),
             confirm: confirm ? confirm.input.checked : false,
           };
@@ -228,6 +229,27 @@ function shareDialog(data, share, reload, volumes = []) {
         },
       },
     ],
+  });
+}
+
+/** Closes a share (nothing serves it, everything is kept) or serves it again. */
+function toggleDialog(share, cautious, reload) {
+  const turnOn = share.enabled === false;
+  const apply = async (confirm) => {
+    await api.setShareEnabled(share.name, turnOn, confirm);
+    selectedName = share.name;
+    toast(t(turnOn ? "shares.enabled_done" : "shares.disabled_done", { name: share.name }));
+    reload();
+  };
+  if (!cautious) {
+    apply(false).catch((e) => toast(e.message, "error"));
+    return;
+  }
+  const confirm = checkbox("t-confirm", t("shares.f.confirm"), false);
+  openDialog({
+    title: t(turnOn ? "shares.enable_title" : "shares.disable_title", { name: share.name }),
+    body: h("div", {}, confirm.row),
+    actions: [{ label: t(turnOn ? "shares.enable" : "shares.disable"), kind: "primary", run: () => apply(confirm.input.checked) }],
   });
 }
 
@@ -306,8 +328,9 @@ export function render(data, { reload }) {
   const add = button(t("app.add"), { iconName: "plus", disabled: !manage, onClick: () => openShare(data, null, reload) });
   const edit = button(t("shares.edit"), { iconName: "gear", disabled: !(manage && selected), onClick: () => openShare(data, selected, reload) });
   const prep = button(t("shares.prepare_folder"), { iconName: "folder", disabled: !(manage && selected && !prepared.has(selected.name)), onClick: () => prepareFolderDialog(selected, reload) });
+  const toggle = button(selected && selected.enabled === false ? t("shares.enable") : t("shares.disable"), { iconName: selected && selected.enabled === false ? "check" : "lock", disabled: !(manage && selected), onClick: () => toggleDialog(selected, cautious, reload) });
   const remove = button(t("app.remove"), { iconName: "trash", disabled: !(manage && selected), onClick: () => removeDialog(selected, cautious, reload) });
-  root.append(pageBar(t("shares.title"), add, edit, prep, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
+  root.append(pageBar(t("shares.title"), add, edit, toggle, prep, remove, button(t("app.reload"), { iconName: "refresh", onClick: reload })));
 
   const warning = sambaNotice(status, reload);
   if (warning) root.append(warning);
@@ -315,7 +338,7 @@ export function render(data, { reload }) {
   root.append(
     grid(
       [
-        { title: t("shares.name"), cell: (s) => h("span", { class: "strong" }, icon("folder"), s.name) },
+        { title: t("shares.name"), cell: (s) => h("span", { class: "strong" }, icon("folder"), s.name, s.enabled === false ? h("span", { class: "state off", title: t("shares.disabled_help") }, icon("lock"), t("shares.disabled")) : null) },
         { title: t("shares.services"), cell: (s) => serviceIcons(s, status) },
         { title: t("shares.folder"), cell: (s) => folderCell(s, prepared.has(s.name)) },
         { title: t("shares.access"), cell: accessCell },
@@ -333,7 +356,8 @@ export function render(data, { reload }) {
         rowClass: (s) => (s.name === flash ? "flash" : ""),
         menu: (s) => [
           { label: t("shares.edit"), iconName: "gear", disabled: !manage, reason: t("app.not_allowed"), onClick: () => openShare(data, s, reload) },
-          { label: t("shares.open_files"), iconName: "folder", onClick: () => (location.hash = `#/files/${encodeURIComponent(s.name)}`) },
+          { label: s.enabled === false ? t("shares.enable") : t("shares.disable"), iconName: s.enabled === false ? "check" : "lock", disabled: !manage, reason: t("app.not_allowed"), onClick: () => toggleDialog(s, cautious, reload) },
+          { label: t("shares.open_files"), iconName: "folder", disabled: s.enabled === false, reason: t("shares.disabled"), onClick: () => (location.hash = `#/files/${encodeURIComponent(s.name)}`) },
           { label: t("shares.prepare_folder"), iconName: "folder", disabled: !manage || prepared.has(s.name), reason: manage ? t("shares.prepared_already") : t("app.not_allowed"), onClick: () => prepareFolderDialog(s, reload) },
           { separator: true },
           { label: t("app.remove"), iconName: "trash", danger: true, disabled: !manage, reason: t("app.not_allowed"), onClick: () => removeDialog(s, cautious, reload) },
