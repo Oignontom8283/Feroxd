@@ -2725,6 +2725,8 @@ struct SambaOverview {
     file: String,
     /// The shares whose folder is prepared (see `shares::prepare_folder`).
     prepared: Vec<String>,
+    /// What the folders that have a size use now, in bytes (by share name).
+    quota_used: std::collections::BTreeMap<String, u64>,
     /// The ports of WebDAV shares speak HTTPS (a certificate is served), whatever way the interface was opened.
     webdav_tls: bool,
 }
@@ -2803,8 +2805,22 @@ async fn samba_overview(
             .filter(|s| crate::shares::folder_prepared(&s.path))
             .map(|s| s.name.clone())
             .collect();
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let quota_used = shares
+            .iter()
+            .filter(|s| s.quota.is_some())
+            .filter_map(|s| {
+                crate::quota::used(
+                    state.runner.as_ref(),
+                    &mountinfo,
+                    std::path::Path::new(&s.path),
+                )
+                .map(|used| (s.name.clone(), used))
+            })
+            .collect();
         let smb = state.shares.smb().unwrap_or_default();
         Ok(Json(SambaOverview {
+            quota_used,
             smb,
             status,
             shares,
@@ -2849,6 +2865,9 @@ struct ShareBody {
     /// Served (the default), or kept but closed.
     #[serde(default = "yes")]
     enabled: bool,
+    /// The most the folder may hold, in bytes.
+    #[serde(default)]
+    quota: Option<u64>,
     /// Accept to change a Samba newer than the tested versions.
     #[serde(default)]
     confirm: bool,
@@ -2876,6 +2895,7 @@ impl ShareBody {
                 smb_encrypt: self.smb_encrypt,
                 webdav_port: self.webdav_port,
                 enabled: self.enabled,
+                quota: self.quota,
             },
             self.confirm,
         )

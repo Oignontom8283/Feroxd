@@ -69,6 +69,12 @@ fn tools() -> FakeRunner {
         .on("mdadm /dev", 0, "mdadm: added /dev/sdd\n", "")
         .on("mdadm --stop", 0, "", "")
         .on("mkfs.ext4 -F", 0, "", "")
+        .on(
+            "tune2fs -l",
+            0,
+            "Filesystem features:      has_journal extent quota project\n",
+            "",
+        )
         .on("blkid", 0, "1c3d6b8e-0a52-4d58-9f1b-3c7a1f0e9d11\n", "")
         .on("mount", 0, "", "")
         .on("umount", 0, "", "")
@@ -365,14 +371,14 @@ fn a_volume_is_formatted_mounted_now_and_listed_for_the_next_boot() {
         "{fstab}"
     );
     assert!(
-        fstab.contains("ext4 defaults,nofail 0 2"),
-        "a volume that is missing must not stop the boot:\n{fstab}"
+        fstab.contains("ext4 defaults,nofail,prjquota 0 2"),
+        "a volume that is missing must not stop the boot, and its shares can have a size:\n{fstab}"
     );
     assert!(
         runner
             .calls()
             .iter()
-            .any(|c| c.starts_with("mkfs.ext4 -F -q -L data /dev/sdc"))
+            .any(|c| c == "mkfs.ext4 -F -q -L data -O quota,project -E quotatype=prjquota /dev/sdc")
     );
     assert!(
         runner

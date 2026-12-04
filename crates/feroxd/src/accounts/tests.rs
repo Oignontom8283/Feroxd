@@ -601,5 +601,6 @@ fn photos_for(names: &[&str]) -> crate::shares::ShareDef {
         smb_encrypt: true,
         webdav_port: None,
         enabled: true,
+        quota: None,
     }
 }

@@ -42,6 +42,7 @@ const HEADER: &str = "\
 # guest = false                       # true: no password needed (Samba)
 # smb_encrypt = true                  # Samba: the traffic is encrypted (slow on an old processor)
 # webdav_port = 8443                  # WebDAV: this share alone on its own port (else under /dav/ of the interface)
+# quota = \"100G\"                    # the most the folder may hold (the volume needs project quotas)
 # enabled = false                     # the share is kept but nothing serves it (the default is true)
 #
 # [smb]                               # Samba as a whole (SMB 3 at least, always)
@@ -107,6 +108,27 @@ pub struct ShareDef {
     /// is closed to everybody and is free to be unmounted.
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// The most its folder may hold, in bytes (a project quota of the file system, see `quota.rs`). Without it, only
+    /// the room of the volume limits it. In the file: `quota = "100G"`.
+    #[serde(default, deserialize_with = "quota_from_file")]
+    pub quota: Option<u64>,
+}
+
+/// A size in the file is a number of bytes or a text such as `100G`.
+fn quota_from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Size {
+        Bytes(u64),
+        Text(String),
+    }
+    match Option::<Size>::deserialize(d)? {
+        None => Ok(None),
+        Some(Size::Bytes(n)) => Ok(Some(n)),
+        Some(Size::Text(t)) => crate::quota::parse_size(&t)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 /// Samba as a whole, beside the shares (`[smb]` of the file).
@@ -299,6 +321,9 @@ pub fn check(share: &ShareDef) -> Result<(), String> {
             share.name,
             SERVICES.join(", ")
         ));
+    }
+    if share.quota == Some(0) {
+        return Err(format!("share {:?}: a size cannot be zero", share.name));
     }
     if share.webdav_port == Some(0) {
         return Err(format!(
@@ -571,6 +596,7 @@ pub fn import_from_samba(sections: &[Section]) -> Vec<ShareDef> {
                 smb_encrypt: true,
                 webdav_port: None,
                 enabled: true,
+                quota: None,
             })
         })
         .collect()
@@ -857,6 +883,12 @@ impl ShareFile {
             } else {
                 set_kept(entry, "enabled", false.into());
             }
+            match share.quota {
+                Some(bytes) => set_kept(entry, "quota", crate::quota::format_size(bytes).as_str().into()),
+                None => {
+                    entry.remove("quota");
+                }
+            }
             match share.webdav_port {
                 Some(port) => set_kept(entry, "webdav_port", i64::from(port).into()),
                 None => {
@@ -1060,6 +1092,36 @@ impl<'a> Manager<'a> {
         }
     }
 
+    /// Gives the folders of the shares whose size changed (or that are new with a size) their limit. The limit lives in
+    /// the file system, so nothing is done again at the next start.
+    fn set_sizes(
+        &self,
+        before: &[ShareDef],
+        after: &[ShareDef],
+    ) -> Result<(), crate::samba::SambaError> {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        for share in after {
+            let old = before
+                .iter()
+                .find(|b| b.name == share.name)
+                .and_then(|b| b.quota);
+            if share.quota == old {
+                continue;
+            }
+            let path = (self.check_folder)(&share.path).map_err(crate::samba::SambaError::invalid)?;
+            crate::quota::apply(
+                self.samba.runner(),
+                &mountinfo,
+                Path::new(&path),
+                share.quota,
+            )
+            .map_err(|e| {
+                crate::samba::SambaError::invalid(format!("share {:?}: {e}", share.name))
+            })?;
+        }
+        Ok(())
+    }
+
     /// Applies what the file says now (after it was read again, or when Feroxd starts).
     ///
     /// # Errors
@@ -1083,6 +1145,7 @@ impl<'a> Manager<'a> {
         let mut after = before.clone();
         change(&mut after)?;
         check_all(&after).map_err(crate::samba::SambaError::invalid)?;
+        self.set_sizes(&before, &after)?;
         let outcome = self.apply(&after, confirmed)?;
         if let Err(e) = self.file.save(&after) {
             // the services already serve the new list: put them back as the file says

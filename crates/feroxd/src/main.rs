@@ -20,6 +20,7 @@ mod names;
 mod permissions;
 mod power;
 mod prompt;
+mod quota;
 mod qr;
 mod samba;
 mod serve;

@@ -533,6 +533,9 @@ pub enum ShareAction {
         /// WebDAV on a port of its own, where this share alone is served
         #[arg(long, value_name = "PORT")]
         webdav_port: Option<u16>,
+        /// The most the folder may hold, such as 500M or 100G (the volume needs project quotas)
+        #[arg(long, value_name = "SIZE")]
+        quota: Option<String>,
         /// Accept to change a Samba newer than the tested versions
         #[arg(long)]
         confirm: bool,
@@ -577,6 +580,12 @@ pub enum ShareAction {
         /// WebDAV back under /dav/ of the interface
         #[arg(long)]
         no_webdav_port: bool,
+        /// The most the folder may hold, such as 500M or 100G (the volume needs project quotas)
+        #[arg(long, value_name = "SIZE", conflicts_with = "no_quota")]
+        quota: Option<String>,
+        /// Take the size limit away
+        #[arg(long)]
+        no_quota: bool,
         /// Serve the share again
         #[arg(long, conflicts_with = "disable")]
         enable: bool,
@@ -706,8 +715,14 @@ pub fn main() -> ExitCode {
                 guest,
                 no_smb_encrypt,
                 webdav_port,
+                quota,
                 confirm,
-            } => share_add(
+            } => {
+                let quota = match quota.as_deref().map(crate::quota::parse_size).transpose() {
+                    Ok(q) => q,
+                    Err(e) => return report_error(&cli, &e),
+                };
+                share_add(
                 &cli,
                 name,
                 path.as_deref()
@@ -717,9 +732,10 @@ pub fn main() -> ExitCode {
                 description.as_deref(),
                 allow,
                 services,
-                (*guest, !*no_smb_encrypt, *webdav_port),
+                (*guest, !*no_smb_encrypt, *webdav_port, quota),
                 *confirm,
-            ),
+            )
+            }
             ShareAction::Set {
                 name,
                 path,
@@ -734,10 +750,16 @@ pub fn main() -> ExitCode {
                 no_smb_encrypt,
                 webdav_port,
                 no_webdav_port,
+                quota,
+                no_quota,
                 enable,
                 disable,
                 confirm,
             } => {
+                let quota = match quota.as_deref().map(crate::quota::parse_size).transpose() {
+                    Ok(q) => q,
+                    Err(e) => return report_error(&cli, &e),
+                };
                 let change = ShareEdit {
                     path: path.clone(),
                     description: description.clone(),
@@ -753,6 +775,7 @@ pub fn main() -> ExitCode {
                         webdav_port.map(Some)
                     },
                     enabled: (*enable || *disable).then_some(*enable),
+                    quota: if *no_quota { Some(None) } else { quota.map(Some) },
                 };
                 share_set(&cli, name, &change, *confirm)
             }
@@ -1664,7 +1687,7 @@ fn share_add(
     description: Option<&str>,
     allow: &[String],
     services: &[String],
-    (guest, smb_encrypt, webdav_port): (bool, bool, Option<u16>),
+    (guest, smb_encrypt, webdav_port, quota): (bool, bool, Option<u16>, Option<u64>),
     confirm: bool,
 ) -> ExitCode {
     let mut access = std::collections::BTreeMap::new();
@@ -1716,6 +1739,7 @@ fn share_add(
         smb_encrypt,
         webdav_port,
         enabled: true,
+        quota,
     };
     let done = format!("share {} created on {}", def.name, def.path);
     change_shares(cli, &done, confirm, move |list| {
@@ -1744,6 +1768,8 @@ pub struct ShareEdit {
     /// `Some(None)` takes the port away.
     webdav_port: Option<Option<u16>>,
     enabled: Option<bool>,
+    /// `Some(None)` takes the limit away.
+    quota: Option<Option<u64>>,
 }
 
 fn share_prepare(cli: &Cli, name: &str) -> ExitCode {
@@ -2614,6 +2640,9 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
             if let Some(on) = change.enabled {
                 share.enabled = on;
             }
+            if let Some(size) = change.quota {
+                share.quota = size;
+            }
             Ok(())
         },
     )
@@ -2993,6 +3022,7 @@ mod tests {
                     guest: false,
                     no_smb_encrypt: false,
                     webdav_port: None,
+                    quota: None,
                     confirm: false,
                 }
             }
@@ -3035,6 +3065,7 @@ mod tests {
             smb_encrypt: true,
             webdav_port: None,
             enabled: true,
+            quota: None,
         };
         let public = Share {
             name: "Public".to_owned(),

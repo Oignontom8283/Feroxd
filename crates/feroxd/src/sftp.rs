@@ -595,6 +595,7 @@ mod tests {
             smb_encrypt: true,
             webdav_port: None,
             enabled: true,
+            quota: None,
         }
     }
 
