@@ -376,6 +376,16 @@ pub enum VolumeAction {
         /// The name of the volume
         name: String,
     },
+    /// Unmount a volume but keep it in the list (to resize its partition, for example); `mount` brings it back
+    Unmount {
+        /// The name of the volume
+        name: String,
+    },
+    /// Mount a volume that was unmounted
+    Mount {
+        /// The name of the volume
+        name: String,
+    },
 }
 
 /// What to do with the automatic updates.
@@ -818,6 +828,12 @@ pub fn main() -> ExitCode {
                 |s, free, t| s.volume_create(name, free, *keep, t).map(|_| ()),
             ),
             VolumeAction::Remove { name } => volume_remove(&cli, name),
+            VolumeAction::Unmount { name } => volume_unmount(&cli, name),
+            VolumeAction::Mount { name } => {
+                run_task(&cli, &format!("Mount volume {name}"), |s, t| {
+                    s.volume_mount(name, t)
+                })
+            }
         },
         Command::Update { action } => match action {
             UpdateAction::Status => update_status(&cli),
@@ -2243,6 +2259,30 @@ fn volume_list(cli: &Cli) -> ExitCode {
 fn volume_remove(cli: &Cli, name: &str) -> ExitCode {
     run_task(cli, &format!("Remove volume {name}"), |s, t| {
         s.volume_remove(name, t)
+    })
+}
+
+/// Unmounts a volume, unless a share that is served lives in it (it has to be disabled first).
+fn volume_unmount(cli: &Cli, name: &str) -> ExitCode {
+    let mount = std::path::Path::new(crate::storage::VOLUMES_DIR).join(name);
+    let busy: Vec<String> = share_file(cli)
+        .all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.enabled && std::path::Path::new(&s.path).starts_with(&mount))
+        .map(|s| s.name)
+        .collect();
+    if !busy.is_empty() {
+        return report_error(
+            cli,
+            &format!(
+                "the share {} uses the volume {name}: disable it first (feroxd share set NAME --disable)",
+                busy.join(", ")
+            ),
+        );
+    }
+    run_task(cli, &format!("Unmount volume {name}"), |s, t| {
+        s.volume_unmount(name, t)
     })
 }
 

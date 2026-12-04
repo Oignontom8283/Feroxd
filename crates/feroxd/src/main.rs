@@ -34,6 +34,7 @@ mod totp;
 mod ui;
 mod updates;
 mod uploads;
+mod usage;
 mod webdav;
 mod webusers;
 mod zipdir;

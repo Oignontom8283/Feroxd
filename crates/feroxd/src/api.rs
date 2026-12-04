@@ -460,6 +460,9 @@ pub fn router(state: Shared) -> Router {
                 .layer(DefaultBodyLimit::max(limit)),
         )
         .route("/api/volumes/{name}", delete(volume_remove))
+        .route("/api/volumes/{name}/mount", post(volume_mount))
+        .route("/api/devices/{name}/usage", get(device_usage))
+        .route("/api/devices/{name}/unmount", post(device_unmount))
         .route("/api/updates", get(updates_status))
         .route("/api/updates/run", post(updates_run))
         .route("/api/power", get(power_abilities).post(power_do))
@@ -2393,6 +2396,8 @@ async fn raid_dissolve(
 struct VolumeRow {
     name: String,
     device: String,
+    /// The kernel name of the partition or array it is on (`md1p1`), when it can be told, mounted or not.
+    device_name: Option<String>,
     mount_point: String,
     mounted: bool,
 }
@@ -2422,6 +2427,10 @@ async fn volumes_list(
             .into_iter()
             .map(|(name, device, mount_point)| VolumeRow {
                 mounted: mounted.contains(&mount_point),
+                device_name: device
+                    .strip_prefix("UUID=")
+                    .and_then(|uuid| std::fs::read_link(format!("/dev/disk/by-uuid/{uuid}")).ok())
+                    .and_then(|l| l.file_name().map(|n| n.to_string_lossy().into_owned())),
                 name,
                 device,
                 mount_point,
@@ -2494,6 +2503,165 @@ async fn volume_remove(
             &who,
             format!("Remove volume {name}"),
             move |s, t| s.volume_remove(&name, t),
+        ))
+    })
+    .await
+}
+
+/// What a mounted device is used for, to say why it can or cannot be unmounted.
+#[derive(Serialize)]
+struct DeviceUsage {
+    name: String,
+    mounts: Vec<String>,
+    /// The volume of Feroxd that is mounted there.
+    volume: Option<String>,
+    /// The shares whose folder is in it (a disabled one does not keep it busy).
+    shares: Vec<UsingShare>,
+    /// The other programs that hold something of it open.
+    holders: Vec<crate::usage::Holder>,
+    /// Why Feroxd refuses to change it (the system lives on it...).
+    protected: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct UsingShare {
+    name: String,
+    path: String,
+    enabled: bool,
+}
+
+/// What the device holds: its mount points and the reasons it is protected, from a fresh look at the machine.
+fn device_facts(summary: &Summary, name: &str) -> Option<(Vec<String>, Vec<String>)> {
+    for disk in &summary.disks {
+        if disk.name == name {
+            let mut mounts = disk.mounted_at.clone();
+            mounts.extend(disk.partitions.iter().flat_map(|p| p.mounted_at.clone()));
+            return Some((mounts, disk.protected_reasons.clone()));
+        }
+        if let Some(p) = disk.partitions.iter().find(|p| p.name == name) {
+            return Some((p.mounted_at.clone(), p.protected_reasons.clone()));
+        }
+    }
+    None
+}
+
+fn shares_in(state: &AppState, mounts: &[String]) -> Vec<UsingShare> {
+    state
+        .shares
+        .all()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            mounts
+                .iter()
+                .any(|m| std::path::Path::new(&s.path).starts_with(m))
+        })
+        .map(|s| UsingShare {
+            name: s.name,
+            path: s.path,
+            enabled: s.enabled,
+        })
+        .collect()
+}
+
+async fn device_usage(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<DeviceUsage>, ApiError> {
+    who.require(&state, "disks.view")?;
+    blocking(move || {
+        let summary = fresh_summary(&state);
+        let Some((mounts, protected)) = device_facts(&summary, &name) else {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("there is no disk or partition named {name:?}"),
+            ));
+        };
+        let passwd = std::fs::read_to_string(crate::accounts::DEFAULT_PASSWD).unwrap_or_default();
+        let mut holders = Vec::new();
+        if state.runner.is_real() {
+            for m in &mounts {
+                holders.extend(crate::usage::holders(
+                    std::path::Path::new("/proc"),
+                    std::path::Path::new(m),
+                    std::process::id(),
+                    &passwd,
+                ));
+            }
+        }
+        holders.dedup_by_key(|h| h.pid);
+        let storage = crate::storage::Storage::new(
+            state.runner.as_ref(),
+            state.fstab.clone(),
+            state.volumes_dir.clone(),
+            Duration::ZERO,
+        );
+        let volume = storage
+            .volumes()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(_, _, mount)| mounts.contains(mount))
+            .map(|(n, _, _)| n);
+        Ok(Json(DeviceUsage {
+            shares: shares_in(&state, &mounts),
+            name,
+            mounts,
+            volume,
+            holders,
+            protected,
+        }))
+    })
+    .await
+}
+
+/// Unmounts a device, when no share that is served keeps it busy (the file system is not changed: it can then be
+/// resized, or mounted again).
+async fn device_unmount(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "volumes.manage")?;
+    blocking(move || {
+        let device =
+            crate::storage::free_device(&fresh_summary(&state), &name).map_err(storage_error)?;
+        let busy: Vec<String> = shares_in(&state, device.mounted_at())
+            .into_iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.name)
+            .collect();
+        if !busy.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!(
+                    "the share {} uses {name}: disable it first",
+                    busy.join(", ")
+                ),
+            ));
+        }
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Unmount {name}"),
+            move |s, t| s.unmount(&device, t),
+        ))
+    })
+    .await
+}
+
+async fn volume_mount(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<Started>, ApiError> {
+    who.require(&state, "volumes.manage")?;
+    blocking(move || {
+        Ok(start_storage_task(
+            &state,
+            &who,
+            format!("Mount volume {name}"),
+            move |s, t| s.volume_mount(&name, t),
         ))
     })
     .await

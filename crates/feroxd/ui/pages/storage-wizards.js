@@ -24,6 +24,8 @@ export const ACTION_ICON = {
   dissolveRaid: "close",
   stopRaid: "close",
   removeVolume: "trash",
+  unmount: "block",
+  mountVolume: "plus",
 };
 
 /** The fewest members each level needs. */
@@ -435,6 +437,87 @@ function removeVolumeDialog(volume, ctx, block) {
   });
 }
 
+/** Unmounts what is mounted, once the server finds nothing that uses it; otherwise says what does. */
+async function unmountAction(block, ctx) {
+  let usage = ctx.usages && ctx.usages[block.name];
+  if (!usage) {
+    try {
+      usage = await api.deviceUsage(block.name);
+    } catch (e) {
+      toast(e.message, "error");
+      return;
+    }
+  }
+  const sharesUsing = usage.shares.filter((s) => s.enabled);
+  if (sharesUsing.length || usage.holders.length) {
+    busyDialog(block, usage, sharesUsing, ctx);
+    return;
+  }
+  openDialog({
+    title: t("storage.unmount_title", { name: block.name }),
+    body: h("div", {}, h("p", {}, t("storage.unmount_text", { paths: usage.mounts.join(", ") }))),
+    actions: [
+      {
+        label: t("act.unmount"),
+        kind: "primary",
+        run: async () => {
+          await waitTask(await api.unmountDevice(block.name));
+          toast(t("storage.unmounted", { name: block.name }));
+          setTimeout(ctx.reload, 500);
+        },
+      },
+    ],
+  });
+}
+
+/** What keeps a volume mounted: the shares, the programs, or something this machine does not know. */
+function busyDialog(block, usage, sharesUsing, ctx) {
+  const mounts = usage.mounts.join(", ");
+  const parts = [];
+  if (sharesUsing.length) {
+    parts.push(notice("warn", "", t("storage.busy_shares", { name: block.name, shares: sharesUsing.map((s) => `“${s.name}”`).join(", ") })));
+    parts.push(h("ul", {}, sharesUsing.map((s) => h("li", {}, h("strong", {}, s.name), " ", h("code", {}, s.path)))));
+  }
+  if (usage.holders.length) {
+    parts.push(notice("warn", "", t("storage.busy_programs", { name: block.name })));
+    parts.push(
+      h("table", { class: "grid small" }, h("thead", {}, h("tr", {}, h("th", {}, "PID"), h("th", {}, t("storage.program")), h("th", {}, t("storage.user")))), h("tbody", {}, usage.holders.map((p) => h("tr", {}, h("td", {}, String(p.pid)), h("td", {}, p.name), h("td", {}, p.user))))),
+    );
+  }
+  if (!usage.volume && !sharesUsing.length) parts.push(notice("info", "", t("storage.busy_unknown", { name: block.name, mounts })));
+  const mount = usage.mounts[0] || "";
+  const help = h(
+    "details",
+    { class: "diag" },
+    h("summary", {}, t("storage.diag_title")),
+    h("p", {}, t("storage.diag_text")),
+    h("pre", { class: "recovery" }, [`findmnt ${mount}`, `fuser -vm ${mount}`, `lsof +f -- ${mount}`, `systemctl status smbd ssh`, `umount ${mount}`].join("\n")),
+  );
+  openDialog({
+    title: t("storage.busy_title", { name: block.name }),
+    body: h("div", {}, ...parts, help),
+    actions: sharesUsing.map((s) => ({
+      label: t("storage.disable_share", { name: s.name }),
+      run: async () => {
+        await api.setShareEnabled(s.name, false);
+        toast(t("shares.disabled_done", { name: s.name }));
+        setTimeout(ctx.reload, 300);
+      },
+    })),
+  });
+}
+
+/** Mounts a volume of Feroxd that was unmounted. */
+async function mountAction(volume, ctx) {
+  try {
+    await waitTask(await api.mountVolume(volume.name));
+    toast(t("storage.mounted", { name: volume.name }));
+    setTimeout(ctx.reload, 500);
+  } catch (e) {
+    toast(e.message, "error");
+  }
+}
+
 // ------------------------------------------------------------------------------------------------------ properties
 
 function propertiesDialog(ctx) {
@@ -493,6 +576,10 @@ export function runAction(id, ctx) {
       return dissolveDialog(block, ctx);
     case "stopRaid":
       return raidStopDialog(block.array || { name: block.name }, ctx.reload);
+    case "unmount":
+      return unmountAction(block, ctx);
+    case "mountVolume":
+      return block.volume ? mountAction(block.volume, ctx) : undefined;
     case "removeVolume":
       return block.volume ? removeVolumeDialog(block.volume, ctx, block) : undefined;
     default:

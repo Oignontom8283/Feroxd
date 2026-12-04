@@ -154,7 +154,8 @@ export function diskRows(summary, volumes = []) {
   // the volumes of Feroxd: the file system mounted in its folder
   for (const row of rows) {
     for (const b of row.blocks) {
-      b.volume = b.fs ? volumes.find((v) => v.mount_point === b.fs.mount) || null : null;
+      // mounted: found by where it is mounted; unmounted: by the partition its line of the list points to
+      b.volume = (b.fs ? volumes.find((v) => v.mount_point === b.fs.mount) : null) || volumes.find((v) => v.device_name && v.device_name === b.name) || null;
     }
   }
   return rows;
@@ -222,7 +223,7 @@ export function findBlock(summary, id, volumes = []) {
  *
  * `selection` is a list of ids; several are selected only to build an array from disks.
  */
-export function actionsFor(summary, selection, volumes = []) {
+export function actionsFor(summary, selection, volumes = [], usages = {}) {
   const found = selection.map((id) => findBlock(summary, id, volumes)).filter(Boolean);
   const ok = (id) => ({ id, enabled: true, reason: "" });
   const no = (id, reason) => ({ id, enabled: false, reason });
@@ -285,6 +286,7 @@ export function actionsFor(summary, selection, volumes = []) {
         list.push(lim.max > lim.now || lim.canShrink ? ok("resize") : no("resize", "no-room"));
       }
       list.push(blocked ? no("addToRaid", why) : arraysExist ? ok("addToRaid") : no("addToRaid", "no-array"));
+      list.push(...mountActions(block, usages));
       if (block.volume) list.push(ok("removeVolume"));
       break;
     }
@@ -297,6 +299,7 @@ export function actionsFor(summary, selection, volumes = []) {
       list.push(resizeLimits(summary, block).max > Math.floor(block.sizeSectors / 2048) ? ok("resize") : no("resize", "no-room"));
       list.push(d.protected ? no("dissolveRaid", firstReason(d)) : ok("dissolveRaid"));
       list.push(d.protected ? no("stopRaid", firstReason(d)) : ok("stopRaid"));
+      list.push(...mountActions(block, usages));
       if (block.volume) list.push(ok("removeVolume"));
       break;
     }
@@ -311,6 +314,21 @@ export function actionsFor(summary, selection, volumes = []) {
   }
   void row;
   return list;
+}
+
+/**
+ * Unmounting what is mounted, mounting a volume of Feroxd that was unmounted. An unmount that something prevents is
+ * `blocked`: it stays in the menu, in red, and a click tells what uses it (`usages` holds what the server said).
+ */
+function mountActions(block, usages) {
+  const item = block.item;
+  const mounted = Boolean(item && item.mounted_at && item.mounted_at.length);
+  if (!mounted) return block.volume ? [{ id: "mountVolume", enabled: true, reason: "" }] : [];
+  const why = firstReason(item);
+  if (why) return [{ id: "unmount", enabled: false, reason: why }];
+  const u = usages[block.name];
+  const busy = u && (u.shares.some((s) => s.enabled) || u.holders.length > 0);
+  return [{ id: "unmount", enabled: true, blocked: Boolean(busy), reason: "" }];
 }
 
 /** The room right after a partition, in sectors (the unallocated stretch that follows it). */

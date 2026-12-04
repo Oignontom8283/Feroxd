@@ -81,6 +81,27 @@ feroxd volume remove data
 `volume remove` unmounts it and deletes that line only: the data stays on the disk. A volume that is in use cannot be
 removed, and an array that holds a volume cannot be stopped.
 
+## Unmounting a volume
+
+To resize a partition that holds a volume, it must be unmounted first. Unmounting keeps everything: the volume stays
+in the list, its files stay on the disk, and it is mounted again at the next start.
+
+```
+feroxd volume unmount data
+feroxd volume mount data
+```
+
+In the web interface, right-click the partition or the array: **Unmount**, then **Mount the volume** once it is
+unmounted. When something uses it, the entry is red and greyed; clicking it opens a window that tells what:
+
+- the **shares** whose folder is in it (disable them from the Shares page, or with the button of the window);
+- the **programs** that hold one of its files open (name, process number, account);
+- a volume that no share of Feroxd uses but is mounted anyway: another service of the machine may use it. The window
+  ends with the commands to find out (`findmnt`, `fuser -vm`, `lsof`, `systemctl status`).
+
+A disabled share does not keep a volume busy (see [shares.md](shares.md)). What carries the system cannot be
+unmounted.
+
 To bring back a volume that was removed, or to use a disk that already holds an ext4 file system, add `--keep`: its
 file system is mounted as it is, with its files, and nothing is formatted (the interface ticks **Keep its files**).
 

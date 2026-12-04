@@ -388,11 +388,16 @@ fn a_volume_is_formatted_mounted_now_and_listed_for_the_next_boot() {
     );
     // the same name twice, or a bad name
     assert_eq!(
-        st.volume_create("data", &free("sdd"), false, &t).unwrap_err().kind,
+        st.volume_create("data", &free("sdd"), false, &t)
+            .unwrap_err()
+            .kind,
         ErrorKind::Conflict
     );
     for bad in ["", "a b", "x;y", "../x", "-x"] {
-        assert!(st.volume_create(bad, &free("sdd"), false, &t).is_err(), "{bad:?}");
+        assert!(
+            st.volume_create(bad, &free("sdd"), false, &t).is_err(),
+            "{bad:?}"
+        );
     }
 }
 
@@ -408,11 +413,18 @@ fn a_volume_can_keep_the_file_system_a_partition_holds_and_nothing_is_formatted(
     let st = storage(&runner, dir.path());
     st.volume_create("data", &free("sdc"), true, &t).unwrap();
     assert!(
-        !runner.calls().iter().any(|c| c.starts_with("mkfs") || c.starts_with("wipefs")),
+        !runner
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("mkfs") || c.starts_with("wipefs")),
         "{:?}",
         runner.calls()
     );
-    assert!(std::fs::read_to_string(dir.path().join("fstab")).unwrap().contains("# feroxd:volume data\n"));
+    assert!(
+        std::fs::read_to_string(dir.path().join("fstab"))
+            .unwrap()
+            .contains("# feroxd:volume data\n")
+    );
     // something else than ext: refused, nothing written
     for (kind, said) in [("xfs\n", "xfs"), ("", "no file system")] {
         let other = FakeRunner::new().on("blkid -s TYPE", 0, kind, "");
@@ -1013,18 +1025,73 @@ fn a_new_array_is_written_where_mdadm_reads_the_arrays_to_assemble_at_start() {
     let runner = tools().on("mdadm --detail --brief", 0, line, "");
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("mdadm.conf");
-    std::fs::write(&conf, "AUTO -all\nARRAY /dev/md0 UUID=a5343cc1:2f6a5345:b5692897:c33288cd").unwrap();
+    std::fs::write(
+        &conf,
+        "AUTO -all\nARRAY /dev/md0 UUID=a5343cc1:2f6a5345:b5692897:c33288cd",
+    )
+    .unwrap();
     let st = storage(&runner, dir.path()).with_mdadm_conf(conf.clone());
     st.raid_create("md2", "1", &[free("sdc"), free("sdd")], &t)
         .unwrap();
     let text = std::fs::read_to_string(&conf).unwrap();
-    assert!(text.contains("UUID=a5343cc1"), "what was there stays: {text}");
+    assert!(
+        text.contains("UUID=a5343cc1"),
+        "what was there stays: {text}"
+    );
     assert_eq!(text.matches("UUID=11111111").count(), 1, "{text}");
     // once is enough
     st.remember_array("/dev/md2", &t).unwrap();
-    assert_eq!(std::fs::read_to_string(&conf).unwrap().matches("UUID=11111111").count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&conf)
+            .unwrap()
+            .matches("UUID=11111111")
+            .count(),
+        1
+    );
     // dissolving takes it out again, and only it
     st.forget_array("/dev/md2", &t);
     let text = std::fs::read_to_string(&conf).unwrap();
-    assert!(!text.contains("UUID=11111111") && text.contains("UUID=a5343cc1"), "{text}");
+    assert!(
+        !text.contains("UUID=11111111") && text.contains("UUID=a5343cc1"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_volume_is_unmounted_and_mounted_again_without_being_forgotten() {
+    let (_r, t) = task();
+    let runner = tools();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("fstab"), "# system\n").unwrap();
+    let st = storage(&runner, dir.path());
+    st.volume_create("data", &free("sdc"), false, &t).unwrap();
+    // a device that is not mounted has nothing to unmount
+    assert_eq!(
+        st.unmount(&free("sdd"), &t).unwrap_err().kind,
+        ErrorKind::Invalid
+    );
+    let mounted = Free {
+        mounted_at: vec!["/srv/volumes/data".to_owned()],
+        ..free("sdc")
+    };
+    st.unmount(&mounted, &t).unwrap();
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .any(|c| c == "umount /srv/volumes/data")
+    );
+    // its line is still in the list
+    assert_eq!(st.volumes().unwrap().len(), 1);
+    st.volume_mount("data", &t).unwrap();
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("mount ") && c.ends_with("data"))
+    );
+    assert_eq!(
+        st.volume_mount("nothing", &t).unwrap_err().kind,
+        ErrorKind::NotFound
+    );
 }
