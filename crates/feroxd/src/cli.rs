@@ -723,18 +723,18 @@ pub fn main() -> ExitCode {
                     Err(e) => return report_error(&cli, &e),
                 };
                 share_add(
-                &cli,
-                name,
-                path.as_deref()
-                    .or(volume.as_deref().map(|_| ""))
-                    .unwrap_or(""),
-                volume.as_deref(),
-                description.as_deref(),
-                allow,
-                services,
-                (*guest, !*no_smb_encrypt, *webdav_port, quota),
-                *confirm,
-            )
+                    &cli,
+                    name,
+                    path.as_deref()
+                        .or(volume.as_deref().map(|_| ""))
+                        .unwrap_or(""),
+                    volume.as_deref(),
+                    description.as_deref(),
+                    allow,
+                    services,
+                    (*guest, !*no_smb_encrypt, *webdav_port, quota),
+                    *confirm,
+                )
             }
             ShareAction::Set {
                 name,
@@ -775,7 +775,11 @@ pub fn main() -> ExitCode {
                         webdav_port.map(Some)
                     },
                     enabled: (*enable || *disable).then_some(*enable),
-                    quota: if *no_quota { Some(None) } else { quota.map(Some) },
+                    quota: if *no_quota {
+                        Some(None)
+                    } else {
+                        quota.map(Some)
+                    },
                 };
                 share_set(&cli, name, &change, *confirm)
             }
