@@ -18,6 +18,7 @@ import * as journal from "./pages/journal.js";
 import * as settings from "./pages/settings.js";
 import * as account from "./pages/account.js";
 import * as files from "./pages/files.js";
+import { transfersButton } from "./explorer/transfers.js";
 
 const root = document.getElementById("app");
 
@@ -394,6 +395,7 @@ function showApp() {
     { class: "top" },
     h("a", { class: "brand", href: `#${firstAllowedPath()}` }, h("img", { src: "/logo.svg", alt: "", width: "24", height: "24" }), "Feroxd"),
     h("span", { class: "spacer" }),
+    transfersButton(),
     languageMenu(),
     h("span", { class: "theme-slot" }, themeMenu()),
     userMenu(),

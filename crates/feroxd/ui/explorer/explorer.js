@@ -18,7 +18,9 @@ import { whoAmI, can } from "../perm.js";
 import { loadIcons, fileIcon, setFileIcon } from "../icons.js";
 import { fileView } from "./view.js";
 import { COLUMNS, BIN_COLUMNS, SEARCH_COLUMNS, DRIVE_COLUMNS, normalizePrefs, placeOf, folderOwn, withFolder, mostlyPictures, routeOf, joinPath, parentOf, sortEntries, extensionOf, freeName, parseTypedPath, displayPath, archiveStem, archiveBase } from "./model.js";
-import { upload, onFinished, track } from "./transfers.js";
+import { upload, download as downloadInBlocks, onFinished, track } from "./transfers.js";
+import { BLOCK } from "../transfer/blocks.js";
+import { pickSink } from "../transfer/sinks.js";
 import * as history from "./undo.js";
 import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, previewPane, IMAGE } from "./viewers.js";
 import { focusShare } from "../pages/shares.js";
@@ -482,7 +484,9 @@ export function explorerView(data, ctx) {
     browser: (e) => openInBrowser(share, pathOf(e)),
     download() {
       const list = selected();
-      if (list.length === 1 && list[0].kind === "file") download(rawUrl(share, pathOf(list[0])), list[0].name);
+      // a file of more than one block comes in blocks (each checked); the others by the browser's own download
+      if (list.length === 1 && list[0].kind === "file" && list[0].size > BLOCK && pickSink(list[0].size)) downloadInBlocks({ share, path: pathOf(list[0]), name: list[0].name, size: list[0].size });
+      else if (list.length === 1 && list[0].kind === "file") download(rawUrl(share, pathOf(list[0])), list[0].name);
       else if (list.length) download(`/api/files/${encodeURIComponent(share)}/archive?path=${encodeURIComponent(path)}&names=${encodeURIComponent(JSON.stringify(list.map((e) => e.name)))}`);
     },
     cut() {
