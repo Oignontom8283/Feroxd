@@ -808,7 +808,7 @@ async fn upload_start(
     Path(name): Path<String>,
     Json(b): Json<StartBody>,
 ) -> Result<Json<UploadInfo>, ApiError> {
-    use crate::uploads::{BLOCK, MAX_BLOCK, MIN_BLOCK, Session, State as Up, Uploads, blocks_of};
+    use crate::uploads::{MAX_BLOCK, MIN_BLOCK, Session, State as Up, Uploads, blocks_of};
     who.require(&state, "files.browse")?;
     blocking(move || {
         let (share, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
@@ -821,7 +821,10 @@ async fn upload_start(
                 format!("{}: something with this name is already there", b.path),
             ));
         }
-        let block = b.block.unwrap_or(BLOCK).clamp(MIN_BLOCK, MAX_BLOCK);
+        let block = b
+            .block
+            .unwrap_or_else(|| configured_block(&state))
+            .clamp(MIN_BLOCK, MAX_BLOCK);
         if blocks_of(b.size, block) > crate::uploads::MAX_BLOCKS {
             return Err(ApiError::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -1266,7 +1269,7 @@ async fn upload_cancel(
 struct BlockQuery {
     #[serde(default)]
     path: String,
-    /// The size of the blocks (the same as the upload: 25 MiB unless asked otherwise).
+    /// The size of the blocks (the one of the manifest; by default the one of the configuration).
     #[serde(default)]
     block: Option<u64>,
     /// What the file was when the download began (see `Manifest::etag`): another one means it changed since.
@@ -1285,12 +1288,22 @@ struct Manifest {
     etag: String,
 }
 
-fn manifest_of(file: &std::fs::File, block: Option<u64>) -> Result<Manifest, ApiError> {
-    use crate::uploads::{BLOCK, MAX_BLOCK, MIN_BLOCK, blocks_of};
+/// The size of the blocks the configuration asks for, in bytes.
+fn configured_block(state: &Shared) -> u64 {
+    let mib = crate::config::Config::load(&state.config_path).map_or(25, |c| c.transfer_block_mib);
+    u64::from(mib.clamp(1, 64)) * 1024 * 1024
+}
+
+fn manifest_of(
+    file: &std::fs::File,
+    block: Option<u64>,
+    default: u64,
+) -> Result<Manifest, ApiError> {
+    use crate::uploads::{MAX_BLOCK, MIN_BLOCK, blocks_of};
     let stat = rustix::fs::fstat(file)
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let size = u64::try_from(stat.st_size).unwrap_or(0);
-    let block = block.unwrap_or(BLOCK).clamp(MIN_BLOCK, MAX_BLOCK);
+    let block = block.unwrap_or(default).clamp(MIN_BLOCK, MAX_BLOCK);
     Ok(Manifest {
         size,
         block,
@@ -1312,7 +1325,7 @@ async fn download_manifest(
     blocking(move || {
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
         let file = share.open_file(&q.path).map_err(file_error)?;
-        Ok(Json(manifest_of(&file, q.block)?))
+        Ok(Json(manifest_of(&file, q.block, configured_block(&state))?))
     })
     .await
 }
@@ -1330,7 +1343,7 @@ async fn download_block(
     let (file, start, length, etag) = blocking(move || {
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
         let file = share.open_file(&q.path).map_err(file_error)?;
-        let m = manifest_of(&file, q.block)?;
+        let m = manifest_of(&file, q.block, configured_block(&state))?;
         if q.etag.as_deref().is_some_and(|e| e != m.etag) {
             return Err(ApiError::new(
                 StatusCode::PRECONDITION_FAILED,

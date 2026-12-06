@@ -133,7 +133,7 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
 ## Uploading and downloading
 
 - **Drop files or folders** from your computer onto the list (or use **Upload**). They are sent three at a time, cut
-  into blocks of 25 MiB: a proxy that limits the size or the duration of a request (Cloudflare: 100 MB) is no
+  into blocks (25 MiB by default, `transfer_block_mib` in [configuration.md](configuration.md)): a proxy that limits the size or the duration of a request (Cloudflare: 100 MB) is no
   obstacle. Each block is checked on arrival against its SHA-256 fingerprint; a damaged block is sent again. A
   connection that breaks, or a page that is closed, goes on at the first block missing when you send the same file
   again to the same place. Once all blocks are in, the NAS checks the whole file against its fingerprint, then gives

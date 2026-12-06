@@ -180,6 +180,8 @@ pub struct Config {
     pub log_max_megabytes: u64,
     /// What is in the recycle bins of the shares for longer than this many days is deleted (0 = never).
     pub recycle_days: u32,
+    /// Size in MiB of the blocks files are sent and received in (1 to 64).
+    pub transfer_block_mib: u32,
 }
 
 impl Default for Config {
@@ -211,6 +213,7 @@ impl Default for Config {
             log_retention_days: 7,
             log_max_megabytes: 20,
             recycle_days: 7,
+            transfer_block_mib: 25,
         }
     }
 }
@@ -368,6 +371,9 @@ impl Config {
         if self.recycle_days > 3650 {
             return Err(invalid("recycle_days is above ten years"));
         }
+        if !(1..=64).contains(&self.transfer_block_mib) {
+            return Err(invalid("transfer_block_mib must be from 1 to 64"));
+        }
         if !is_absolute(&self.log_dir) || !is_absolute(&self.state_dir) {
             return Err(invalid("log_dir and state_dir must be absolute paths"));
         }
@@ -505,6 +511,8 @@ pub struct Settings {
     pub log_max_megabytes: u64,
     /// Days things stay in the recycle bins of the shares (0 = until emptied by hand).
     pub recycle_days: u32,
+    /// Size in MiB of the blocks of the transfers.
+    pub transfer_block_mib: u32,
     /// Certificate for HTTPS, if one is set.
     pub cert: Option<String>,
     /// Key of the certificate.
@@ -540,6 +548,7 @@ impl Config {
             log_retention_days: self.log_retention_days,
             log_max_megabytes: self.log_max_megabytes,
             recycle_days: self.recycle_days,
+            transfer_block_mib: self.transfer_block_mib,
             cert: self.cert.as_ref().map(|p| p.display().to_string()),
             cert_key: self.cert_key.as_ref().map(|p| p.display().to_string()),
             certificate: self.certificate.clone(),
@@ -619,6 +628,10 @@ password = \"{password}\"
 # What is deleted from a share goes to its recycle bin (through Samba and the interface alike) and stays there this
 # many days (0 = until it is emptied by hand). A share without a bin: recycle = false in shares.toml.
 # recycle_days = 7
+
+# Size in MiB of the blocks files are sent and received in by the web interface (1 to 64). A proxy that limits a
+# request (Cloudflare: 100 MB) needs blocks under that limit.
+# transfer_block_mib = 25
 "
     )
 }
@@ -675,6 +688,7 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("log_retention_days", false),
     ("log_max_megabytes", false),
     ("recycle_days", false),
+    ("transfer_block_mib", true),
     // the certificate is replaced at once while HTTPS runs; starting or stopping HTTPS needs a restart
     ("certificate", true),
     ("https_bind", false),

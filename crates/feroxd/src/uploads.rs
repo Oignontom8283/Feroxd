@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// The size of the blocks the browser sends, unless it asks for another one.
+/// The default size of a block (the configuration usually decides).
+#[cfg(test)]
 pub const BLOCK: u64 = 25 * 1024 * 1024;
 /// The smallest and the biggest block a browser may ask for.
 pub const MIN_BLOCK: u64 = 1024 * 1024;

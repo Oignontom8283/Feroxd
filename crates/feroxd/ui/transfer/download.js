@@ -60,7 +60,7 @@ export async function downloadBlocks(job, changed) {
       try {
         const r = await request(job, {
           method: "GET",
-          url: `${root}/blocks/${i}?${q}&etag=${encodeURIComponent(m.etag)}`,
+          url: `${root}/blocks/${i}?${q}&block=${m.block}&etag=${encodeURIComponent(m.etag)}`,
           bytes: true,
           onProgress: (loaded) => {
             job.blockBytes = Math.min(loaded, end - start);
