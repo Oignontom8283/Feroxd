@@ -2567,8 +2567,15 @@ async fn the_explorer_opens_only_the_shares_open_to_the_person_with_their_rights
     );
 }
 
+/// The SHA-256 of bytes, in hexadecimal.
+fn sha(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    crate::uploads::hex(&Sha256::digest(bytes))
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn a_big_file_arrives_in_parts_goes_on_after_a_cut_and_takes_its_name_whole() {
+async fn a_big_file_arrives_in_blocks_each_checked_goes_on_after_a_cut_and_takes_its_name_whole() {
+    const MIB: usize = 1024 * 1024;
     let (app, state, dir) = accounts_app();
     let folder = dir.path().join("docs");
     std::fs::create_dir_all(&folder).unwrap();
@@ -2589,22 +2596,40 @@ async fn a_big_file_arrives_in_parts_goes_on_after_a_cut_and_takes_its_name_whol
         }])
         .unwrap();
     let admin = logged_in(&app).await;
-    let start =
-        serde_json::json!({ "path": "film.bin", "size": 10, "modified": 4_300_000_000_i64 });
-    let (status, _, started) =
-        send(&app, post_json("/api/files/Docs/uploads", &admin, start)).await;
-    assert_eq!(status, StatusCode::OK, "{started}");
-    let id = started["id"].as_str().unwrap().to_owned();
-    let part = |offset: u64, bytes: &'static [u8]| {
+    // 2.5 MiB: three blocks of 1 MiB, the last one half
+    let data: Vec<u8> = (0..(5 * MIB / 2)).map(|i| (i * 7 % 251) as u8).collect();
+    let blocks: Vec<&[u8]> = data.chunks(MIB).collect();
+    let hashes: Vec<String> = blocks.iter().map(|b| sha(b)).collect();
+    let whole = crate::uploads::tree_hash(&hashes).unwrap();
+    let start = serde_json::json!({
+        "path": "film.bin", "size": data.len(), "modified": 4_300_000_000_i64, "block": MIB
+    });
+    let (status, _, info) = send(
+        &app,
+        post_json("/api/files/Docs/uploads", &admin, start.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(
+        (info["blocks"].as_u64(), info["block"].as_u64()),
+        (Some(3), Some(MIB as u64))
+    );
+    assert_eq!(info["resumed"], false);
+    let id = info["id"].as_str().unwrap().to_owned();
+    let put = |n: usize, bytes: &[u8], hash: &str| {
         Request::builder()
             .method("PUT")
-            .uri(format!("/api/files/Docs/uploads/{id}?offset={offset}"))
+            .uri(format!("/api/files/Docs/uploads/{id}/blocks/{n}"))
             .header("cookie", &admin)
-            .body(Body::from(bytes))
+            .header("x-feroxd-sha256", hash)
+            .body(Body::from(bytes.to_vec()))
             .unwrap()
     };
     // nothing is seen under its name while it arrives
-    assert_eq!(body_text(&app, part(0, b"01234")).await.0, StatusCode::OK);
+    assert_eq!(
+        body_text(&app, put(0, blocks[0], &hashes[0])).await.0,
+        StatusCode::OK
+    );
     assert!(!folder.join("film.bin").exists());
     let hidden: Vec<String> = std::fs::read_dir(&folder)
         .unwrap()
@@ -2614,32 +2639,108 @@ async fn a_big_file_arrives_in_parts_goes_on_after_a_cut_and_takes_its_name_whol
         hidden.len() == 1 && hidden[0].starts_with(".film.bin.feroxd-"),
         "{hidden:?}"
     );
-    // a part sent from too far is refused; the browser asks how much arrived
+    // a damaged block is refused and does not count; so is one of the wrong length or one that does not exist
+    let (status, _, text) = body_text(&app, put(1, blocks[1], &hashes[0])).await;
     assert_eq!(
-        body_text(&app, part(7, b"789")).await.0,
-        StatusCode::CONFLICT
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&text)
     );
+    assert_eq!(
+        body_text(&app, put(1, &blocks[1][..100], &hashes[1]))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        body_text(&app, put(3, blocks[2], &hashes[2])).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let no_header = Request::builder()
+        .method("PUT")
+        .uri(format!("/api/files/Docs/uploads/{id}/blocks/1"))
+        .header("cookie", &admin)
+        .body(Body::from(blocks[1].to_vec()))
+        .unwrap();
+    assert_eq!(body_text(&app, no_header).await.0, StatusCode::BAD_REQUEST);
     let (_, _, got) = send(
         &app,
         get(&format!("/api/files/Docs/uploads/{id}"), Some(&admin)),
     )
     .await;
-    assert_eq!(got["received"], 5);
-    // a part sent again after a cut replaces what had arrived of it
-    assert_eq!(body_text(&app, part(3, b"34567")).await.0, StatusCode::OK);
-    assert_eq!(body_text(&app, part(8, b"89")).await.0, StatusCode::OK);
-    assert_eq!(
-        body_text(&app, part(10, b"x")).await.0,
-        StatusCode::BAD_REQUEST,
-        "past the size"
-    );
+    assert_eq!(got["hashes"], serde_json::json!([hashes[0], "", ""]));
+    assert_eq!(got["received"], MIB);
+    // finishing with a block missing is refused
     let finish = format!("/api/files/Docs/uploads/{id}/finish");
-    let (status, _, b) = send(&app, post_json(&finish, &admin, serde_json::json!({}))).await;
-    assert_eq!(status, StatusCode::OK, "{b}");
+    let (status, _, b) = send(
+        &app,
+        post_json(&finish, &admin, serde_json::json!({ "sha256": whole })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{b}");
+    // the same file sent again (another page, after a cut) finds its session and what is already there
+    let (_, _, again) = send(&app, post_json("/api/files/Docs/uploads", &admin, start)).await;
     assert_eq!(
-        std::fs::read(folder.join("film.bin")).unwrap(),
-        b"0123456789"
+        (again["id"].as_str(), again["resumed"].as_bool()),
+        (Some(id.as_str()), Some(true))
     );
+    assert_eq!(again["hashes"][0], hashes[0]);
+    // the others arrive (one of them twice: it replaces itself)
+    assert_eq!(
+        body_text(&app, put(2, blocks[2], &hashes[2])).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        body_text(&app, put(1, blocks[1], &hashes[1])).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        body_text(&app, put(1, blocks[1], &hashes[1])).await.0,
+        StatusCode::OK
+    );
+    // a fingerprint of the whole that is not the blocks' is caught before the file takes its name
+    let wrong = sha(b"not it");
+    let (status, _, b) = send(
+        &app,
+        post_json(&finish, &admin, serde_json::json!({ "sha256": wrong })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{b}");
+    let poll = || async {
+        for _ in 0..200 {
+            let (_, _, s) = send(
+                &app,
+                get(&format!("/api/files/Docs/uploads/{id}"), Some(&admin)),
+            )
+            .await;
+            if s["state"] != "verifying" {
+                return s;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the check does not end");
+    };
+    let failed = poll().await;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert!(
+        failed["error"].as_str().unwrap().contains("differs"),
+        "{failed}"
+    );
+    assert!(!folder.join("film.bin").exists());
+    // finishing again with the right one
+    let (status, _, b) = send(
+        &app,
+        post_json(&finish, &admin, serde_json::json!({ "sha256": whole })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{b}");
+    let done = poll().await;
+    assert_eq!(
+        (done["state"].as_str(), done["verified"].as_u64()),
+        (Some("done"), Some(data.len() as u64))
+    );
+    assert_eq!(std::fs::read(folder.join("film.bin")).unwrap(), data);
     let mtime = rustix::fs::stat(folder.join("film.bin")).unwrap().st_mtime;
     assert_eq!(
         mtime, 4_300_000_000,
@@ -2650,19 +2751,61 @@ async fn a_big_file_arrives_in_parts_goes_on_after_a_cut_and_takes_its_name_whol
         1,
         "no hidden file left"
     );
-    // the same name again: refused before anything is sent, unless it is to be replaced
-    let again = serde_json::json!({ "path": "film.bin", "size": 1 });
+    // asked again, it says it ended; sent again after that it is a new upload and the name is taken
+    let (status, _, b) = send(
+        &app,
+        post_json(&finish, &admin, serde_json::json!({ "sha256": whole })),
+    )
+    .await;
     assert_eq!(
-        send(&app, post_json("/api/files/Docs/uploads", &admin, again))
-            .await
-            .0,
-        StatusCode::CONFLICT
+        (status, b["state"].as_str()),
+        (StatusCode::ACCEPTED, Some("done"))
     );
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            "/api/files/Docs/uploads",
+            &admin,
+            serde_json::json!({ "path": "film.bin", "size": 1 }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // a file of no byte has no block and the fingerprint of nothing
+    let (_, _, empty) = send(
+        &app,
+        post_json(
+            "/api/files/Docs/uploads",
+            &admin,
+            serde_json::json!({ "path": "empty.txt", "size": 0 }),
+        ),
+    )
+    .await;
+    assert_eq!(empty["blocks"], 0);
+    let eid = empty["id"].as_str().unwrap().to_owned();
+    let nothing = crate::uploads::tree_hash(&[]).unwrap();
+    let (status, _, _) = send(
+        &app,
+        post_json(
+            &format!("/api/files/Docs/uploads/{eid}/finish"),
+            &admin,
+            serde_json::json!({ "sha256": nothing }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    for _ in 0..100 {
+        if folder.join("empty.txt").exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read(folder.join("empty.txt")).unwrap(), b"");
     // more than the disk holds: refused at once
     let huge = serde_json::json!({ "path": "huge.bin", "size": u64::MAX / 2 });
     let (status, _, _) = send(&app, post_json("/api/files/Docs/uploads", &admin, huge)).await;
     assert!(
-        status == StatusCode::INSUFFICIENT_STORAGE || status == StatusCode::OK,
+        status == StatusCode::INSUFFICIENT_STORAGE || status == StatusCode::PAYLOAD_TOO_LARGE,
         "{status}"
     );
     // given up: the hidden file goes
@@ -2683,6 +2826,108 @@ async fn a_big_file_arrives_in_parts_goes_on_after_a_cut_and_takes_its_name_whol
             .to_string_lossy()
             .contains("gone")),
         "the hidden file of a given-up upload is deleted"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_file_goes_out_in_blocks_each_with_its_fingerprint_and_a_mark_of_its_version() {
+    const MIB: usize = 1024 * 1024;
+    let (app, state, dir) = accounts_app();
+    let folder = dir.path().join("docs");
+    std::fs::create_dir_all(&folder).unwrap();
+    state
+        .shares
+        .save(&[crate::shares::ShareDef {
+            name: "Docs".to_owned(),
+            path: folder.display().to_string(),
+            description: String::new(),
+            services: vec!["smb".to_owned()],
+            guest: false,
+            access: Default::default(),
+            recycle: true,
+            smb_encrypt: true,
+            webdav_port: None,
+            enabled: true,
+            quota: None,
+        }])
+        .unwrap();
+    let data: Vec<u8> = (0..(5 * MIB / 2)).map(|i| (i * 13 % 247) as u8).collect();
+    std::fs::write(folder.join("film.bin"), &data).unwrap();
+    let admin = logged_in(&app).await;
+    let (status, _, m) = send(
+        &app,
+        get(
+            &format!("/api/files/Docs/blocks?path=film.bin&block={MIB}"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{m}");
+    assert_eq!(
+        (m["size"].as_u64(), m["blocks"].as_u64()),
+        (Some(data.len() as u64), Some(3))
+    );
+    let etag = m["etag"].as_str().unwrap().to_owned();
+    for n in 0..3 {
+        let (status, headers, bytes) = body_text(
+            &app,
+            get(
+                &format!("/api/files/Docs/blocks/{n}?path=film.bin&block={MIB}&etag={etag}"),
+                Some(&admin),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let want = &data[n * MIB..data.len().min((n + 1) * MIB)];
+        let (block, fingerprint) = bytes.split_at(bytes.len() - 32);
+        assert_eq!(block, want, "block {n}");
+        assert_eq!(
+            fingerprint
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+            sha(want)
+        );
+        assert_eq!(
+            headers.get("x-feroxd-etag").unwrap().to_str().unwrap(),
+            etag
+        );
+    }
+    // past the end, and a file that changed meanwhile
+    let (status, _, _) = body_text(
+        &app,
+        get(
+            &format!("/api/files/Docs/blocks/3?path=film.bin&block={MIB}"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    std::fs::write(folder.join("film.bin"), b"changed").unwrap();
+    let (status, _, _) = body_text(
+        &app,
+        get(
+            &format!("/api/files/Docs/blocks/0?path=film.bin&block={MIB}&etag={etag}"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+    // what is outside the share is not reachable, and nobody logged in gets nothing
+    let (status, _, _) = body_text(
+        &app,
+        get(
+            &format!("/api/files/Docs/blocks/0?path=..%2Fx"),
+            Some(&admin),
+        ),
+    )
+    .await;
+    assert!(status.is_client_error());
+    assert_eq!(
+        send(&app, get("/api/files/Docs/blocks?path=film.bin", None))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
     );
 }
 
