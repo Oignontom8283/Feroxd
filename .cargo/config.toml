@@ -1,13 +1,10 @@
-# Static ARMv5 build (old NAS, routers...): cargo build --release --target armv5te-unknown-linux-musleabi
-[target.armv5te-unknown-linux-musleabi]
-linker = "rust-lld"
-rustflags = ["-C", "target-feature=+crt-static", "-C", "link-self-contained=yes"]
+# Static builds for any processor: cargo build --release --target <target>, with clang installed (ring, the
+# cryptography of HTTPS, has some C and assembly). Examples: armv5te-unknown-linux-musleabi (old NAS, routers...),
+# armv7-unknown-linux-musleabihf, aarch64-unknown-linux-musl, x86_64-unknown-linux-musl, riscv64gc-unknown-linux-musl.
+[env]
+CC = "clang"
+AR = "llvm-ar"
 
-# Static x86-64 and 64-bit ARM builds work the same way with the matching musl target.
-[target.x86_64-unknown-linux-musl]
-linker = "rust-lld"
-rustflags = ["-C", "target-feature=+crt-static", "-C", "link-self-contained=yes"]
-
-[target.aarch64-unknown-linux-musl]
+[target.'cfg(target_env = "musl")']
 linker = "rust-lld"
 rustflags = ["-C", "target-feature=+crt-static", "-C", "link-self-contained=yes"]
