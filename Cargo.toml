@@ -20,12 +20,8 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# the fingerprints of the transfers are what a small machine waits for: built for speed
-[profile.release.package.sha2]
-opt-level = 3
