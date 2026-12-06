@@ -1,5 +1,5 @@
-//! HTTPS: rustls with cryptography written in Rust (the RustCrypto family): no C compiler is needed to build Feroxd for
-//! any processor.
+//! HTTPS: rustls (the protocol, in Rust) with the cryptography of OpenSSL, which has code written for each processor
+//! and gets its security fixes from the system (unless it is built in: feature `vendored-openssl`).
 //!
 //! On a processor without instructions for AES (the ARMv5 of old NAS), ChaCha20-Poly1305 is about four times as fast
 //! as AES-GCM: the server then chooses it first when the client has it (a client without it gets AES).
@@ -41,10 +41,10 @@ pub fn has_aes() -> bool {
     }
 }
 
-/// The cryptography of the service: RustCrypto, ChaCha20 first when the processor has no AES instructions.
+/// The cryptography of the service: OpenSSL, ChaCha20 first when the processor has no AES instructions.
 #[must_use]
 pub fn provider() -> CryptoProvider {
-    let mut p = rustls_rustcrypto::provider();
+    let mut p = rustls_openssl::default_provider();
     if !has_aes() {
         p.cipher_suites
             .sort_by_key(|s| !format!("{:?}", s.suite()).contains("CHACHA20"));
