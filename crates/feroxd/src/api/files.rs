@@ -1295,6 +1295,7 @@ fn manifest_of(file: &std::fs::File, block: Option<u64>) -> Result<Manifest, Api
         size,
         block,
         blocks: blocks_of(size, block),
+        #[allow(clippy::useless_conversion)] // 32-bit targets have a narrower `time_t`
         modified: i64::from(stat.st_mtime),
         etag: format!("{size}-{}-{}", stat.st_mtime, stat.st_mtime_nsec),
     })
