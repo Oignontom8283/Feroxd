@@ -132,14 +132,20 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
 
 ## Uploading and downloading
 
-- **Drop files or folders** from your computer onto the list (or use **Upload**). They are sent three at a time, in
-  parts of 16 MiB: a connection that breaks goes on where it stopped, and a proxy that limits the size of a request
-  (Cloudflare: 100 MB) is no obstacle. A file is only seen under its name once it is whole, with the date it had on
-  your computer. The **Transfers and operations** window shows what is under way, with its progress, speed and time
-  left, and can cancel it. What ends well leaves the window at once; what failed stays, to retry or dismiss; the
-  window closes itself when nothing is left. The browser asks before you leave the page while something is being
-  sent.
-- **Download** saves one file as it is. Several items, or a folder, come as one `.zip` (made while it is downloaded,
+- **Drop files or folders** from your computer onto the list (or use **Upload**). They are sent three at a time, cut
+  into blocks of 25 MiB: a proxy that limits the size or the duration of a request (Cloudflare: 100 MB) is no
+  obstacle. Each block is checked on arrival against its SHA-256 fingerprint; a damaged block is sent again. A
+  connection that breaks, or a page that is closed, goes on at the first block missing when you send the same file
+  again to the same place. Once all blocks are in, the NAS checks the whole file against its fingerprint, then gives
+  it its name and the date it had on your computer. Until then the blocks wait in a hidden file beside the
+  destination, which is not seen by the shares' other services.
+  The **Transfers and operations** window shows what is under way: the total progress, speed and time left, the
+  number of blocks, the progress of the current block and how many blocks are done, and the checking at the end. It
+  can cancel a transfer. What ends well leaves the window at once; what failed stays, to retry or dismiss; the window
+  closes itself when nothing is left. Closing it stops nothing: the button with the number of transfers, in the header
+  bar, opens it again. The browser asks before you leave the page while something is being sent.
+- **Download** saves one file as it is. A file bigger than 25 MiB comes in blocks too, each one checked, with the same
+  window; if the file changes on the NAS during the download, it stops and starts again. Several items, or a folder, come as one `.zip` (made while it is downloaded,
   nothing is stored on the NAS), or as a `.tar` when the archive tool is not installed.
 
 ## Archives
