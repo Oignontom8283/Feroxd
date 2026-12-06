@@ -21,6 +21,8 @@ pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/files/{share}", get(list))
         .route("/api/files/{share}/raw", get(raw))
+        .route("/api/files/{share}/blocks", get(download_manifest))
+        .route("/api/files/{share}/blocks/{n}", get(download_block))
         .route("/api/files/{share}/archive", get(archive))
         .route("/api/files/{share}/thumb", get(thumb))
         .route(
@@ -30,16 +32,17 @@ pub fn routes() -> Router<Shared> {
         .route("/api/files/{share}/uploads", post(upload_start))
         .route(
             "/api/files/{share}/uploads/{id}",
-            get(upload_status)
-                .put(upload_part)
-                .delete(upload_cancel)
-                .layer(DefaultBodyLimit::max(
-                    usize::try_from(2 * crate::uploads::PART).unwrap_or(usize::MAX),
-                )),
+            get(upload_status).delete(upload_cancel),
+        )
+        .route(
+            "/api/files/{share}/uploads/{id}/blocks/{n}",
+            put(upload_block).layer(DefaultBodyLimit::max(
+                usize::try_from(crate::uploads::MAX_BLOCK + 1024 * 1024).unwrap_or(usize::MAX),
+            )),
         )
         .route(
             "/api/files/{share}/uploads/{id}/finish",
-            post(upload_finish),
+            post(upload_finish).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/api/files/{share}/mkdir", post(mkdir))
         .route("/api/files/{share}/rename", post(rename))
@@ -728,7 +731,7 @@ async fn upload(
     }))
 }
 
-// ------------------------------------------------------------------------------------------ uploads in parts
+// ------------------------------------------------------------------------------------------ uploads in blocks
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -739,18 +742,45 @@ struct StartBody {
     modified: Option<i64>,
     #[serde(default)]
     replace: bool,
+    /// The size of the blocks the browser would like (the server keeps it between 1 and 64 MiB).
+    #[serde(default)]
+    block: Option<u64>,
 }
 
+/// Where an upload is, as the browser needs to go on.
 #[derive(Serialize)]
-struct Started {
+struct UploadInfo {
     id: String,
-    /// How big each part should be.
-    part: u64,
+    state: crate::uploads::State,
+    size: u64,
+    block: u64,
+    blocks: u64,
+    /// The SHA-256 of each block that arrived and was checked, empty for the others.
+    hashes: Vec<String>,
+    /// The bytes of the blocks that arrived.
+    received: u64,
+    /// While the file is checked: the bytes read so far.
+    verified: u64,
+    error: String,
+    /// The session was found again: the same file had been sent in part before.
+    resumed: bool,
 }
 
-#[derive(Serialize)]
-struct Received {
-    received: u64,
+impl UploadInfo {
+    fn of(s: &crate::uploads::Session, resumed: bool) -> Self {
+        Self {
+            id: s.id.clone(),
+            state: s.state,
+            size: s.size,
+            block: s.block,
+            blocks: s.blocks(),
+            hashes: s.hashes.clone(),
+            received: s.received(),
+            verified: s.verified,
+            error: s.error.clone(),
+            resumed,
+        }
+    }
 }
 
 /// The room left where a share lives, if it can be told.
@@ -769,24 +799,64 @@ fn now() -> i64 {
     feroxd_core::time::now()
 }
 
-/// Begins an upload in parts: checks the right, the name, that nothing is in the way (unless it is to be replaced)
-/// and that the file fits, then makes the hidden file it is written into.
+/// Begins an upload in blocks: checks the right, the name, that nothing is in the way (unless it is to be replaced)
+/// and that the file fits, then makes the hidden file it is written into. The same file sent again (same name, same
+/// size, same date) finds the session it left and the blocks that are already there.
 async fn upload_start(
     State(state): State<Shared>,
     who: Authed,
     Path(name): Path<String>,
     Json(b): Json<StartBody>,
-) -> Result<Json<Started>, ApiError> {
+) -> Result<Json<UploadInfo>, ApiError> {
+    use crate::uploads::{BLOCK, MAX_BLOCK, MIN_BLOCK, Session, State as Up, Uploads, blocks_of};
     who.require(&state, "files.browse")?;
     blocking(move || {
         let (share, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
-        let leaf = b.path.trim_matches('/').rsplit('/').next().unwrap_or("");
+        let path = b.path.trim_matches('/').to_owned();
+        let leaf = path.rsplit('/').next().unwrap_or("");
         crate::files::check_name(leaf).map_err(file_error)?;
-        if !b.replace && share.exists_at(&b.path) {
+        if !b.replace && share.exists_at(&path) {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
                 format!("{}: something with this name is already there", b.path),
             ));
+        }
+        let block = b.block.unwrap_or(BLOCK).clamp(MIN_BLOCK, MAX_BLOCK);
+        if blocks_of(b.size, block) > crate::uploads::MAX_BLOCKS {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "{} bytes make more than {} blocks of {block} bytes: ask for bigger blocks",
+                    b.size,
+                    crate::uploads::MAX_BLOCKS
+                ),
+            ));
+        }
+        let uploads = Uploads::new(&state.state_dir);
+        // the same file again: take up where it stopped; anything else under this name is given up
+        for old in uploads.for_path(&who.user, &name, &path) {
+            let same = old.size == b.size
+                && old.modified == b.modified
+                && old.block == block
+                && old.state != Up::Verifying
+                && share.open_file(&old.temp).is_ok();
+            if same {
+                uploads.update(&old.id, &who.user, |s| {
+                    s.touched = now();
+                    s.replace = b.replace;
+                    if s.state == Up::Failed {
+                        s.state = Up::Receiving;
+                        s.error.clear();
+                    }
+                });
+                if let Some(s) = uploads.get(&old.id, &who.user) {
+                    return Ok(Json(UploadInfo::of(&s, true)));
+                }
+            }
+            if old.state != Up::Verifying {
+                let _ = share.delete(&old.temp);
+                uploads.forget(&old.id);
+            }
         }
         if let Some(room) = room_of(&state, &who.user, &name)
             && b.size > room
@@ -799,28 +869,30 @@ async fn upload_start(
                 ),
             ));
         }
-        let id = crate::uploads::Uploads::new_id()
+        let id = Uploads::new_id()
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let temp = crate::uploads::temp_path(&b.path, &id);
+        let temp = crate::uploads::temp_path(&path, &id);
         share.create_file(&temp, false, owner).map_err(file_error)?;
-        let session = crate::uploads::Session {
-            id: id.clone(),
+        let session = Session {
+            id,
             user: who.user.clone(),
             share: name,
-            path: b.path.trim_matches('/').to_owned(),
+            path,
             temp,
             size: b.size,
             modified: b.modified,
             replace: b.replace,
             touched: now(),
+            block,
+            hashes: vec![String::new(); usize::try_from(blocks_of(b.size, block)).unwrap_or(0)],
+            state: Up::Receiving,
+            verified: 0,
+            error: String::new(),
         };
-        crate::uploads::Uploads::new(&state.state_dir)
+        uploads
             .save(&session)
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        Ok(Json(Started {
-            id,
-            part: crate::uploads::PART,
-        }))
+        Ok(Json(UploadInfo::of(&session, false)))
     })
     .await
 }
@@ -844,72 +916,132 @@ fn session_of(
     Ok((s, share))
 }
 
-/// How much of an upload arrived (to go on after a cut).
+/// Where an upload is: which blocks arrived (to go on after a cut), and how the check of the whole goes.
 async fn upload_status(
     State(state): State<Shared>,
     who: Authed,
     Path((name, id)): Path<(String, String)>,
-) -> Result<Json<Received>, ApiError> {
+) -> Result<Json<UploadInfo>, ApiError> {
+    use crate::uploads::{STALLED_AFTER, State as Up, Uploads};
     who.require(&state, "files.browse")?;
     blocking(move || {
-        let (s, share) = session_of(&state, &who.user, &name, &id)?;
-        let file = share.open_write(&s.temp).map_err(file_error)?;
-        Ok(Json(Received {
-            received: file.metadata().map_or(0, |m| m.len()),
-        }))
+        let (s, _) = session_of(&state, &who.user, &name, &id)?;
+        // a check that stopped moving died with the service: the browser finishes again
+        if s.state == Up::Verifying && now() - s.touched > STALLED_AFTER {
+            Uploads::new(&state.state_dir).update(&id, &who.user, |s| s.state = Up::Receiving);
+        }
+        let s = Uploads::new(&state.state_dir)
+            .get(&id, &who.user)
+            .unwrap_or(s);
+        Ok(Json(UploadInfo::of(&s, false)))
     })
     .await
 }
 
-#[derive(Deserialize)]
-struct OffsetQuery {
-    offset: u64,
+/// What the browser says a block is: its SHA-256.
+const HASH_HEADER: &str = "x-feroxd-sha256";
+
+#[derive(Serialize)]
+struct BlockReceived {
+    block: u64,
+    /// How many blocks have arrived.
+    done: u64,
+    blocks: u64,
 }
 
-/// A part of an upload, written at `offset` (a part sent again after a cut replaces what had arrived of it).
-async fn upload_part(
+/// A block of an upload, written at its place: it is kept only when it has the length and the SHA-256 it should (a
+/// block sent again replaces the one that was there).
+async fn upload_block(
     State(state): State<Shared>,
     who: Authed,
-    Path((name, id)): Path<(String, String)>,
-    Query(q): Query<OffsetQuery>,
+    Path((name, id, n)): Path<(String, String, u64)>,
+    headers: HeaderMap,
     body: Body,
-) -> Result<Json<Received>, ApiError> {
+) -> Result<Json<BlockReceived>, ApiError> {
     use http_body_util::BodyExt;
+    use sha2::{Digest, Sha256};
     use std::io::{Seek, SeekFrom};
     who.require(&state, "files.browse")?;
+    let claimed = headers
+        .get(HASH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase)
+        .filter(|h| crate::uploads::is_sha256(h))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("the header {HASH_HEADER} must hold the SHA-256 of the block"),
+            )
+        })?;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
     let st = state.clone();
     let user = who.user.clone();
-    let writer = tokio::task::spawn_blocking(move || -> Result<u64, ApiError> {
-        let (mut s, share) = session_of(&st, &user, &name, &id)?;
-        let mut file = share.open_write(&s.temp).map_err(file_error)?;
-        let have = file.metadata().map_or(0, |m| m.len());
-        if q.offset > have {
+    let writer = tokio::task::spawn_blocking(move || -> Result<(u64, u64), ApiError> {
+        let (s, share) = session_of(&st, &user, &name, &id)?;
+        if s.state != crate::uploads::State::Receiving {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
-                format!("only {have} bytes arrived: send from there"),
+                "this upload is being checked or has ended",
             ));
         }
+        if n >= s.blocks() {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("there is no block {n}: the file has {}", s.blocks()),
+            ));
+        }
+        let want = s.block_len(n);
+        let mut file = share.open_write(&s.temp).map_err(file_error)?;
         let fail =
             |e: std::io::Error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-        file.set_len(q.offset).map_err(fail)?;
-        file.seek(SeekFrom::Start(q.offset)).map_err(fail)?;
-        let mut at = q.offset;
+        // while it is written the block does not count as arrived
+        crate::uploads::Uploads::new(&st.state_dir).update(&id, &user, |s| {
+            if let Some(h) = s.hashes.get_mut(n as usize) {
+                h.clear();
+            }
+        });
+        file.seek(SeekFrom::Start(n * s.block)).map_err(fail)?;
+        let mut hasher = Sha256::new();
+        let mut at = 0u64;
         while let Some(chunk) = rx.blocking_recv() {
             at += chunk.len() as u64;
-            if at > s.size {
-                let _ = file.set_len(q.offset);
+            if at > want {
                 return Err(ApiError::new(
                     StatusCode::BAD_REQUEST,
-                    "more bytes than the size announced",
+                    format!("block {n} holds {want} bytes, more arrived"),
                 ));
             }
+            hasher.update(&chunk);
             file.write_all(&chunk).map_err(fail)?;
         }
-        file.sync_data().map_err(fail)?;
-        s.touched = now();
-        let _ = crate::uploads::Uploads::new(&st.state_dir).save(&s);
-        Ok(at)
+        if at != want {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!("block {n} holds {want} bytes, {at} arrived"),
+            ));
+        }
+        let seen = crate::uploads::hex(&hasher.finalize());
+        if seen != claimed {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("block {n} arrived damaged (its SHA-256 differs): send it again"),
+            ));
+        }
+        // not flushed here: the sender would wait for the disk between two blocks. The whole is flushed before it
+        // takes its name, and every block is read back and checked first
+        let (done, blocks) = crate::uploads::Uploads::new(&st.state_dir)
+            .update(&id, &user, |s| {
+                if let Some(h) = s.hashes.get_mut(n as usize) {
+                    *h = seen;
+                }
+                s.touched = now();
+                (
+                    s.hashes.iter().filter(|h| !h.is_empty()).count() as u64,
+                    s.blocks(),
+                )
+            })
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the upload was given up"))?;
+        Ok((done, blocks))
     });
     let mut body = body;
     while let Some(frame) = body.frame().await {
@@ -925,53 +1057,188 @@ async fn upload_part(
         }
     }
     drop(tx);
-    let received = writer.await.map_err(|_| {
+    let (done, blocks) = writer.await.map_err(|_| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "the part was interrupted",
+            "the block was interrupted",
         )
     })??;
-    Ok(Json(Received { received }))
+    Ok(Json(BlockReceived {
+        block: n,
+        done,
+        blocks,
+    }))
 }
 
-/// The whole file arrived: it takes its date and its name.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FinishBody {
+    /// The fingerprint of the whole file, as the browser worked it out (see `uploads::tree_hash`).
+    sha256: String,
+}
+
+/// Every block arrived: the file is read again and checked in the background (it can take minutes on a small
+/// machine, longer than a proxy waits), then it takes its date and its name. The browser asks where it is.
 async fn upload_finish(
     State(state): State<Shared>,
     who: Authed,
     Path((name, id)): Path<(String, String)>,
-) -> Result<Json<Changed>, ApiError> {
+    Json(b): Json<FinishBody>,
+) -> Result<(StatusCode, Json<UploadInfo>), ApiError> {
+    use crate::uploads::{State as Up, Uploads};
     who.require(&state, "files.browse")?;
     blocking(move || {
-        let (s, share) = session_of(&state, &who.user, &name, &id)?;
-        let file = share.open_write(&s.temp).map_err(file_error)?;
-        let have = file.metadata().map_or(0, |m| m.len());
-        if have != s.size {
+        let (s, _) = session_of(&state, &who.user, &name, &id)?;
+        if !crate::uploads::is_sha256(&b.sha256) {
             return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                format!("{have} of {} bytes arrived", s.size),
+                StatusCode::BAD_REQUEST,
+                "sha256 must be the SHA-256 of the whole file, in hexadecimal",
             ));
         }
-        if let Some(when) = s.modified {
-            let _ = crate::files::set_modified(&file, when);
+        match s.state {
+            Up::Verifying | Up::Done => {
+                return Ok((StatusCode::ACCEPTED, Json(UploadInfo::of(&s, false))));
+            }
+            Up::Receiving | Up::Failed => {}
         }
-        drop(file);
-        share
-            .move_to(&s.temp, &s.path, s.replace)
-            .map_err(file_error)?;
-        crate::uploads::Uploads::new(&state.state_dir).forget(&id);
-        state.journal.info(
-            "files",
-            &format!(
-                "{} sent {}/{} ({} bytes)",
-                who.user, s.share, s.path, s.size
-            ),
-        );
-        Ok(Json(Changed {
-            ok: true,
-            warning: None,
-        }))
+        if !s.complete() {
+            let missing: Vec<String> = s
+                .hashes
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| h.is_empty())
+                .map(|(i, _)| i.to_string())
+                .take(10)
+                .collect();
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                format!("blocks are missing: {}", missing.join(", ")),
+            ));
+        }
+        let uploads = Uploads::new(&state.state_dir);
+        let s = uploads
+            .update(&id, &who.user, |s| {
+                s.state = Up::Verifying;
+                s.verified = 0;
+                s.error.clear();
+                s.touched = now();
+                s.clone()
+            })
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the upload was given up"))?;
+        let st = state.clone();
+        let user = who.user.clone();
+        std::thread::spawn(move || verify_and_name(&st, &user, &name, &id, &b.sha256));
+        Ok((StatusCode::ACCEPTED, Json(UploadInfo::of(&s, false))))
     })
     .await
+}
+
+/// The last steps of an upload, in the background: every block is read again from the disk and compared with its
+/// fingerprint (a block that is not what was received is forgotten, so that the browser sends it again), then the
+/// fingerprint of the whole is compared with the browser's, and only then does the file take its date and its name.
+fn verify_and_name(state: &Shared, user: &str, name: &str, id: &str, whole: &str) {
+    use crate::uploads::{State as Up, Uploads};
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let uploads = Uploads::new(&state.state_dir);
+    let fail = |why: String, reopen: Option<u64>| {
+        uploads.update(id, user, |s| {
+            s.state = if reopen.is_some() {
+                Up::Receiving
+            } else {
+                Up::Failed
+            };
+            if let Some(n) = reopen
+                && let Some(h) = s.hashes.get_mut(n as usize)
+            {
+                h.clear();
+            }
+            s.error = why;
+        });
+    };
+    let Ok((s, share)) = session_of(state, user, name, id) else {
+        return;
+    };
+    let file = match share.open_file(&s.temp) {
+        Ok(f) => f,
+        Err(e) => return fail(format!("the hidden file is gone: {e:?}"), None),
+    };
+    let mut file = std::io::BufReader::with_capacity(256 * 1024, file);
+    let mut buffer = vec![0u8; 256 * 1024];
+    for n in 0..s.blocks() {
+        let mut hasher = Sha256::new();
+        let mut left = s.block_len(n);
+        while left > 0 {
+            let want = usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
+            match file.read(&mut buffer[..want]) {
+                Ok(0) | Err(_) => {
+                    return fail(
+                        format!("block {n} could not be read back: send it again"),
+                        Some(n),
+                    );
+                }
+                Ok(got) => {
+                    hasher.update(&buffer[..got]);
+                    left -= got as u64;
+                }
+            }
+        }
+        if crate::uploads::hex(&hasher.finalize()) != s.hashes[n as usize] {
+            return fail(
+                format!(
+                    "block {n} is not what arrived (the disk gave it back changed): send it again"
+                ),
+                Some(n),
+            );
+        }
+        uploads.update(id, user, |s| {
+            s.verified += s.block_len(n);
+            s.touched = now();
+        });
+    }
+    match crate::uploads::tree_hash(&s.hashes) {
+        Ok(ours) if ours == whole => {}
+        Ok(ours) => {
+            return fail(
+                format!(
+                    "the fingerprint of the whole differs: the browser says {whole}, the blocks make {ours}"
+                ),
+                None,
+            );
+        }
+        Err(e) => return fail(e, None),
+    }
+    let done = share.open_write(&s.temp).map_err(file_error).and_then(|f| {
+        if let Some(when) = s.modified {
+            let _ = crate::files::set_modified(&f, when);
+        }
+        f.sync_all()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        drop(f);
+        share
+            .move_to(&s.temp, &s.path, s.replace)
+            .map_err(file_error)
+    });
+    match done {
+        Ok(()) => {
+            uploads.update(id, user, |s| {
+                s.state = Up::Done;
+                s.verified = s.size;
+                s.touched = now();
+            });
+            state.journal.info(
+                "files",
+                &format!(
+                    "{user} sent {}/{} ({} bytes, {} blocks, SHA-256 {whole})",
+                    s.share,
+                    s.path,
+                    s.size,
+                    s.blocks()
+                ),
+            );
+        }
+        Err(e) => fail(e.message, None),
+    }
 }
 
 /// Gives up an upload: the hidden file is deleted.
@@ -991,6 +1258,139 @@ async fn upload_cancel(
         }))
     })
     .await
+}
+
+// ---------------------------------------------------------------------------------------- downloads in blocks
+
+#[derive(Deserialize)]
+struct BlockQuery {
+    #[serde(default)]
+    path: String,
+    /// The size of the blocks (the same as the upload: 25 MiB unless asked otherwise).
+    #[serde(default)]
+    block: Option<u64>,
+    /// What the file was when the download began (see `Manifest::etag`): another one means it changed since.
+    #[serde(default)]
+    etag: Option<String>,
+}
+
+/// How a file is cut for a download in blocks.
+#[derive(Serialize)]
+struct Manifest {
+    size: u64,
+    block: u64,
+    blocks: u64,
+    modified: i64,
+    /// Changes when the file does (size and date to the nanosecond): the blocks of one download must share it.
+    etag: String,
+}
+
+fn manifest_of(file: &std::fs::File, block: Option<u64>) -> Result<Manifest, ApiError> {
+    use crate::uploads::{BLOCK, MAX_BLOCK, MIN_BLOCK, blocks_of};
+    let stat = rustix::fs::fstat(file)
+        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let size = u64::try_from(stat.st_size).unwrap_or(0);
+    let block = block.unwrap_or(BLOCK).clamp(MIN_BLOCK, MAX_BLOCK);
+    Ok(Manifest {
+        size,
+        block,
+        blocks: blocks_of(size, block),
+        modified: i64::from(stat.st_mtime),
+        etag: format!("{size}-{}-{}", stat.st_mtime, stat.st_mtime_nsec),
+    })
+}
+
+/// How a file is cut for a download in blocks: its size, how many blocks, and a mark of the version.
+async fn download_manifest(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Query(q): Query<BlockQuery>,
+) -> Result<Json<Manifest>, ApiError> {
+    who.require(&state, "files.browse")?;
+    blocking(move || {
+        let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
+        let file = share.open_file(&q.path).map_err(file_error)?;
+        Ok(Json(manifest_of(&file, q.block)?))
+    })
+    .await
+}
+
+/// One block of a file, followed by the 32 bytes of its SHA-256: the fingerprint is worked out while the block goes,
+/// so that nothing waits before the first byte and the disk is read once. The browser checks what it got against the
+/// fingerprint; `etag` makes sure every block comes from the same version of the file.
+async fn download_block(
+    State(state): State<Shared>,
+    who: Authed,
+    Path((name, n)): Path<(String, u64)>,
+    Query(q): Query<BlockQuery>,
+) -> Result<Response, ApiError> {
+    who.require(&state, "files.browse")?;
+    let (file, start, length, etag) = blocking(move || {
+        let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
+        let file = share.open_file(&q.path).map_err(file_error)?;
+        let m = manifest_of(&file, q.block)?;
+        if q.etag.as_deref().is_some_and(|e| e != m.etag) {
+            return Err(ApiError::new(
+                StatusCode::PRECONDITION_FAILED,
+                "the file changed while it was downloaded: start again",
+            ));
+        }
+        if n >= m.blocks {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("there is no block {n}: the file has {}", m.blocks),
+            ));
+        }
+        let start = n * m.block;
+        let length = m.size.saturating_sub(start).min(m.block);
+        Ok((file, start, length, m.etag))
+    })
+    .await?;
+    let mut response = stream(move |w| block_to(file, start, length, w)).into_response();
+    let h = response.headers_mut();
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(length + 32));
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; sandbox"),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert("x-feroxd-etag", v);
+    }
+    h.insert("x-feroxd-block", HeaderValue::from(n));
+    Ok(response)
+}
+
+/// Writes `length` bytes of the file from `start`, then their SHA-256.
+fn block_to(
+    mut file: std::fs::File,
+    start: u64,
+    length: u64,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(start))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 256 * 1024];
+    let mut left = length;
+    while left > 0 {
+        let want = usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
+        let got = file.read(&mut buffer[..want])?;
+        if got == 0 {
+            return Err(std::io::Error::other("the file got shorter while it was downloaded"));
+        }
+        hasher.update(&buffer[..got]);
+        out.write_all(&buffer[..got])?;
+        left -= got as u64;
+    }
+    out.write_all(&hasher.finalize())
 }
 
 /// Gives up the uploads nobody touched for a day (their hidden files are deleted). Run now and then by the service.

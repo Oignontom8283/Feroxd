@@ -22,7 +22,10 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
     let text = text.trim();
     let bad = || format!("{text:?} is not a size (for example 500M, 100G or 1.5T)");
     let upper = text.to_ascii_uppercase();
-    let upper = upper.strip_suffix("IB").or(upper.strip_suffix('B')).unwrap_or(&upper);
+    let upper = upper
+        .strip_suffix("IB")
+        .or(upper.strip_suffix('B'))
+        .unwrap_or(&upper);
     let (number, factor) = match upper.chars().last() {
         Some('K') => (&upper[..upper.len() - 1], 1u64 << 10),
         Some('M') => (&upper[..upper.len() - 1], 1 << 20),
@@ -39,7 +42,11 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
         if !value.is_finite() || value < 0.0 {
             return Err(bad());
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
         let bytes = (value * factor as f64) as u64;
         bytes
     };
@@ -52,7 +59,12 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
 /// A size as written in `shares.toml`: `100G` when it is a whole number of GiB, else MiB, else KiB, else bytes.
 #[must_use]
 pub fn format_size(bytes: u64) -> String {
-    for (unit, name) in [(1u64 << 40, "T"), (1 << 30, "G"), (1 << 20, "M"), (1 << 10, "K")] {
+    for (unit, name) in [
+        (1u64 << 40, "T"),
+        (1 << 30, "G"),
+        (1 << 20, "M"),
+        (1 << 10, "K"),
+    ] {
         if bytes >= unit && bytes % unit == 0 {
             return format!("{}{name}", bytes / unit);
         }
@@ -111,7 +123,10 @@ fn new_id(runner: &dyn Runner, mount: &str, path: &Path) -> u64 {
     for b in path.to_string_lossy().bytes() {
         hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
-    let taken: Vec<u64> = report(runner, mount).into_iter().map(|(id, _, _)| id).collect();
+    let taken: Vec<u64> = report(runner, mount)
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
     let mut id = FIRST_ID + hash % 900_000;
     while taken.contains(&id) {
         id += 1;
@@ -159,7 +174,15 @@ pub fn apply(
     let out = runner
         .run(
             "setquota",
-            &["-P", &id.to_string(), "0", &hard_kib.to_string(), "0", "0", &mount],
+            &[
+                "-P",
+                &id.to_string(),
+                "0",
+                &hard_kib.to_string(),
+                "0",
+                "0",
+                &mount,
+            ],
             SHORT,
         )
         .map_err(|e| format!("setquota: {e}"))?;
@@ -219,35 +242,81 @@ mod tests {
     #[test]
     fn a_folder_gets_a_number_then_a_limit() {
         let runner = FakeRunner::new()
-            .on("lsattr", 0, "      0 --------------e------- /srv/volumes/data/photos\n", "")
-            .on("repquota", 0, "*** Report\n#1005  --  4  0  0  1  0  0\n", "")
+            .on(
+                "lsattr",
+                0,
+                "      0 --------------e------- /srv/volumes/data/photos\n",
+                "",
+            )
+            .on(
+                "repquota",
+                0,
+                "*** Report\n#1005  --  4  0  0  1  0  0\n",
+                "",
+            )
             .on("chattr", 0, "", "")
             .on("setquota", 0, "", "");
-        apply(&runner, MOUNTINFO, Path::new("/srv/volumes/data/photos"), Some(10 << 30)).unwrap();
+        apply(
+            &runner,
+            MOUNTINFO,
+            Path::new("/srv/volumes/data/photos"),
+            Some(10 << 30),
+        )
+        .unwrap();
         let calls = runner.calls();
         let chattr = calls.iter().find(|c| c.starts_with("chattr")).unwrap();
-        assert!(chattr.contains("-R -p ") && chattr.ends_with("+P /srv/volumes/data/photos"), "{chattr}");
+        assert!(
+            chattr.contains("-R -p ") && chattr.ends_with("+P /srv/volumes/data/photos"),
+            "{chattr}"
+        );
         let id: u64 = chattr.split_whitespace().nth(3).unwrap().parse().unwrap();
         assert!(id >= FIRST_ID && id != 1005);
         let set = calls.iter().find(|c| c.starts_with("setquota")).unwrap();
-        assert_eq!(set, &format!("setquota -P {id} 0 10485760 0 0 /srv/volumes/data"));
+        assert_eq!(
+            set,
+            &format!("setquota -P {id} 0 10485760 0 0 /srv/volumes/data")
+        );
     }
 
     #[test]
     fn a_folder_that_has_a_number_only_changes_its_limit_and_it_can_be_lifted() {
         let runner = FakeRunner::new()
-            .on("lsattr", 0, "   4242 --------------e----P-- /srv/volumes/data/photos\n", "")
+            .on(
+                "lsattr",
+                0,
+                "   4242 --------------e----P-- /srv/volumes/data/photos\n",
+                "",
+            )
             .on("setquota", 0, "", "");
-        apply(&runner, MOUNTINFO, Path::new("/srv/volumes/data/photos"), None).unwrap();
+        apply(
+            &runner,
+            MOUNTINFO,
+            Path::new("/srv/volumes/data/photos"),
+            None,
+        )
+        .unwrap();
         assert!(!runner.calls().iter().any(|c| c.starts_with("chattr")));
-        assert!(runner.calls().iter().any(|c| c == "setquota -P 4242 0 0 0 0 /srv/volumes/data"));
+        assert!(
+            runner
+                .calls()
+                .iter()
+                .any(|c| c == "setquota -P 4242 0 0 0 0 /srv/volumes/data")
+        );
     }
 
     #[test]
-    fn no_limit_on_a_folder_that_never_had_one_does_nothing_and_a_file_system_without_quotas_is_refused() {
-        let runner = FakeRunner::new().on("lsattr", 0, "      0 ---e--- /srv/volumes/plain/x\n", "");
+    fn no_limit_on_a_folder_that_never_had_one_does_nothing_and_a_file_system_without_quotas_is_refused()
+     {
+        let runner =
+            FakeRunner::new().on("lsattr", 0, "      0 ---e--- /srv/volumes/plain/x\n", "");
         apply(&runner, MOUNTINFO, Path::new("/srv/volumes/plain/x"), None).unwrap();
-        let err = apply(&runner, MOUNTINFO, Path::new("/srv/volumes/plain/x"), Some(1 << 30)).unwrap_err();
+        let err = apply(
+            &runner,
+            MOUNTINFO,
+            Path::new("/srv/volumes/plain/x"),
+            Some(1 << 30),
+        )
+        .unwrap_err();
         assert!(err.contains("no project quotas"), "{err}");
     }
 
@@ -256,6 +325,9 @@ mod tests {
         let runner = FakeRunner::new()
             .on("lsattr", 0, "   4242 ---P--- /srv/volumes/data/photos\n", "")
             .on("repquota", 0, "*** Report for project quotas on device /dev/md1p1\nProject used soft hard grace used soft hard grace\n#4242 -+ 20484 0 10240 2 0 0\n", "");
-        assert_eq!(used(&runner, MOUNTINFO, Path::new("/srv/volumes/data/photos")), Some(20484 * 1024));
+        assert_eq!(
+            used(&runner, MOUNTINFO, Path::new("/srv/volumes/data/photos")),
+            Some(20484 * 1024)
+        );
     }
 }

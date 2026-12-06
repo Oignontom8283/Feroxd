@@ -658,6 +658,9 @@ fn the_size_of_a_share_is_written_as_a_short_text_and_read_back() {
     a.quota = Some(500 << 20);
     file.save(&[a]).unwrap();
     let text = std::fs::read_to_string(file.path()).unwrap();
-    assert!(text.lines().any(|l| l.trim() == "quota = \"500M\""), "{text}");
+    assert!(
+        text.lines().any(|l| l.trim() == "quota = \"500M\""),
+        "{text}"
+    );
     assert_eq!(file.reload().unwrap()[0].quota, Some(500 << 20));
 }

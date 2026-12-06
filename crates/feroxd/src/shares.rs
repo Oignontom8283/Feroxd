@@ -884,7 +884,11 @@ impl ShareFile {
                 set_kept(entry, "enabled", false.into());
             }
             match share.quota {
-                Some(bytes) => set_kept(entry, "quota", crate::quota::format_size(bytes).as_str().into()),
+                Some(bytes) => set_kept(
+                    entry,
+                    "quota",
+                    crate::quota::format_size(bytes).as_str().into(),
+                ),
                 None => {
                     entry.remove("quota");
                 }
@@ -1108,7 +1112,8 @@ impl<'a> Manager<'a> {
             if share.quota == old {
                 continue;
             }
-            let path = (self.check_folder)(&share.path).map_err(crate::samba::SambaError::invalid)?;
+            let path =
+                (self.check_folder)(&share.path).map_err(crate::samba::SambaError::invalid)?;
             crate::quota::apply(
                 self.samba.runner(),
                 &mountinfo,
