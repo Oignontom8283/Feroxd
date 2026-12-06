@@ -962,7 +962,7 @@ async fn upload_block(
     body: Body,
 ) -> Result<Json<BlockReceived>, ApiError> {
     use http_body_util::BodyExt;
-    use sha2::{Digest, Sha256};
+    use ring::digest::{Context, SHA256};
     use std::io::{Seek, SeekFrom};
     who.require(&state, "files.browse")?;
     let claimed = headers
@@ -1004,7 +1004,7 @@ async fn upload_block(
             }
         });
         file.seek(SeekFrom::Start(n * s.block)).map_err(fail)?;
-        let mut hasher = Sha256::new();
+        let mut hasher = Context::new(&SHA256);
         let mut at = 0u64;
         while let Some(chunk) = rx.blocking_recv() {
             at += chunk.len() as u64;
@@ -1023,7 +1023,7 @@ async fn upload_block(
                 format!("block {n} holds {want} bytes, {at} arrived"),
             ));
         }
-        let seen = crate::uploads::hex(&hasher.finalize());
+        let seen = crate::uploads::hex(hasher.finish().as_ref());
         if seen != claimed {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -1141,7 +1141,7 @@ async fn upload_finish(
 /// fingerprint of the whole is compared with the browser's, and only then does the file take its date and its name.
 fn verify_and_name(state: &Shared, user: &str, name: &str, id: &str, whole: &str) {
     use crate::uploads::{State as Up, Uploads};
-    use sha2::{Digest, Sha256};
+    use ring::digest::{Context, SHA256};
     use std::io::Read;
     let uploads = Uploads::new(&state.state_dir);
     let fail = |why: String, reopen: Option<u64>| {
@@ -1169,7 +1169,7 @@ fn verify_and_name(state: &Shared, user: &str, name: &str, id: &str, whole: &str
     let mut file = std::io::BufReader::with_capacity(256 * 1024, file);
     let mut buffer = vec![0u8; 256 * 1024];
     for n in 0..s.blocks() {
-        let mut hasher = Sha256::new();
+        let mut hasher = Context::new(&SHA256);
         let mut left = s.block_len(n);
         while left > 0 {
             let want = usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
@@ -1186,7 +1186,7 @@ fn verify_and_name(state: &Shared, user: &str, name: &str, id: &str, whole: &str
                 }
             }
         }
-        if crate::uploads::hex(&hasher.finalize()) != s.hashes[n as usize] {
+        if crate::uploads::hex(hasher.finish().as_ref()) != s.hashes[n as usize] {
             return fail(
                 format!(
                     "block {n} is not what arrived (the disk gave it back changed): send it again"
@@ -1388,10 +1388,10 @@ fn block_to(
     length: u64,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
-    use sha2::{Digest, Sha256};
+    use ring::digest::{Context, SHA256};
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(start))?;
-    let mut hasher = Sha256::new();
+    let mut hasher = Context::new(&SHA256);
     let mut buffer = vec![0u8; 256 * 1024];
     let mut left = length;
     while left > 0 {
@@ -1404,7 +1404,7 @@ fn block_to(
         out.write_all(&buffer[..got])?;
         left -= got as u64;
     }
-    out.write_all(&hasher.finalize())
+    out.write_all(hasher.finish().as_ref())
 }
 
 /// Gives up the uploads nobody touched for a day (their hidden files are deleted). Run now and then by the service.
