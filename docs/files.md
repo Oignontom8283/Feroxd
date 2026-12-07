@@ -136,7 +136,8 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
   into blocks (25 MiB by default, `transfer_block_mib` in [configuration.md](configuration.md)): a proxy that limits the size or the duration of a request (Cloudflare: 100 MB) is no
   obstacle. Each block is checked on arrival against its SHA-256 fingerprint; a damaged block is sent again. A
   connection that breaks, or a page that is closed, goes on at the first block missing when you send the same file
-  again to the same place. Once all blocks are in, the NAS checks the whole file against its fingerprint, then gives
+  again to the same place. Once all blocks are in, the NAS reads the file again and checks it against its fingerprint
+  (`verify_uploads = false` skips the reading), then gives
   it its name and the date it had on your computer. Until then the blocks wait in a hidden file beside the
   destination, which is not seen by the shares' other services.
   The **Transfers and operations** window shows what is under way: the total progress, speed and time left, the

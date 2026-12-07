@@ -1136,7 +1136,7 @@ async fn upload_finish(
     .await
 }
 
-/// The last steps of an upload, in the background: every block is read again from the disk and compared with its
+/// The last steps of an upload, in the background: unless `verify_uploads` is off, every block is read again from the disk and compared with its
 /// fingerprint (a block that is not what was received is forgotten, so that the browser sends it again), then the
 /// fingerprint of the whole is compared with the browser's, and only then does the file take its date and its name.
 fn verify_and_name(state: &Shared, user: &str, name: &str, id: &str, whole: &str) {
@@ -1168,7 +1168,10 @@ fn verify_and_name(state: &Shared, user: &str, name: &str, id: &str, whole: &str
     };
     let mut file = std::io::BufReader::with_capacity(256 * 1024, file);
     let mut buffer = vec![0u8; 256 * 1024];
-    for n in 0..s.blocks() {
+    // each block was checked as it arrived: reading them back catches a disk that kept something else
+    let read_back =
+        crate::config::Config::load(&state.config_path).map_or(true, |c| c.verify_uploads);
+    for n in (0..s.blocks()).filter(|_| read_back) {
         let mut hasher = Context::new(&SHA256);
         let mut left = s.block_len(n);
         while left > 0 {

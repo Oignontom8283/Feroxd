@@ -52,6 +52,7 @@ does not start on a file it only half understands.
 | `log_max_megabytes` | `20` | Size limit of the journal. `0` keeps it by age only. |
 | `recycle_days` | `7` | Days things stay in the recycle bins of the shares before they are deleted for good. `0` keeps them until a bin is emptied. See [shares.md](shares.md). |
 | `transfer_block_mib` | `25` | Size in MiB of the blocks the web interface sends and receives files in, from 1 to 64. A proxy that limits a request (Cloudflare: 100 MB) needs blocks under its limit. A change applies to the next transfer. See [files.md](files.md). |
+| `verify_uploads` | `true` | A file sent through the web interface is read again from the disk and checked before it takes its name. `false` is quicker on a small machine; each block is still checked as it arrives. A change applies to the next transfer. |
 | `mdns` | `true` | Answer multicast DNS: the NAS is reached as `NAME.local`, and its shares appear in the Finder and in the file managers of Linux. See [discovery.md](discovery.md). |
 | `wsd` | `true` | Answer WS-Discovery: the NAS appears in the **Network** of Windows Explorer. See [discovery.md](discovery.md). |
 | `state_dir` | `"/var/lib/feroxd"` | Where Feroxd keeps what it must remember (the record of the last update). |
