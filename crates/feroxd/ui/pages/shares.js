@@ -97,15 +97,13 @@ function folderCell(share, prepared) {
   );
 }
 
-/** Opens the window of a share; a new one asks the volumes first (the ones this account cannot see leave only the manual folder). */
+/** Opens the window of a share; the volumes are asked first (an account that cannot see them types the folder). */
 async function openShare(data, share, reload) {
   let volumes = [];
-  if (!share) {
-    try {
-      volumes = (await api.volumes()).filter((v) => v.mounted);
-    } catch {
-      // no right to see the volumes: the folder is typed by hand
-    }
+  try {
+    volumes = (await api.volumes()).filter((v) => v.mounted);
+  } catch {
+    // no right to see the volumes: the folder is typed by hand
   }
   shareDialog(data, share, reload, volumes);
 }
@@ -117,18 +115,34 @@ function shareDialog(data, share, reload, volumes = []) {
   const isNew = !share;
   const name = h("input", { id: "f-name", type: "text", maxlength: "80", autocomplete: "off", required: true, "aria-describedby": "f-name-help" });
   const path = h("input", { id: "f-path", type: "text", list: "f-path-list", autocomplete: "off", required: true, placeholder: "/srv/volumes/data/photos", "aria-describedby": "f-path-help" });
-  // a new share lives in a volume: the folder is VOLUME/NAME/, shown but not asked; the manual mode types it
+  // a share lives in a folder of a volume, of which only the name is asked; the manual mode types the whole path
   const MANUAL = "";
   const volume = h("select", { id: "f-volume" }, [...volumes.map((v) => h("option", { value: v.name }, v.name)), h("option", { value: MANUAL }, t("shares.f.manual"))]);
-  const folder = h("code", { id: "f-folder" });
-  const manual = () => !isNew || volume.value === MANUAL;
+  const home = share && volumes.find((v) => share.path.startsWith(`${v.mount_point}/`) && !share.path.slice(v.mount_point.length + 1).includes("/"));
+  const leaf = home ? share.path.slice(home.mount_point.length + 1) : "";
+  const folder = h("input", { id: "f-folder", type: "text", maxlength: "80", autocomplete: "off", spellcheck: "false" });
+  const prefix = h("code", {});
+  const nfsMoved = h("p", { class: "help", hidden: true }, t("shares.f.folder_nfs"));
+  // the folder takes the name of the share as long as the two were the same and the folder was not typed
+  let linked = !share || leaf === share.name;
+  folder.value = leaf;
+  const manual = () => (isNew ? volume.value === MANUAL : !home);
+  let folderRow = null;
+  let pathRow = null;
   const showFolder = () => {
-    const v = volumes.find((x) => x.name === volume.value);
-    folder.textContent = v ? `${v.mount_point}/${name.value.trim() || "…"}/` : "";
-    folder.hidden = manual();
-    path.hidden = !manual();
+    if (linked) folder.value = name.value.trim();
+    const v = isNew ? volumes.find((x) => x.name === volume.value) : home;
+    prefix.textContent = v ? `${v.mount_point}/` : "";
+    if (folderRow) folderRow.hidden = manual();
+    if (pathRow) pathRow.hidden = !manual();
+    folder.required = !manual();
     path.required = manual();
+    nfsMoved.hidden = isNew || manual() || folder.value.trim() === leaf || !share.services.includes("nfs");
   };
+  folder.addEventListener("input", () => {
+    linked = false;
+    showFolder();
+  });
   const list = h("datalist", { id: "f-path-list" }, suggestions(data.summary).map((m) => h("option", { value: m })));
   // the size: a number and its unit (empty: only the room of the volume limits the share)
   const UNITS = [["MiB", 2 ** 20], ["GiB", 2 ** 30], ["TiB", 2 ** 40]];
@@ -153,7 +167,6 @@ function shareDialog(data, share, reload, volumes = []) {
   }
   volume.addEventListener("change", showFolder);
   name.addEventListener("input", showFolder);
-  showFolder();
   const access = accessTags(data.accounts, share ? share.access : {}, { id: "f-access" });
   const services = SERVICES.map((s) => {
     const box = checkbox(`f-svc-${s.id}`, s.label, share ? share.services.includes(s.id) : s.byDefault);
@@ -232,13 +245,18 @@ function shareDialog(data, share, reload, volumes = []) {
   fitNfs();
   const confirm = cautious ? checkbox("f-confirm", t("shares.f.confirm"), false) : null;
 
+  folderRow = field("f-folder", t("shares.f.folder"), h("span", {}, prefix, " ", folder, nfsMoved));
+  pathRow = field("f-path", t("shares.f.path"), h("span", {}, path, list));
+  showFolder();
+
   const body = h(
     "form",
     { onsubmit: (e) => e.preventDefault() },
     h("h4", { class: "form-h" }, t("shares.f.common")),
     field("f-name", t("shares.f.name"), name, t("shares.f.name_help")),
     isNew && volumes.length ? field("f-volume", t("shares.f.volume"), volume) : null,
-    field("f-path", t("shares.f.path"), h("span", {}, folder, path, list)),
+    folderRow,
+    pathRow,
     field("f-quota", t("shares.f.quota"), h("span", {}, quota, " ", quotaUnit)),
     field("f-description", t("shares.f.description"), description),
     field("f-access", t("shares.f.access"), access.node, t("shares.f.access_help")),
@@ -265,8 +283,9 @@ function shareDialog(data, share, reload, volumes = []) {
         run: async () => {
           const value = {
             name: name.value.trim(),
-            path: manual() ? path.value.trim() : "",
-            volume: manual() ? null : volume.value,
+            path: manual() ? path.value.trim() : isNew ? "" : share.path,
+            volume: isNew && !manual() ? volume.value : null,
+            folder: manual() ? null : folder.value.trim(),
             description: description.value.trim(),
             services: services.filter((s) => s.box.input.checked).map((s) => s.id),
             guest: guest.input.checked,

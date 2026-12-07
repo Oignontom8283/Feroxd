@@ -140,9 +140,20 @@ Names of shares have at most 80 characters: letters, digits, space, `-`, `_` and
 ## A share in a volume
 
 A volume can hold as many shares as you want: you do not need a partition for each. In the web interface, **Add**
-asks for the **name** and the **volume**, and shows the folder it makes, `/srv/volumes/VOLUME/NAME/`. Choose
-**Manual** in the volume list to type any folder yourself. On the command line, `--volume VOLUME` does the same
-instead of the folder argument. The folder is made if it is not there, and left as it is if it is.
+asks for the **name**, the **volume** and the **folder**, `/srv/volumes/VOLUME/FOLDER/`; the folder takes the name of
+the share unless you type another. Choose **Manual** in the volume list to type any folder yourself. On the command
+line, `--volume VOLUME` (and `--folder FOLDER`) does the same instead of the folder argument. The folder is made if it
+is not there, and left as it is if it is.
+
+The name of a share and the name of its folder can be changed one without the other. Changing the **folder** of a
+share in **Edit** renames it on the disk, with its files; it follows the name of the share when the two were the same.
+
+```
+feroxd share set Photos --rename Pictures              # what clients see
+feroxd share set Pictures --folder Pictures            # the folder on the disk
+```
+
+Computers that mount the share over NFS use the path of the folder: after renaming it, change it on them too.
 
 ## The size of a share
 

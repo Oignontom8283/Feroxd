@@ -721,3 +721,30 @@ fn time_machine_loads_the_apple_extensions_on_every_share_and_spares_its_bin() {
             .time_machine
     );
 }
+
+#[test]
+fn the_folder_of_a_share_can_be_renamed_inside_its_volume_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let volumes = dir.path();
+    std::fs::create_dir_all(volumes.join("data/Photos/inner")).unwrap();
+    std::fs::create_dir_all(volumes.join("data/Taken")).unwrap();
+    let share = |name: &str, path: &std::path::Path| {
+        let mut s: ShareDef = toml::from_str("path = \"/x\"").unwrap();
+        s.name = name.into();
+        s.path = path.display().to_string();
+        s
+    };
+    let photos = share("Photos", &volumes.join("data/Photos"));
+    let inner = share("Inner", &volumes.join("data/Photos/inner"));
+    let rename = |list: &[ShareDef], to: &str| rename_folder(volumes, list, "photos", to);
+    let alone = std::slice::from_ref(&photos);
+    assert!(rename(&[photos.clone(), inner], "Pictures").is_err());
+    assert!(rename(alone, "Taken").is_err());
+    assert!(rename(alone, "a/b").is_err());
+    assert!(rename(alone, "..").is_err());
+    assert!(rename(&[share("Photos", &volumes.join("data"))], "other").is_err());
+    assert_eq!(rename(alone, "Photos").unwrap(), None);
+    let (_, new) = rename(alone, "Pictures").unwrap().unwrap();
+    assert_eq!(new, volumes.join("data/Pictures"));
+    assert!(new.join("inner").is_dir() && !volumes.join("data/Photos").exists());
+}

@@ -305,6 +305,58 @@ pub fn volume_folder(volumes_dir: &Path, volume: &str, name: &str) -> Result<Str
         .ok_or_else(|| "the folder name is not valid text".to_owned())
 }
 
+/// Gives another name to the folder of the share `name`, where it is: the files stay, and so does its size limit.
+/// Only for a folder inside a volume, that no other share uses. Gives the old and the new path, or None when the folder
+/// already has this name.
+///
+/// # Errors
+/// The folder cannot take this name, or cannot be renamed.
+pub fn rename_folder(
+    volumes_dir: &Path,
+    shares: &[ShareDef],
+    name: &str,
+    folder: &str,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    let Some(share) = shares.iter().find(|s| s.name.eq_ignore_ascii_case(name)) else {
+        return Err(format!("there is no share named {name:?}"));
+    };
+    let old = PathBuf::from(&share.path);
+    if old.file_name().is_some_and(|n| n == folder) {
+        return Ok(None);
+    }
+    check_name(folder)?;
+    if folder.starts_with('.') {
+        return Err(format!(
+            "{folder:?} cannot start with a dot: it is the name of a folder"
+        ));
+    }
+    // inside a volume: never the volume itself, nor a folder of the system
+    let inside = old
+        .strip_prefix(volumes_dir)
+        .is_ok_and(|rest| rest.components().count() >= 2);
+    if !inside {
+        return Err(format!(
+            "only a folder inside a volume can be renamed here, not {}",
+            old.display()
+        ));
+    }
+    if let Some(other) = shares
+        .iter()
+        .find(|s| !s.name.eq_ignore_ascii_case(name) && Path::new(&s.path).starts_with(&old))
+    {
+        return Err(format!(
+            "the share {:?} uses this folder too: it cannot be renamed",
+            other.name
+        ));
+    }
+    let new = old.with_file_name(folder);
+    if new.symlink_metadata().is_ok() {
+        return Err(format!("there is already something named {folder:?} there"));
+    }
+    std::fs::rename(&old, &new).map_err(|e| format!("cannot rename {}: {e}", old.display()))?;
+    Ok(Some((old, new)))
+}
+
 /// Checks a name in the access list: a user, `@group` or `*`.
 fn check_who(who: &str) -> Result<(), String> {
     let name = who.strip_prefix('@').unwrap_or(who);

@@ -2916,6 +2916,10 @@ struct ShareBody {
     /// The volume that holds the folder of the share, made if it is not there yet.
     #[serde(default)]
     volume: Option<String>,
+    /// The name of the folder: in `volume` for a new share (its own name without it); for a share that exists, its
+    /// folder is renamed to it.
+    #[serde(default)]
+    folder: Option<String>,
     #[serde(default)]
     description: String,
     #[serde(default = "smb_only")]
@@ -3047,9 +3051,11 @@ async fn share_add(
     who.require(&state, "shares.manage")?;
     blocking(move || {
         let volume = body.volume.clone().filter(|v| !v.is_empty());
+        let folder = body.folder.clone().filter(|v| !v.is_empty());
         let (mut def, confirmed) = body.into_def();
         if let Some(volume) = volume {
-            def.path = crate::shares::volume_folder(&state.volumes_dir, &volume, &def.name)
+            let folder = folder.as_deref().unwrap_or(&def.name);
+            def.path = crate::shares::volume_folder(&state.volumes_dir, &volume, folder)
                 .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
         }
         checked_folder(&state, &mut def)?;
@@ -3244,7 +3250,6 @@ async fn share_prepare(
     .await
 }
 
-/// Replaces a share with what the interface sends (it may be renamed).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EnabledBody {
@@ -3281,6 +3286,7 @@ async fn share_enabled(
     .await
 }
 
+/// Replaces a share with what the interface sends (it may be renamed, and its folder too).
 async fn share_update(
     State(state): State<Shared>,
     who: Authed,
@@ -3289,38 +3295,54 @@ async fn share_update(
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "shares.manage")?;
     blocking(move || {
+        let folder = body.folder.clone().filter(|v| !v.is_empty());
         let (mut def, confirmed) = body.into_def();
-        let moved = state
+        let all = state
             .shares
             .all()
-            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(&name))
-            .is_none_or(|s| s.path != def.path);
-        if moved {
-            checked_folder(&state, &mut def)?;
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let current = all.iter().find(|s| s.name.eq_ignore_ascii_case(&name));
+        let mut renamed = None;
+        if let (Some(folder), Some(current)) = (&folder, current) {
+            renamed = crate::shares::rename_folder(&state.volumes_dir, &all, &name, folder)
+                .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+            def.path = renamed.as_ref().map_or_else(
+                || current.path.clone(),
+                |(_, new)| new.display().to_string(),
+            );
         }
+        let moved = current.is_none_or(|s| s.path != def.path);
         let what = format!("share {name:?} changed by {}", who.user);
-        change_shares(&state, &what, confirmed, move |list| {
-            let Some(at) = list.iter().position(|s| s.name.eq_ignore_ascii_case(&name)) else {
-                return Err(SambaError::new(
-                    SambaErrorKind::NotFound,
-                    format!("there is no share named {name:?} in the shares of Feroxd"),
-                ));
-            };
-            if list
-                .iter()
-                .enumerate()
-                .any(|(i, s)| i != at && s.name.eq_ignore_ascii_case(&def.name))
-            {
-                return Err(SambaError::new(
-                    SambaErrorKind::Conflict,
-                    format!("a share named {:?} already exists", def.name),
-                ));
+        let outcome = (|| {
+            if moved {
+                checked_folder(&state, &mut def)?;
             }
-            list[at] = def;
-            Ok(())
-        })
+            change_shares(&state, &what, confirmed, |list| {
+                let Some(at) = list.iter().position(|s| s.name.eq_ignore_ascii_case(&name)) else {
+                    return Err(SambaError::new(
+                        SambaErrorKind::NotFound,
+                        format!("there is no share named {name:?} in the shares of Feroxd"),
+                    ));
+                };
+                if list
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| i != at && s.name.eq_ignore_ascii_case(&def.name))
+                {
+                    return Err(SambaError::new(
+                        SambaErrorKind::Conflict,
+                        format!("a share named {:?} already exists", def.name),
+                    ));
+                }
+                list[at] = def.clone();
+                Ok(())
+            })
+        })();
+        // the folder keeps its name when the change is refused
+        if let (Err(_), Some((old, new))) = (&outcome, &renamed) {
+            let _ = std::fs::rename(new, old);
+        }
+        outcome
     })
     .await
 }

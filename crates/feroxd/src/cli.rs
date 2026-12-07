@@ -515,6 +515,9 @@ pub enum ShareAction {
         /// Share the folder NAME of this volume (/srv/volumes/VOLUME/NAME, made if needed)
         #[arg(long, conflicts_with = "path")]
         volume: Option<String>,
+        /// With --volume: the name of the folder, when it is not the name of the share
+        #[arg(long, requires = "volume")]
+        folder: Option<String>,
         /// A description
         #[arg(long)]
         description: Option<String>,
@@ -553,9 +556,15 @@ pub enum ShareAction {
     Set {
         /// The name of the share
         name: String,
+        /// Another name for the share
+        #[arg(long, value_name = "NAME")]
+        rename: Option<String>,
         /// Another folder
         #[arg(long)]
         path: Option<String>,
+        /// Give the folder of the share another name (a folder inside a volume; the files stay)
+        #[arg(long, value_name = "NAME", conflicts_with = "path")]
+        folder: Option<String>,
         /// The description (empty to remove it)
         #[arg(long)]
         description: Option<String>,
@@ -733,6 +742,7 @@ pub fn main() -> ExitCode {
                 name,
                 path,
                 volume,
+                folder,
                 description,
                 allow,
                 services,
@@ -764,7 +774,7 @@ pub fn main() -> ExitCode {
                     path.as_deref()
                         .or(volume.as_deref().map(|_| ""))
                         .unwrap_or(""),
-                    volume.as_deref(),
+                    volume.as_deref().map(|v| (v, folder.as_deref())),
                     description.as_deref(),
                     allow,
                     services,
@@ -775,7 +785,9 @@ pub fn main() -> ExitCode {
             }
             ShareAction::Set {
                 name,
+                rename,
                 path,
+                folder,
                 description,
                 allow,
                 deny,
@@ -803,6 +815,8 @@ pub fn main() -> ExitCode {
                     Err(e) => return report_error(&cli, &e),
                 };
                 let change = ShareEdit {
+                    rename: rename.clone(),
+                    folder: folder.clone(),
                     path: path.clone(),
                     description: description.clone(),
                     allow: allow.clone(),
@@ -1741,7 +1755,7 @@ fn share_add(
     cli: &Cli,
     name: &str,
     path: &str,
-    volume: Option<&str>,
+    volume: Option<(&str, Option<&str>)>,
     description: Option<&str>,
     allow: &[String],
     services: &[String],
@@ -1767,11 +1781,11 @@ fn share_add(
         Err(code) => return code,
     };
     let path = match volume {
-        Some(volume) => {
+        Some((volume, folder)) => {
             match crate::shares::volume_folder(
                 std::path::Path::new(crate::storage::VOLUMES_DIR),
                 volume,
-                name.trim(),
+                folder.unwrap_or(name).trim(),
             ) {
                 Ok(folder) => folder,
                 Err(e) => return report_error(cli, &e),
@@ -1823,6 +1837,8 @@ fn share_add(
 /// What `feroxd share set` changes; what is empty or `None` stays.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShareEdit {
+    rename: Option<String>,
+    folder: Option<String>,
     path: Option<String>,
     description: Option<String>,
     allow: Vec<String>,
@@ -2675,11 +2691,36 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
     };
     let change = change.clone();
     let wanted = name.to_owned();
-    change_shares(
+    // the folder is renamed first (the services are given its new place), and gets its name back if that fails
+    let mut renamed = None;
+    let mut path = path;
+    if let Some(folder) = &change.folder {
+        let list = match share_file(cli).all() {
+            Ok(l) => l,
+            Err(e) => return report_error(cli, &e),
+        };
+        let volumes = std::path::Path::new(crate::storage::VOLUMES_DIR);
+        renamed = match crate::shares::rename_folder(volumes, &list, name, folder) {
+            Ok(r) => r,
+            Err(e) => return report_error(cli, &e),
+        };
+        path = renamed.as_ref().map(|(_, new)| new.display().to_string());
+    }
+    let code = change_shares(
         cli,
         &format!("share {name} changed"),
         confirm,
         move |list| {
+            if let Some(new) = &change.rename
+                && list.iter().any(|s| {
+                    s.name.eq_ignore_ascii_case(new) && !s.name.eq_ignore_ascii_case(&wanted)
+                })
+            {
+                return Err(crate::samba::SambaError::new(
+                    crate::samba::ErrorKind::Conflict,
+                    format!("a share named {new:?} already exists"),
+                ));
+            }
             let Some(share) = list
                 .iter_mut()
                 .find(|s| s.name.eq_ignore_ascii_case(&wanted))
@@ -2689,6 +2730,9 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
                     format!("there is no share named {wanted:?} in the shares of Feroxd"),
                 ));
             };
+            if let Some(new) = change.rename {
+                share.name = new.trim().to_owned();
+            }
             if let Some(p) = path {
                 share.path = p;
             }
@@ -2736,7 +2780,16 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
             }
             Ok(())
         },
-    )
+    );
+    if let Some((old, new)) = renamed {
+        let taken = share_file(cli)
+            .all()
+            .is_ok_and(|list| list.iter().any(|s| std::path::Path::new(&s.path) == new));
+        if !taken {
+            let _ = std::fs::rename(new, old);
+        }
+    }
+    code
 }
 
 // ---------------------------------------------------------------------------------------- configuration
@@ -3107,6 +3160,7 @@ mod tests {
                     name: "Photos".to_owned(),
                     path: Some("/srv/photos".to_owned()),
                     volume: None,
+                    folder: None,
                     description: Some("Family".to_owned()),
                     allow: vec!["maman=rw".to_owned(), "@family=r".to_owned()],
                     services: vec![],
