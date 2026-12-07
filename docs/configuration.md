@@ -41,7 +41,7 @@ does not start on a file it only half understands.
 | `http` | `serve` | What `bind` does once HTTPS is served: `serve`, `redirect` (to HTTPS) or `off`. |
 | `trusted_proxies` | `[]` | Reverse proxies (addresses) whose `X-Forwarded-For` gives the address of the client. |
 | `session` | `hours` | How long a login lasts: `hours` (see below), `never` (until the person logs out), or `browser` (until the browser is closed). |
-| `session_hours` | `8760` | With `session = "hours"`: how long a login stays valid, from 1 to 87600 (a year by default). |
+| `session_hours` | `8760` | With `session = "hours"`: how long a login stays valid after its last use, from 1 to 87600 (a year by default). |
 | `password_min_length` | `5` | The fewest characters in a password, from 1 to 65535. Applies to every password Feroxd sets. |
 | `password_max_length` | `128` | The most characters in a password, up to 65535. Not less than `password_min_length`. |
 | `password_level` | `weak` | How strong a new password must be: `weak` (its length only), `medium` (8 characters, a letter and a digit) or `high` (12 characters, a lower case letter, an upper case letter, a digit and a symbol). See [users.md](users.md). |

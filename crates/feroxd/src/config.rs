@@ -99,7 +99,7 @@ pub enum HttpMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum SessionMode {
-    /// `session_hours` hours after the login.
+    /// `session_hours` hours after the last use.
     #[default]
     Hours,
     /// Never: the login stays until the person logs out (or their password changes).

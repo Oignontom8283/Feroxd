@@ -467,6 +467,34 @@ impl Sessions {
             .map(|s| s.user.clone())
     }
 
+    /// Pushes back the end of a session that is used: it lasts its whole time again, counted from now. True when it did,
+    /// and the browser has to be given its cookie again. Not for every request: a tenth of the time (an hour at most)
+    /// has to have passed, so that the file is not written all the time.
+    pub fn renew(&self, token: &str) -> bool {
+        self.renew_at(token, unix_now())
+    }
+
+    pub(crate) fn renew_at(&self, token: &str, now: u64) -> bool {
+        let Some(ttl) = self.ttl.map(|t| t.as_secs()) else {
+            return false;
+        };
+        let end = now.saturating_add(ttl);
+        let step = (ttl / 10).min(3600);
+        let mut map = self.lock();
+        let Some(session) = map.get_mut(&fingerprint(token)) else {
+            return false;
+        };
+        if !session
+            .expires
+            .is_some_and(|e| e > now && end.saturating_sub(e) > step)
+        {
+            return false;
+        }
+        session.expires = Some(end);
+        self.save(&map);
+        true
+    }
+
     /// Ends every session of a user (after their password changed, for example).
     pub fn revoke_user(&self, user: &str) {
         let mut map = self.lock();
@@ -725,6 +753,29 @@ mod tests {
         assert!(sessions.user_at(&token, t0 + 3599).is_some());
         assert!(sessions.user_at(&token, t0 + 3601).is_none());
         assert!(sessions.user_at("forged", t0).is_none());
+    }
+
+    #[test]
+    fn a_session_that_is_used_lasts_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sessions");
+        let sessions = Sessions::new(Duration::from_secs(1000)).with_store(file.clone());
+        let t0 = unix_now();
+        let token = sessions.create_at("admin", t0).unwrap();
+        assert!(!sessions.renew_at(&token, t0 + 50), "too soon to bother");
+        assert!(sessions.renew_at(&token, t0 + 900));
+        assert!(sessions.user_at(&token, t0 + 1800).is_some());
+        assert!(sessions.user_at(&token, t0 + 1901).is_none());
+        assert!(
+            !sessions.renew_at(&token, t0 + 5000),
+            "an ended one stays ended"
+        );
+        assert!(!sessions.renew_at("forged", t0));
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(
+            text.contains(&(t0 + 1900).to_string()),
+            "the new end is kept"
+        );
     }
 
     #[test]

@@ -567,6 +567,10 @@ pub fn router(state: Shared) -> Router {
         .merge(recovery::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            keep_session,
+        ))
         .layer(axum::middleware::from_fn(same_site_only))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -1038,16 +1042,39 @@ async fn login(
     state
         .journal
         .info("login", &format!("{username} logged in"));
-    let lifetime = state
-        .sessions
-        .cookie_max_age()
-        .map_or_else(String::new, |s| format!("; Max-Age={s}"));
-    let cookie = format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{lifetime}");
+    let cookie = session_cookie(&state.sessions, &token);
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     Ok(response)
+}
+
+/// The cookie that holds a session in the browser.
+fn session_cookie(sessions: &auth::Sessions, token: &str) -> String {
+    let lifetime = sessions
+        .cookie_max_age()
+        .map_or_else(String::new, |s| format!("; Max-Age={s}"));
+    format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{lifetime}")
+}
+
+/// A session that is used does not end: each request pushes its end back, and the browser's cookie with it.
+async fn keep_session(
+    State(state): State<Shared>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let token = cookie_value(request.headers(), SESSION_COOKIE);
+    let renewed = token.filter(|t| state.sessions.renew(t));
+    let mut response = next.run(request).await;
+    // not over what the request itself says of the cookie (logging out)
+    if let Some(token) = renewed
+        && !response.headers().contains_key(header::SET_COOKIE)
+        && let Ok(value) = HeaderValue::from_str(&session_cookie(&state.sessions, &token))
+    {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
 }
 
 async fn logout(State(state): State<Shared>, who: Authed) -> Response {
