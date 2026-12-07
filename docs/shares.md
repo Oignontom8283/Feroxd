@@ -16,6 +16,7 @@ guest = false               # true: no password needed (Samba)
 smb_encrypt = true          # SMB traffic encrypted (the default)
 webdav_port = 8443          # WebDAV: this share alone on its own port (webdav.md)
 recycle = true              # what is deleted goes to the recycle bin (the default)
+time_machine = false        # true: Macs may back up into it with Time Machine (SMB)
 
 [share.Photos.access]       # r = read only, rw = read and write
 anna = "rw"
@@ -162,6 +163,27 @@ system allows it. The command that says whether a volume has it is `findmnt -no 
 To give it to a volume made some other way: unmount it, `tune2fs -O project,quota -Q prjquota DEVICE`, add `prjquota`
 to its options in `/etc/fstab`, and mount it. `root` is never limited by a quota, as everywhere on Linux. A folder
 moved from another share keeps its old number until the size of its new share is set.
+
+## Time Machine
+
+A share served by SMB can receive the backups of Macs (Time Machine):
+
+```
+feroxd share add Backups --volume data --quota 1T --allow anna=rw --time-machine
+feroxd share set Backups --time-machine           # or --no-time-machine
+```
+
+In the interface it is the **Time Machine** box of the SMB part. The Macs of the network then offer the share in
+**System Settings > General > Time Machine** (the NAS announces it, see [discovery.md](discovery.md)); otherwise, connect
+to `smb://NAME.local/Backups` in the Finder first, then choose it.
+
+- The **maximum size** of the share is also the most Time Machine may use: it deletes its oldest backups to stay under
+  it. Without one, it fills the volume.
+- Several Macs can share one share: each has its own backup inside. Give each person their own share to keep their
+  backups apart.
+- A Time Machine share has no recycle bin through SMB: Time Machine deletes old parts of its backups all the time.
+- The Apple extensions of Samba (`vfs_fruit`, package `samba-vfs-modules`) are then loaded on every SMB share, as macOS
+  expects; Windows and Linux are not affected.
 
 ## Disabling a share
 
