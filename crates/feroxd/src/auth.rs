@@ -284,6 +284,8 @@ struct Session {
     /// When it ends (seconds since 1970); none: never.
     expires: Option<u64>,
     created: u64,
+    /// The settings changed since the browser got its cookie (not written in the file).
+    resend: bool,
 }
 
 /// Seconds since 1970.
@@ -306,84 +308,131 @@ fn fingerprint(token: &str) -> String {
 /// Logged-in browsers. They are kept in a private file when there is one (`with_store`), so that a restart of the
 /// service does not log anybody out: a session of a year or without end means little otherwise.
 pub struct Sessions {
-    /// How long a session lasts (none: never).
-    ttl: Option<Duration>,
+    rules: Mutex<SessionRules>,
     /// Where the sessions are kept (none: in memory only).
     store: Option<std::path::PathBuf>,
-    /// The cookie is forgotten by the browser when it is closed.
-    browser_only: bool,
     map: Mutex<HashMap<String, Session>>,
 }
 
-impl Sessions {
-    /// Sessions that last `ttl`, in memory only.
-    #[must_use]
-    pub fn new(ttl: Duration) -> Self {
+/// How long the sessions last, as the settings say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionRules {
+    /// How long a session lasts (none: never).
+    ttl: Option<Duration>,
+    /// The cookie is forgotten by the browser when it is closed, and nothing is kept in the file.
+    browser_only: bool,
+}
+
+impl SessionRules {
+    fn of(mode: crate::config::SessionMode, hours: u32) -> Self {
+        use crate::config::SessionMode;
+        let hours = match mode {
+            SessionMode::Hours => Some(u64::from(hours)),
+            SessionMode::Never => None,
+            // the browser forgets the cookie, and a day without use is the most a session lives
+            SessionMode::Browser => Some(24),
+        };
         Self {
-            ttl: Some(ttl),
+            ttl: hours.map(|h| Duration::from_secs(h * 3600)),
+            browser_only: mode == SessionMode::Browser,
+        }
+    }
+}
+
+impl Sessions {
+    fn ruled(rules: SessionRules) -> Self {
+        Self {
+            rules: Mutex::new(rules),
             store: None,
-            browser_only: false,
             map: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Sessions that never end by themselves.
+    /// Sessions that last `ttl`, in memory only.
     #[must_use]
-    pub fn unlimited() -> Self {
-        Self {
-            ttl: None,
-            store: None,
+    pub fn new(ttl: Duration) -> Self {
+        Self::ruled(SessionRules {
+            ttl: Some(ttl),
             browser_only: false,
-            map: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Sessions that last as the settings `session` and `session_hours` say.
+    #[must_use]
+    pub fn from_settings(mode: crate::config::SessionMode, hours: u32) -> Self {
+        Self::ruled(SessionRules::of(mode, hours))
+    }
+
+    /// The settings changed: the open sessions follow them from now, and each browser is given its cookie again.
+    pub fn configure(&self, mode: crate::config::SessionMode, hours: u32) {
+        let wanted = SessionRules::of(mode, hours);
+        let mut map = self.lock();
+        {
+            let mut rules = self
+                .rules
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *rules == wanted {
+                return;
+            }
+            *rules = wanted;
         }
+        let now = unix_now();
+        map.retain(|_, s| s.expires.is_none_or(|e| e > now));
+        for s in map.values_mut() {
+            s.expires = wanted.ttl.map(|t| now.saturating_add(t.as_secs()));
+            s.resend = true;
+        }
+        self.save(&map);
+    }
+
+    fn rules(&self) -> SessionRules {
+        *self
+            .rules
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Keeps the sessions in `file`, and takes back those it holds that are still alive.
     #[must_use]
-    pub fn with_store(self, file: std::path::PathBuf) -> Self {
+    pub fn with_store(mut self, file: std::path::PathBuf) -> Self {
         let mut map = HashMap::new();
         let now = unix_now();
-        if let Ok(text) = std::fs::read_to_string(&file) {
-            for line in text.lines() {
-                let mut f = line.split('\t');
-                let (Some(hash), Some(user), Some(expires), Some(created)) =
-                    (f.next(), f.next(), f.next(), f.next())
-                else {
-                    continue;
-                };
-                let expires = if expires == "-" {
-                    None
-                } else {
-                    match expires.parse::<u64>() {
-                        Ok(e) => Some(e),
-                        Err(_) => continue,
-                    }
-                };
-                if expires.is_some_and(|e| e <= now) {
-                    continue;
+        let kept = if self.rules().browser_only {
+            None
+        } else {
+            std::fs::read_to_string(&file).ok()
+        };
+        for line in kept.iter().flat_map(|text| text.lines()) {
+            let mut f = line.split('\t');
+            let (Some(hash), Some(user), Some(expires), Some(created)) =
+                (f.next(), f.next(), f.next(), f.next())
+            else {
+                continue;
+            };
+            let expires = if expires == "-" {
+                None
+            } else {
+                match expires.parse::<u64>() {
+                    Ok(e) => Some(e),
+                    Err(_) => continue,
                 }
-                map.insert(
-                    hash.to_owned(),
-                    Session {
-                        user: user.to_owned(),
-                        expires,
-                        created: created.parse().unwrap_or(0),
-                    },
-                );
+            };
+            if expires.is_some_and(|e| e <= now) {
+                continue;
             }
+            map.insert(
+                hash.to_owned(),
+                Session {
+                    user: user.to_owned(),
+                    expires,
+                    created: created.parse().unwrap_or(0),
+                    resend: false,
+                },
+            );
         }
-        Self {
-            ttl: self.ttl,
-            store: Some(file),
-            browser_only: self.browser_only,
-            map: Mutex::new(map),
-        }
-    }
-
-    /// The cookie of a session lives until the browser is closed (and the sessions are not kept in a file).
-    #[must_use]
-    pub fn until_browser_closes(mut self) -> Self {
-        self.browser_only = true;
+        self.store = Some(file);
+        self.map = Mutex::new(map);
         self
     }
 
@@ -392,10 +441,11 @@ impl Sessions {
     #[must_use]
     pub fn cookie_max_age(&self) -> Option<u64> {
         const LIMIT: u64 = 400 * 24 * 3600;
-        if self.browser_only {
+        let rules = self.rules();
+        if rules.browser_only {
             None
         } else {
-            Some(self.ttl.map_or(LIMIT, |t| t.as_secs().min(LIMIT)))
+            Some(rules.ttl.map_or(LIMIT, |t| t.as_secs().min(LIMIT)))
         }
     }
 
@@ -412,7 +462,8 @@ impl Sessions {
             return;
         };
         let mut text = String::new();
-        for (hash, s) in map {
+        let kept = !self.rules().browser_only;
+        for (hash, s) in map.iter().filter(|_| kept) {
             let end = s.expires.map_or_else(|| "-".to_owned(), |e| e.to_string());
             text.push_str(&format!("{hash}\t{}\t{end}\t{}\n", s.user, s.created));
         }
@@ -446,8 +497,9 @@ impl Sessions {
             fingerprint(&token),
             Session {
                 user: user.to_owned(),
-                expires: self.ttl.map(|t| now.saturating_add(t.as_secs())),
+                expires: self.rules().ttl.map(|t| now.saturating_add(t.as_secs())),
                 created: now,
+                resend: false,
             },
         );
         self.save(&map);
@@ -475,18 +527,25 @@ impl Sessions {
     }
 
     pub(crate) fn renew_at(&self, token: &str, now: u64) -> bool {
-        let Some(ttl) = self.ttl.map(|t| t.as_secs()) else {
-            return false;
-        };
-        let end = now.saturating_add(ttl);
-        let step = (ttl / 10).min(3600);
+        let ttl = self.rules().ttl.map(|t| t.as_secs());
         let mut map = self.lock();
         let Some(session) = map.get_mut(&fingerprint(token)) else {
             return false;
         };
+        if session.expires.is_some_and(|e| e <= now) {
+            return false;
+        }
+        if std::mem::take(&mut session.resend) {
+            return true;
+        }
+        let Some(ttl) = ttl else {
+            return false;
+        };
+        let end = now.saturating_add(ttl);
+        let step = (ttl / 10).min(3600);
         if !session
             .expires
-            .is_some_and(|e| e > now && end.saturating_sub(e) > step)
+            .is_some_and(|e| end.saturating_sub(e) > step)
         {
             return false;
         }
@@ -779,6 +838,29 @@ mod tests {
     }
 
     #[test]
+    fn open_sessions_follow_a_change_of_the_settings() {
+        use crate::config::SessionMode;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sessions");
+        let sessions = Sessions::from_settings(SessionMode::Hours, 1).with_store(file.clone());
+        let now = unix_now();
+        let token = sessions.create_at("admin", now).unwrap();
+        sessions.configure(SessionMode::Hours, 48);
+        assert!(sessions.user_at(&token, now + 47 * 3600).is_some());
+        assert!(
+            sessions.renew_at(&token, now + 5),
+            "the cookie is sent again"
+        );
+        assert!(!sessions.renew_at(&token, now + 6), "once");
+        sessions.configure(SessionMode::Never, 48);
+        assert!(sessions.user_at(&token, u64::MAX - 1).is_some());
+        sessions.configure(SessionMode::Browser, 48);
+        assert_eq!(sessions.cookie_max_age(), None);
+        assert!(sessions.user_at(&token, now + 5).is_some());
+        assert!(std::fs::read_to_string(file).unwrap().is_empty());
+    }
+
+    #[test]
     fn revoking_ends_a_session_and_the_table_is_bounded() {
         let sessions = Sessions::new(Duration::from_secs(3600));
         let t0 = 1_000_000;
@@ -816,7 +898,8 @@ mod tests {
         let file = dir.path().join("sessions");
         let first = Sessions::new(Duration::from_secs(3600)).with_store(file.clone());
         let token = first.create("anna").unwrap();
-        let forever = Sessions::unlimited().with_store(dir.path().join("forever"));
+        let forever = Sessions::from_settings(crate::config::SessionMode::Never, 0)
+            .with_store(dir.path().join("forever"));
         let kept = forever.create("bob").unwrap();
         let written = std::fs::read_to_string(&file).unwrap();
         assert!(
@@ -826,7 +909,8 @@ mod tests {
         // a new process reads them back
         let second = Sessions::new(Duration::from_secs(3600)).with_store(file.clone());
         assert_eq!(second.user_of(&token).as_deref(), Some("anna"));
-        let again = Sessions::unlimited().with_store(dir.path().join("forever"));
+        let again = Sessions::from_settings(crate::config::SessionMode::Never, 0)
+            .with_store(dir.path().join("forever"));
         assert_eq!(again.user_of(&kept).as_deref(), Some("bob"));
         assert!(
             again.user_at(&kept, u64::MAX - 1).is_some(),

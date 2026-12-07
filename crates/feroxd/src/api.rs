@@ -132,6 +132,8 @@ impl AppState {
                     ));
                 }
                 self.reload_credentials(&config, &mut said);
+                self.sessions
+                    .configure(config.session, config.session_hours);
             }
             Err(e) => said.push(format!(
                 "{}: {e} (the settings in force are kept)",

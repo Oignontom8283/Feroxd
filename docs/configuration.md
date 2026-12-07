@@ -20,7 +20,7 @@ The disks are the ones of the system: Feroxd shows and changes them where they a
 
 Feroxd reads these files when it starts and keeps them in memory. After editing one, run `feroxd reload` (or
 `systemctl reload feroxd`, or restart the service): the running service reads them again, checks them, and keeps what
-was in force if a file is not acceptable. The login, the users, the shares and the length of passwords change at once;
+was in force if a file is not acceptable. The login and how long it lasts, the users, the shares and the length of passwords change at once;
 the address, the folders, the limits of logins and `web` take a restart. `feroxd config check` reads the file and
 tells whether it is acceptable. A setting that Feroxd does not know, or a value it cannot use, is an error: Feroxd
 does not start on a file it only half understands.

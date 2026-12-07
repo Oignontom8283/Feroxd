@@ -693,8 +693,8 @@ pub fn store_hashed_password(path: &Path, hash: &str) -> Result<(), ConfigError>
 pub const EDITABLE: &[(&str, bool)] = &[
     ("bind", false),
     ("web", false),
-    ("session", false),
-    ("session_hours", false),
+    ("session", true),
+    ("session_hours", true),
     ("password_min_length", true),
     ("password_max_length", true),
     ("password_level", true),

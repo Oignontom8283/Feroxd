@@ -123,19 +123,8 @@ pub fn run(config_path: &Path) -> ExitCode {
     let mut state = state;
     if let Some(inner) = Arc::get_mut(&mut state) {
         inner.updates = config.updates.clone();
-        inner.sessions = match config.session {
-            crate::config::SessionMode::Hours => crate::auth::Sessions::new(Duration::from_secs(
-                u64::from(config.session_hours) * 3600,
-            ))
-            .with_store(config.state_dir.join("sessions")),
-            crate::config::SessionMode::Never => {
-                crate::auth::Sessions::unlimited().with_store(config.state_dir.join("sessions"))
-            }
-            // nothing is remembered: the browser forgets the cookie, and a day is the most a session lives
-            crate::config::SessionMode::Browser => {
-                crate::auth::Sessions::new(Duration::from_secs(24 * 3600)).until_browser_closes()
-            }
-        };
+        inner.sessions = crate::auth::Sessions::from_settings(config.session, config.session_hours)
+            .with_store(config.state_dir.join("sessions"));
         inner.state_dir = config.state_dir.clone();
         inner.set_policy(config.password_policy());
         inner.set_require_totp(config.require_totp);
