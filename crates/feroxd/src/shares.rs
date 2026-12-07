@@ -590,7 +590,10 @@ pub fn samba_section_in(share: &ShareDef, prepared: bool, recycle: bool, apple: 
     if apple && share.time_machine {
         add("fruit:time machine", "yes".to_owned());
         if let Some(most) = share.quota {
-            add("fruit:time machine max size", crate::quota::format_size(most));
+            add(
+                "fruit:time machine max size",
+                crate::quota::format_size(most),
+            );
         }
     }
     if bin {
@@ -971,7 +974,9 @@ impl ShareFile {
                     .entry("nfs_clients")
                     .or_insert_with(|| Item::Table(Table::new()))
                     .as_table_mut()
-                    .ok_or_else(|| format!("share {:?}: `nfs_clients` is not a table", share.name))?;
+                    .ok_or_else(|| {
+                        format!("share {:?}: `nfs_clients` is not a table", share.name)
+                    })?;
                 let gone: Vec<String> = clients
                     .iter()
                     .map(|(k, _)| k.to_owned())
@@ -1161,9 +1166,10 @@ impl<'a> Manager<'a> {
                     kept.path = path;
                     checked.push(kept);
                 }
-                Err(why) => outcome
-                    .warnings
-                    .push(format!("share {:?} is not served by NFS: {why}", share.name)),
+                Err(why) => outcome.warnings.push(format!(
+                    "share {:?} is not served by NFS: {why}",
+                    share.name
+                )),
             }
         }
         match crate::nfs::sync(self.samba.runner(), &checked) {

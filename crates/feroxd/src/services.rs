@@ -260,9 +260,8 @@ pub fn act(
         args.extend(&units);
         run("systemctl", &args, SHORT)
     };
-    let _turn = needs_apt.then(|| {
-        apt_turn(&|| log("another package operation is running: waiting for it to end"))
-    });
+    let _turn = needs_apt
+        .then(|| apt_turn(&|| log("another package operation is running: waiting for it to end")));
     // the caches of apt are rebuilt from the lists: a half written one is removed and the command tried again once
     let apt = |args: &[&str]| -> Result<(), String> {
         run("apt-get", args, LONG).or_else(|e| {
@@ -302,7 +301,8 @@ mod tests {
     use feroxd_sys::exec::fake::FakeRunner;
 
     #[test]
-    fn a_tool_without_units_is_installed_without_calling_systemctl_and_only_one_package_operation_runs() {
+    fn a_tool_without_units_is_installed_without_calling_systemctl_and_only_one_package_operation_runs()
+     {
         let runner = FakeRunner::new()
             .on("apt-get --version", 0, "apt 2.6\n", "")
             .on("apt-get", 0, "", "");
@@ -320,7 +320,9 @@ mod tests {
             let _first = take_turn(&lock, &|| {});
             std::thread::scope(|scope| {
                 let waiting = scope.spawn(|| {
-                    let _second = take_turn(&lock, &|| told.store(true, std::sync::atomic::Ordering::SeqCst));
+                    let _second = take_turn(&lock, &|| {
+                        told.store(true, std::sync::atomic::Ordering::SeqCst)
+                    });
                 });
                 while !told.load(std::sync::atomic::Ordering::SeqCst) {
                     std::thread::yield_now();

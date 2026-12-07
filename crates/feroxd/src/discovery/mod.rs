@@ -243,7 +243,11 @@ fn time_machine_txt(shares: &[crate::shares::ShareDef]) -> Option<Vec<String>> {
     if disks.is_empty() {
         return None;
     }
-    Some(std::iter::once("sys=waMa=0,adVF=0x100".to_owned()).chain(disks).collect())
+    Some(
+        std::iter::once("sys=waMa=0,adVF=0x100".to_owned())
+            .chain(disks)
+            .collect(),
+    )
 }
 
 /// The addresses of `ip -o -4 addr show`, without the loopback ones.
@@ -406,8 +410,7 @@ mod tests {
         let mut list = Vec::new();
         assert_eq!(time_machine_txt(&list), None);
         let def = |name: &str, tm: bool| {
-            let mut d: crate::shares::ShareDef =
-                toml::from_str("path = \"/srv/x\"\n").unwrap();
+            let mut d: crate::shares::ShareDef = toml::from_str("path = \"/srv/x\"\n").unwrap();
             d.name = name.to_owned();
             d.time_machine = tm;
             d
@@ -417,7 +420,11 @@ mod tests {
         list.push(def("Mac", true));
         assert_eq!(
             time_machine_txt(&list).unwrap(),
-            vec!["sys=waMa=0,adVF=0x100", "dk0=adVN=Backups,adVF=0x82", "dk1=adVN=Mac,adVF=0x82"]
+            vec![
+                "sys=waMa=0,adVF=0x100",
+                "dk0=adVN=Backups,adVF=0x82",
+                "dk1=adVN=Mac,adVF=0x82"
+            ]
         );
     }
 

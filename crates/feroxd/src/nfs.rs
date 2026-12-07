@@ -89,7 +89,8 @@ pub fn export_line(share: &ShareDef, share_gid: Option<u32>) -> Option<String> {
 /// The whole file of the exports of Feroxd.
 #[must_use]
 pub fn exports(shares: &[ShareDef], share_gid: Option<u32>) -> String {
-    let mut out = String::from("# Written by Feroxd from shares.toml: changes made here are lost.\n");
+    let mut out =
+        String::from("# Written by Feroxd from shares.toml: changes made here are lost.\n");
     for share in shares.iter().filter(|s| s.served_by("nfs")) {
         if let Some(line) = export_line(share, share_gid) {
             out.push_str(&format!("# {}\n{line}\n", share.name));
@@ -106,20 +107,28 @@ pub fn exports(shares: &[ShareDef], share_gid: Option<u32>) -> String {
 pub fn sync(runner: &dyn Runner, shares: &[ShareDef]) -> Result<Vec<String>, String> {
     let mut said = Vec::new();
     let path = Path::new(EXPORTS);
-    for share in shares.iter().filter(|s| s.served_by("nfs") && s.nfs_clients.is_empty()) {
+    for share in shares
+        .iter()
+        .filter(|s| s.served_by("nfs") && s.nfs_clients.is_empty())
+    {
         said.push(format!(
             "share {:?} is served by NFS but no computer may mount it: give it one",
             share.name
         ));
     }
-    let wanted = shares.iter().any(|s| s.served_by("nfs") && !s.nfs_clients.is_empty());
+    let wanted = shares
+        .iter()
+        .any(|s| s.served_by("nfs") && !s.nfs_clients.is_empty());
     let text = exports(shares, crate::shares::share_group_id());
     let before = std::fs::read_to_string(path).ok();
     if !wanted && before.is_none() {
         return Ok(said);
     }
     let installed = runner.is_real() && Path::new("/usr/sbin/exportfs").is_file()
-        || !runner.is_real() && runner.run("exportfs", &["-h"], Duration::from_secs(5)).is_ok();
+        || !runner.is_real()
+            && runner
+                .run("exportfs", &["-h"], Duration::from_secs(5))
+                .is_ok();
     if wanted && !installed {
         said.push("NFS is not installed (Settings, or apt install nfs-kernel-server): the NFS shares are kept and will be served when it is".to_owned());
         return Ok(said);
@@ -129,9 +138,11 @@ pub fn sync(runner: &dyn Runner, shares: &[ShareDef]) -> Result<Vec<String>, Str
     }
     if wanted {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
         }
-        crate::fsutil::write_atomic(path, &text, 0o644).map_err(|e| format!("cannot write {EXPORTS}: {e}"))?;
+        crate::fsutil::write_atomic(path, &text, 0o644)
+            .map_err(|e| format!("cannot write {EXPORTS}: {e}"))?;
     } else {
         std::fs::remove_file(path).map_err(|e| format!("cannot remove {EXPORTS}: {e}"))?;
     }
@@ -140,10 +151,18 @@ pub fn sync(runner: &dyn Runner, shares: &[ShareDef]) -> Result<Vec<String>, Str
             .run("exportfs", &["-ra"], Duration::from_secs(60))
             .map_err(|e| format!("exportfs: {e}"))?;
         if !out.success() {
-            return Err(format!("the NFS server refused the exports: {}", out.explanation()));
+            return Err(format!(
+                "the NFS server refused the exports: {}",
+                out.explanation()
+            ));
         }
         // exportfs says what it did not like without failing
-        said.extend(out.stderr.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("NFS: {}", l.trim())));
+        said.extend(
+            out.stderr
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .map(|l| format!("NFS: {}", l.trim())),
+        );
     }
     Ok(said)
 }
@@ -154,7 +173,9 @@ mod tests {
     use super::*;
 
     fn share(clients: &[(&str, Right)], squash: Squash) -> ShareDef {
-        let mut s: ShareDef = toml::from_str("path = \"/srv/volumes/data/VM disks\"\nservices = [\"nfs\"]\n").unwrap();
+        let mut s: ShareDef =
+            toml::from_str("path = \"/srv/volumes/data/VM disks\"\nservices = [\"nfs\"]\n")
+                .unwrap();
         s.name = "VMs".into();
         s.nfs_clients = clients.iter().map(|(w, r)| ((*w).to_owned(), *r)).collect();
         s.nfs_squash = squash;
@@ -163,13 +184,20 @@ mod tests {
 
     #[test]
     fn a_share_becomes_one_line_with_each_computer_and_its_right() {
-        let s = share(&[("192.168.1.0/24", Right::Read), ("pve.lan", Right::Write)], Squash::None);
+        let s = share(
+            &[("192.168.1.0/24", Right::Read), ("pve.lan", Right::Write)],
+            Squash::None,
+        );
         assert_eq!(
             export_line(&s, None).unwrap(),
             "\"/srv/volumes/data/VM disks\" 192.168.1.0/24(ro,sync,no_subtree_check,no_root_squash) pve.lan(rw,sync,no_subtree_check,no_root_squash)"
         );
         let s = share(&[("*", Right::Write)], Squash::All);
-        assert!(export_line(&s, Some(990)).unwrap().ends_with("*(rw,sync,no_subtree_check,all_squash,anonuid=65534,anongid=990)"));
+        assert!(
+            export_line(&s, Some(990))
+                .unwrap()
+                .ends_with("*(rw,sync,no_subtree_check,all_squash,anonuid=65534,anongid=990)")
+        );
         assert!(export_line(&share(&[], Squash::Root), None).is_none());
     }
 
@@ -181,13 +209,24 @@ mod tests {
         smb.services = vec!["smb".into()];
         let on = share(&[("10.0.0.0/8", Right::Write)], Squash::Root);
         let text = exports(&[off, smb, on], None);
-        assert_eq!(text.lines().filter(|l| !l.starts_with('#')).count(), 1, "{text}");
+        assert_eq!(
+            text.lines().filter(|l| !l.starts_with('#')).count(),
+            1,
+            "{text}"
+        );
         assert!(text.contains("10.0.0.0/8(rw,sync,no_subtree_check,root_squash)"));
     }
 
     #[test]
     fn clients_are_checked() {
-        for good in ["192.168.1.10", "192.168.1.0/24", "fd00::/64", "pve.lan", "*.lan", "*"] {
+        for good in [
+            "192.168.1.10",
+            "192.168.1.0/24",
+            "fd00::/64",
+            "pve.lan",
+            "*.lan",
+            "*",
+        ] {
             assert!(check_client(good).is_ok(), "{good}");
         }
         for bad in ["", "a b", "x(rw)", "-o", "a,b", "\"x\""] {

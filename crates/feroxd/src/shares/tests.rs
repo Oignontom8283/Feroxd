@@ -679,14 +679,21 @@ fn time_machine_loads_the_apple_extensions_on_every_share_and_spares_its_bin() {
     backups.recycle = true;
     backups.quota = Some(500 << 30);
     let s = samba_section_in(&backups, false, true, true);
-    assert_eq!(s.get("vfs objects"), Some("catia fruit streams_xattr"), "no bin: Time Machine deletes all the time");
+    assert_eq!(
+        s.get("vfs objects"),
+        Some("catia fruit streams_xattr"),
+        "no bin: Time Machine deletes all the time"
+    );
     assert_eq!(s.get("fruit:time machine"), Some("yes"));
     assert_eq!(s.get("fruit:time machine max size"), Some("500G"));
     // the other shares get the extensions too, with their bin
     let mut docs = share("Docs", &[("anna", Right::Write)]);
     docs.recycle = true;
     let s = samba_section_in(&docs, false, true, true);
-    assert_eq!(s.get("vfs objects"), Some("catia fruit streams_xattr recycle"));
+    assert_eq!(
+        s.get("vfs objects"),
+        Some("catia fruit streams_xattr recycle")
+    );
     assert_eq!(s.get("fruit:time machine"), None);
     // without the modules: nothing of Apple
     let s = samba_section_in(&backups, false, true, false);
@@ -694,12 +701,23 @@ fn time_machine_loads_the_apple_extensions_on_every_share_and_spares_its_bin() {
     assert_eq!(s.get("fruit:time machine"), None);
     let g = samba_globals(SmbSettings { signing: true }, false, true);
     assert!(g.contains(&("fruit:metadata".to_owned(), "stream".to_owned())));
-    assert!(!samba_globals(SmbSettings { signing: true }, false, false).iter().any(|(k, _)| k.starts_with("fruit:")));
+    assert!(
+        !samba_globals(SmbSettings { signing: true }, false, false)
+            .iter()
+            .any(|(k, _)| k.starts_with("fruit:"))
+    );
     // the file says it only when it is on
     let bench = Bench::new(true);
     let file = bench.file();
     file.save(&[backups, docs]).unwrap();
     let text = std::fs::read_to_string(bench.dir.path().join("shares.toml")).unwrap();
     assert_eq!(text.matches("time_machine = true").count(), 1, "{text}");
-    assert!(file.reload().unwrap().iter().find(|s| s.name == "Backups").unwrap().time_machine);
+    assert!(
+        file.reload()
+            .unwrap()
+            .iter()
+            .find(|s| s.name == "Backups")
+            .unwrap()
+            .time_machine
+    );
 }

@@ -78,7 +78,9 @@ pub fn read_sensors(src: &(impl Source + ?Sized)) -> Sensors {
             #[allow(clippy::cast_precision_loss)]
             let celsius = milli as f64 / 1000.0;
             if SANE_CELSIUS.contains(&celsius) {
-                let label = disk.clone().or_else(|| read_text(src, &format!("{base}/temp{n}_label")))
+                let label = disk
+                    .clone()
+                    .or_else(|| read_text(src, &format!("{base}/temp{n}_label")))
                     .unwrap_or_else(|| format!("temp{n}"));
                 sensors.temperatures.push(Temperature {
                     chip: chip.clone(),
@@ -143,7 +145,13 @@ mod tests {
             .with("/sys/class/hwmon/hwmon1/temp1_input", "30000\n")
             .with("/sys/class/hwmon/hwmon1/device/block/sda", "");
         let s = read_sensors(&fs);
-        assert_eq!((s.temperatures[0].chip.as_str(), s.temperatures[0].label.as_str()), ("disk", "sda"));
+        assert_eq!(
+            (
+                s.temperatures[0].chip.as_str(),
+                s.temperatures[0].label.as_str()
+            ),
+            ("disk", "sda")
+        );
     }
 
     #[test]

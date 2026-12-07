@@ -1398,7 +1398,9 @@ fn block_to(
         let want = usize::try_from(left.min(buffer.len() as u64)).unwrap_or(buffer.len());
         let got = file.read(&mut buffer[..want])?;
         if got == 0 {
-            return Err(std::io::Error::other("the file got shorter while it was downloaded"));
+            return Err(std::io::Error::other(
+                "the file got shorter while it was downloaded",
+            ));
         }
         hasher.update(&buffer[..got]);
         out.write_all(&buffer[..got])?;

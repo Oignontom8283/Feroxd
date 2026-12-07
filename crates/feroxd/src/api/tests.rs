@@ -2925,10 +2925,7 @@ async fn a_file_goes_out_in_blocks_each_with_its_fingerprint_and_a_mark_of_its_v
     // what is outside the share is not reachable, and nobody logged in gets nothing
     let (status, _, _) = body_text(
         &app,
-        get(
-            "/api/files/Docs/blocks/0?path=..%2Fx",
-            Some(&admin),
-        ),
+        get("/api/files/Docs/blocks/0?path=..%2Fx", Some(&admin)),
     )
     .await;
     assert!(status.is_client_error());

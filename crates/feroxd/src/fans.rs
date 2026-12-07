@@ -99,7 +99,11 @@ pub fn regulation(src: &(impl Source + ?Sized), runner: &dyn Runner) -> Option<R
 }
 
 /// Checks the regulator; when it is gone, says so and starts it again. Returns what to tell, when something changed.
-pub fn watch(src: &(impl Source + ?Sized), runner: &dyn Runner, was_down: &mut bool) -> Option<String> {
+pub fn watch(
+    src: &(impl Source + ?Sized),
+    runner: &dyn Runner,
+    was_down: &mut bool,
+) -> Option<String> {
     if !needs_regulator(src) {
         return None;
     }
@@ -113,7 +117,9 @@ pub fn watch(src: &(impl Source + ?Sized), runner: &dyn Runner, was_down: &mut b
         .is_ok_and(|o| o.success());
     if restarted && is_running(src) {
         *was_down = false;
-        return Some(format!("the fan regulator ({SERVICE}) had stopped: it was started again"));
+        return Some(format!(
+            "the fan regulator ({SERVICE}) had stopped: it was started again"
+        ));
     }
     first.then(|| {
         format!(
@@ -165,7 +171,11 @@ mod tests {
         assert!(down);
         assert!(watch(&qnap, &refuses, &mut down).is_none(), "said once");
         let back = qnap.clone().with("/proc/452/comm", "qcontrol\n");
-        assert!(watch(&back, &refuses, &mut down).unwrap().contains("runs again"));
+        assert!(
+            watch(&back, &refuses, &mut down)
+                .unwrap()
+                .contains("runs again")
+        );
         assert!(!down);
     }
 }

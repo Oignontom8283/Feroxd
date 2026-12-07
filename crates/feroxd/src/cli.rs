@@ -1565,7 +1565,8 @@ fn parse_allow(item: &str) -> Result<(String, crate::shares::Right), String> {
 
 /// `HOST=r` or `HOST=rw` of `--nfs-client`.
 fn parse_nfs_client(item: &str) -> Result<(String, crate::shares::Right), String> {
-    let (who, right) = parse_allow(item).map_err(|_| format!("{item:?}: write HOST=r or HOST=rw"))?;
+    let (who, right) =
+        parse_allow(item).map_err(|_| format!("{item:?}: write HOST=r or HOST=rw"))?;
     crate::nfs::check_client(&who)?;
     Ok((who, right))
 }
