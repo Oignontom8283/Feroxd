@@ -41,6 +41,7 @@ const HEADER: &str = "\
 # services = [\"smb\"]                  # smb, sftp, webdav
 # guest = false                       # true: no password needed (Samba)
 # smb_encrypt = true                  # Samba: the traffic is encrypted (slow on an old processor)
+# time_machine = false               # Samba: Macs may back up into it with Time Machine (quota = its most)
 # webdav_port = 8443                  # WebDAV: this share alone on its own port (else under /dav/ of the interface)
 # quota = \"100G\"                    # the most the folder may hold (the volume needs project quotas)
 # enabled = false                     # the share is kept but nothing serves it (the default is true)
@@ -112,6 +113,9 @@ pub struct ShareDef {
     /// the room of the volume limits it. In the file: `quota = "100G"`.
     #[serde(default, deserialize_with = "quota_from_file")]
     pub quota: Option<u64>,
+    /// Samba: Macs may back up into it with Time Machine (its size, if any, is the most a backup may take).
+    #[serde(default)]
+    pub time_machine: bool,
 }
 
 /// A size in the file is a number of bytes or a text such as `100G`.
@@ -146,15 +150,30 @@ impl Default for SmbSettings {
     }
 }
 
-/// The lines of the global part of Samba that Feroxd decides: SMB 3 at least, and the signing.
+/// The lines of the global part of Samba that Feroxd decides: SMB 3 at least, the signing, and the Apple extensions
+/// when a share serves Time Machine (`apple`).
 #[must_use]
-pub fn samba_globals(settings: SmbSettings, any_guest: bool) -> Vec<(String, String)> {
+pub fn samba_globals(settings: SmbSettings, any_guest: bool, apple: bool) -> Vec<(String, String)> {
     let mut g = vec![("server min protocol".to_owned(), "SMB3".to_owned())];
     let mandatory = settings.signing && !any_guest;
     g.push((
         "server signing".to_owned(),
         if mandatory { "mandatory" } else { "auto" }.to_owned(),
     ));
+    if apple {
+        // what macOS expects of a server (the defaults of the Samba wiki for Time Machine)
+        for (k, v) in [
+            ("fruit:metadata", "stream"),
+            ("fruit:model", "MacSamba"),
+            ("fruit:posix_rename", "yes"),
+            ("fruit:veto_appledouble", "no"),
+            ("fruit:nfs_aces", "no"),
+            ("fruit:wipe_intentionally_left_blank_rfork", "yes"),
+            ("fruit:delete_empty_adfiles", "yes"),
+        ] {
+            g.push((k.to_owned(), v.to_owned()));
+        }
+    }
     g
 }
 
@@ -462,13 +481,15 @@ pub fn prepare_folder(
 #[must_use]
 #[cfg(test)]
 pub fn samba_section(share: &ShareDef) -> Section {
-    samba_section_in(share, false, false)
+    samba_section_in(share, false, false, false)
 }
 
 /// The Samba section of a share, for a folder that is prepared (`prepared`) or not, with the recycle bin when the
-/// share wants one and Samba has the module for it (`recycle`).
+/// share wants one and Samba has the module for it (`recycle`), and the Apple extensions (`apple`). These go on every
+/// share as soon as one serves Time Machine: a Mac agrees on them at the first share it opens, and loses them for
+/// all if that one has not got them.
 #[must_use]
-pub fn samba_section_in(share: &ShareDef, prepared: bool, recycle: bool) -> Section {
+pub fn samba_section_in(share: &ShareDef, prepared: bool, recycle: bool, apple: bool) -> Section {
     let mut params = vec![("path".to_owned(), share.path.clone())];
     if !share.description.is_empty() {
         params.push(("comment".to_owned(), share.description.clone()));
@@ -540,10 +561,27 @@ pub fn samba_section_in(share: &ShareDef, prepared: bool, recycle: bool) -> Sect
     if share.smb_encrypt && !share.guest {
         add("server smb encrypt", "required".to_owned());
     }
-    if share.recycle && recycle {
+    // Time Machine deletes old parts of its backups all the time: they would fill the bin
+    let bin = share.recycle && recycle && !(apple && share.time_machine);
+    let mut modules: Vec<&str> = Vec::new();
+    if apple {
+        modules.extend(["catia", "fruit", "streams_xattr"]);
+    }
+    if bin {
+        modules.push("recycle");
+    }
+    if !modules.is_empty() {
+        add("vfs objects", modules.join(" "));
+    }
+    if apple && share.time_machine {
+        add("fruit:time machine", "yes".to_owned());
+        if let Some(most) = share.quota {
+            add("fruit:time machine max size", crate::quota::format_size(most));
+        }
+    }
+    if bin {
         // each account its bin, the folders kept as they were (to put things back), a second deletion of the same
         // name kept as "Copy #1 of …"; the files Office and LibreOffice leave while working are not kept
-        add("vfs objects", "recycle".to_owned());
         add("recycle:repository", format!("{RECYCLE_DIR}/%U"));
         add("recycle:keeptree", "yes".to_owned());
         add("recycle:versions", "yes".to_owned());
@@ -594,6 +632,7 @@ pub fn import_from_samba(sections: &[Section]) -> Vec<ShareDef> {
                 access,
                 recycle: true,
                 smb_encrypt: true,
+                time_machine: false,
                 webdav_port: None,
                 enabled: true,
                 quota: None,
@@ -878,6 +917,11 @@ impl ShareFile {
             } else {
                 set_kept(entry, "smb_encrypt", false.into());
             }
+            if share.time_machine {
+                set_kept(entry, "time_machine", true.into());
+            } else {
+                entry.remove("time_machine");
+            }
             if share.enabled {
                 entry.remove("enabled");
             } else {
@@ -1005,6 +1049,13 @@ impl<'a> Manager<'a> {
                 "the recycle bin needs the Samba module vfs_recycle (package samba-vfs-modules): until it is installed, what is deleted through Samba goes away at once".to_owned(),
             );
         }
+        let wants_apple = shares.iter().any(|s| s.served_by("smb") && s.time_machine);
+        let apple = wants_apple && self.samba.has_apple_modules();
+        if wants_apple && !apple && self.samba.status().installed {
+            outcome.warnings.push(
+                "Time Machine needs the Samba modules vfs_fruit, catia and streams_xattr (package samba-vfs-modules): until they are installed, Macs do not see the share as a backup disk".to_owned(),
+            );
+        }
         let mut any_guest = false;
         let supers = self.file.superusers();
         self.sync_sftp(shares, &supers, &mut outcome);
@@ -1015,7 +1066,7 @@ impl<'a> Manager<'a> {
                     let prepared = folder_prepared(&path);
                     kept.path = path;
                     kept.let_in(&supers);
-                    sections.push(samba_section_in(&kept, prepared, recycle));
+                    sections.push(samba_section_in(&kept, prepared, recycle, apple));
                     any_guest |= share.guest;
                 }
                 Err(why) => outcome
@@ -1048,7 +1099,7 @@ impl<'a> Manager<'a> {
                     .to_owned(),
             );
         }
-        let globals = samba_globals(settings, any_guest);
+        let globals = samba_globals(settings, any_guest, apple);
         let applied = self.samba.apply_generated(&globals, &sections, confirmed)?;
         outcome.warnings.extend(applied.warning);
         Ok(outcome)

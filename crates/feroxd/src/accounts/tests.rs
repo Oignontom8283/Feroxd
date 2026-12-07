@@ -599,6 +599,7 @@ fn photos_for(names: &[&str]) -> crate::shares::ShareDef {
             .collect(),
         recycle: true,
         smb_encrypt: true,
+        time_machine: false,
         webdav_port: None,
         enabled: true,
         quota: None,

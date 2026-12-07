@@ -162,6 +162,7 @@ function shareDialog(data, share, reload, volumes = []) {
   guest.row.querySelector(".fcontrol").append(h("p", { class: "help" }, t("shares.f.guest_help")));
   const recycle = checkbox("f-recycle", t("shares.f.recycle"), share ? share.recycle !== false : true);
   const encrypt = checkbox("f-encrypt", t("shares.f.smb_encrypt"), share ? share.smb_encrypt !== false : true);
+  const timeMachine = checkbox("f-time-machine", t("shares.f.time_machine"), share ? share.time_machine === true : false);
   // a guest has no key to encrypt with
   const fitEncrypt = () => {
     encrypt.input.disabled = guest.input.checked;
@@ -214,6 +215,7 @@ function shareDialog(data, share, reload, volumes = []) {
     guest.row,
     encrypt.row,
     recycle.row,
+    timeMachine.row,
     confirm ? confirm.row : null,
     webdavPart,
   );
@@ -235,6 +237,7 @@ function shareDialog(data, share, reload, volumes = []) {
             guest: guest.input.checked,
             recycle: recycle.input.checked,
             smb_encrypt: encrypt.input.checked,
+            time_machine: timeMachine.input.checked,
             webdav_port: davPort.value.trim() ? Number(davPort.value) : null,
             enabled: share ? share.enabled !== false : true,
             quota: quotaBytes(),

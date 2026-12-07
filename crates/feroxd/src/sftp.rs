@@ -593,6 +593,7 @@ mod tests {
             access: access.iter().map(|(w, r)| ((*w).to_owned(), *r)).collect(),
             recycle: true,
             smb_encrypt: true,
+            time_machine: false,
             webdav_port: None,
             enabled: true,
             quota: None,

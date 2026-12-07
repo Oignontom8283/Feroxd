@@ -530,6 +530,9 @@ pub enum ShareAction {
         /// SMB traffic not encrypted (faster on an old processor)
         #[arg(long)]
         no_smb_encrypt: bool,
+        /// Macs may back up into it with Time Machine (SMB)
+        #[arg(long)]
+        time_machine: bool,
         /// WebDAV on a port of its own, where this share alone is served
         #[arg(long, value_name = "PORT")]
         webdav_port: Option<u16>,
@@ -574,6 +577,12 @@ pub enum ShareAction {
         /// SMB traffic not encrypted
         #[arg(long)]
         no_smb_encrypt: bool,
+        /// Macs may back up into it with Time Machine (SMB)
+        #[arg(long, conflicts_with = "no_time_machine")]
+        time_machine: bool,
+        /// No Time Machine
+        #[arg(long)]
+        no_time_machine: bool,
         /// WebDAV on a port of its own, where this share alone is served
         #[arg(long, value_name = "PORT", conflicts_with = "no_webdav_port")]
         webdav_port: Option<u16>,
@@ -714,6 +723,7 @@ pub fn main() -> ExitCode {
                 services,
                 guest,
                 no_smb_encrypt,
+                time_machine,
                 webdav_port,
                 quota,
                 confirm,
@@ -733,6 +743,7 @@ pub fn main() -> ExitCode {
                     allow,
                     services,
                     (*guest, !*no_smb_encrypt, *webdav_port, quota),
+                    *time_machine,
                     *confirm,
                 )
             }
@@ -748,6 +759,8 @@ pub fn main() -> ExitCode {
                 no_guest,
                 smb_encrypt,
                 no_smb_encrypt,
+                time_machine,
+                no_time_machine,
                 webdav_port,
                 no_webdav_port,
                 quota,
@@ -769,6 +782,7 @@ pub fn main() -> ExitCode {
                     services: services.clone(),
                     guest: (*guest || *no_guest).then_some(*guest),
                     smb_encrypt: (*smb_encrypt || *no_smb_encrypt).then_some(*smb_encrypt),
+                    time_machine: (*time_machine || *no_time_machine).then_some(*time_machine),
                     webdav_port: if *no_webdav_port {
                         Some(None)
                     } else {
@@ -1692,6 +1706,7 @@ fn share_add(
     allow: &[String],
     services: &[String],
     (guest, smb_encrypt, webdav_port, quota): (bool, bool, Option<u16>, Option<u64>),
+    time_machine: bool,
     confirm: bool,
 ) -> ExitCode {
     let mut access = std::collections::BTreeMap::new();
@@ -1741,6 +1756,7 @@ fn share_add(
         access,
         recycle: true,
         smb_encrypt,
+        time_machine,
         webdav_port,
         enabled: true,
         quota,
@@ -1769,6 +1785,7 @@ pub struct ShareEdit {
     services: Vec<String>,
     guest: Option<bool>,
     smb_encrypt: Option<bool>,
+    time_machine: Option<bool>,
     /// `Some(None)` takes the port away.
     webdav_port: Option<Option<u16>>,
     enabled: Option<bool>,
@@ -2638,6 +2655,9 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
             if let Some(e) = change.smb_encrypt {
                 share.smb_encrypt = e;
             }
+            if let Some(on) = change.time_machine {
+                share.time_machine = on;
+            }
             if let Some(port) = change.webdav_port {
                 share.webdav_port = port;
             }
@@ -3025,6 +3045,7 @@ mod tests {
                     services: vec![],
                     guest: false,
                     no_smb_encrypt: false,
+                    time_machine: false,
                     webdav_port: None,
                     quota: None,
                     confirm: false,
@@ -3067,6 +3088,7 @@ mod tests {
             .collect(),
             recycle: true,
             smb_encrypt: true,
+            time_machine: false,
             webdav_port: None,
             enabled: true,
             quota: None,

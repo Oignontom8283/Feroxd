@@ -187,6 +187,13 @@ fn advert(state: &crate::api::AppState, ports: Ports) -> Advert {
             port: 0,
             txt: vec!["model=Xserve".to_owned()],
         });
+        if let Some(disks) = time_machine_txt(&shares) {
+            offers.push(Offer {
+                kind: "_adisk._tcp",
+                port: 9,
+                txt: disks,
+            });
+        }
     }
     if served("sftp") {
         offers.push(Offer {
@@ -222,6 +229,21 @@ fn advert(state: &crate::api::AppState, ports: Ports) -> Advert {
         offers,
         workgroup,
     }
+}
+
+/// The text of `_adisk._tcp`, by which a Mac finds the shares it may back up into with Time Machine: one `dkN` per
+/// share (`adVF=0x82`: a Time Machine disk over SMB).
+fn time_machine_txt(shares: &[crate::shares::ShareDef]) -> Option<Vec<String>> {
+    let disks: Vec<String> = shares
+        .iter()
+        .filter(|s| s.served_by("smb") && s.time_machine)
+        .enumerate()
+        .map(|(n, s)| format!("dk{n}=adVN={},adVF=0x82", s.name))
+        .collect();
+    if disks.is_empty() {
+        return None;
+    }
+    Some(std::iter::once("sys=waMa=0,adVF=0x100".to_owned()).chain(disks).collect())
 }
 
 /// The addresses of `ip -o -4 addr show`, without the loopback ones.
@@ -376,6 +398,26 @@ mod tests {
                 prefix: 0
             }
             .holds(Ipv4Addr::new(8, 8, 8, 8))
+        );
+    }
+
+    #[test]
+    fn the_time_machine_shares_are_listed_for_the_macs() {
+        let mut list = Vec::new();
+        assert_eq!(time_machine_txt(&list), None);
+        let def = |name: &str, tm: bool| {
+            let mut d: crate::shares::ShareDef =
+                toml::from_str("path = \"/srv/x\"\n").unwrap();
+            d.name = name.to_owned();
+            d.time_machine = tm;
+            d
+        };
+        list.push(def("Docs", false));
+        list.push(def("Backups", true));
+        list.push(def("Mac", true));
+        assert_eq!(
+            time_machine_txt(&list).unwrap(),
+            vec!["sys=waMa=0,adVF=0x100", "dk0=adVN=Backups,adVF=0x82", "dk1=adVN=Mac,adVF=0x82"]
         );
     }
 
