@@ -2917,7 +2917,7 @@ async fn a_file_goes_out_in_blocks_each_with_its_fingerprint_and_a_mark_of_its_v
     let (status, _, _) = body_text(
         &app,
         get(
-            &format!("/api/files/Docs/blocks/0?path=..%2Fx"),
+            "/api/files/Docs/blocks/0?path=..%2Fx",
             Some(&admin),
         ),
     )

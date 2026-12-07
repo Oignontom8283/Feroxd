@@ -9,6 +9,7 @@ mod certs;
 mod cli;
 mod config;
 mod daemon;
+mod discovery;
 mod fans;
 mod files;
 mod fsutil;
