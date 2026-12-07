@@ -1470,6 +1470,22 @@ async fn service_act(
                         Err(e) => task.log(&e),
                     }
                 }
+                // NFS installed or started: what the shares say is exported now
+                if service.id == "nfs"
+                    && matches!(
+                        action,
+                        crate::services::Action::Install | crate::services::Action::Start
+                    )
+                {
+                    let samba = samba_of(&shared);
+                    let check = folder_check(&shared);
+                    match crate::shares::Manager::new(&shared.shares, &samba, &check)
+                        .apply_file(false)
+                    {
+                        Ok(o) => o.warnings.iter().for_each(|w| task.log(w)),
+                        Err(e) => task.log(&e),
+                    }
+                }
                 task.succeed();
             }
             Err(e) => {
@@ -2862,6 +2878,12 @@ struct ShareBody {
     /// Samba: Time Machine may back up into it.
     #[serde(default)]
     time_machine: bool,
+    /// NFS: the computers that may mount it, each with its right.
+    #[serde(default)]
+    nfs_clients: std::collections::BTreeMap<String, crate::shares::Right>,
+    /// NFS: what becomes of the accounts of those computers.
+    #[serde(default)]
+    nfs_squash: crate::nfs::Squash,
     /// WebDAV: a port of its own for this share.
     #[serde(default)]
     webdav_port: Option<u16>,
@@ -2897,6 +2919,8 @@ impl ShareBody {
                 recycle: self.recycle,
                 smb_encrypt: self.smb_encrypt,
                 time_machine: self.time_machine,
+                nfs_clients: self.nfs_clients,
+                nfs_squash: self.nfs_squash,
                 webdav_port: self.webdav_port,
                 enabled: self.enabled,
                 quota: self.quota,

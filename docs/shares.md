@@ -11,7 +11,7 @@ for Samba, the file `/etc/samba/feroxd.conf`, which `smb.conf` includes.
 [share.Photos]
 path = "/srv/volumes/data/photos"
 description = "Photos of the family"
-services = ["smb"]          # the services that serve it: smb, sftp, webdav (sftp.md, webdav.md)
+services = ["smb"]          # the services that serve it: smb, sftp, webdav, nfs (sftp.md, webdav.md, nfs.md)
 guest = false               # true: no password needed (Samba)
 smb_encrypt = true          # SMB traffic encrypted (the default)
 webdav_port = 8443          # WebDAV: this share alone on its own port (webdav.md)

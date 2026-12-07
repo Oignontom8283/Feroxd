@@ -1,4 +1,4 @@
-//! The services that serve the shares (Samba for now): whether they are installed and running, and installing,
+//! The services that serve the shares (Samba, NFS): whether they are installed and running, and installing,
 //! stopping, starting and removing them. The package manager and the service manager of the machine do the work
 //! (`apt-get` and `systemctl` on Debian); a machine without them is told what to do by hand.
 
@@ -38,6 +38,15 @@ pub const SERVICES: &[Service] = &[
         // with its modules: the recycle bin of the shares is one
         packages: &["samba", "samba-vfs-modules"],
         units: &["smbd"],
+        removable: true,
+    },
+    Service {
+        id: "nfs",
+        tool: false,
+        label: "NFS (kernel server)",
+        programs: &["exportfs", "/usr/sbin/exportfs"],
+        packages: &["nfs-kernel-server"],
+        units: &["nfs-server"],
         removable: true,
     },
     Service {

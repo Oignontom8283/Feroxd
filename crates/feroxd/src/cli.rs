@@ -533,6 +533,12 @@ pub enum ShareAction {
         /// Macs may back up into it with Time Machine (SMB)
         #[arg(long)]
         time_machine: bool,
+        /// NFS: a computer that may mount it, HOST=r or HOST=rw (an address, a network, a name, *; repeat)
+        #[arg(long = "nfs-client", value_name = "HOST=r|rw")]
+        nfs_clients: Vec<String>,
+        /// NFS: what becomes of the accounts of the computers (none: their root stays root, for Proxmox)
+        #[arg(long, value_enum, value_name = "root|none|all")]
+        nfs_squash: Option<crate::nfs::Squash>,
         /// WebDAV on a port of its own, where this share alone is served
         #[arg(long, value_name = "PORT")]
         webdav_port: Option<u16>,
@@ -583,6 +589,15 @@ pub enum ShareAction {
         /// No Time Machine
         #[arg(long)]
         no_time_machine: bool,
+        /// NFS: let a computer mount it, HOST=r or HOST=rw (repeat)
+        #[arg(long = "nfs-client", value_name = "HOST=r|rw")]
+        nfs_clients: Vec<String>,
+        /// NFS: a computer may no longer mount it (repeat)
+        #[arg(long = "no-nfs-client", value_name = "HOST")]
+        no_nfs_clients: Vec<String>,
+        /// NFS: what becomes of the accounts of the computers
+        #[arg(long, value_enum, value_name = "root|none|all")]
+        nfs_squash: Option<crate::nfs::Squash>,
         /// WebDAV on a port of its own, where this share alone is served
         #[arg(long, value_name = "PORT", conflicts_with = "no_webdav_port")]
         webdav_port: Option<u16>,
@@ -724,10 +739,21 @@ pub fn main() -> ExitCode {
                 guest,
                 no_smb_encrypt,
                 time_machine,
+                nfs_clients,
+                nfs_squash,
                 webdav_port,
                 quota,
                 confirm,
             } => {
+                let mut nfs = std::collections::BTreeMap::new();
+                for item in nfs_clients {
+                    match parse_nfs_client(item) {
+                        Ok((who, right)) => {
+                            nfs.insert(who, right);
+                        }
+                        Err(e) => return report_error(&cli, &e),
+                    }
+                }
                 let quota = match quota.as_deref().map(crate::quota::parse_size).transpose() {
                     Ok(q) => q,
                     Err(e) => return report_error(&cli, &e),
@@ -743,7 +769,7 @@ pub fn main() -> ExitCode {
                     allow,
                     services,
                     (*guest, !*no_smb_encrypt, *webdav_port, quota),
-                    *time_machine,
+                    (*time_machine, nfs, nfs_squash.unwrap_or_default()),
                     *confirm,
                 )
             }
@@ -761,6 +787,9 @@ pub fn main() -> ExitCode {
                 no_smb_encrypt,
                 time_machine,
                 no_time_machine,
+                nfs_clients,
+                no_nfs_clients,
+                nfs_squash,
                 webdav_port,
                 no_webdav_port,
                 quota,
@@ -783,6 +812,9 @@ pub fn main() -> ExitCode {
                     guest: (*guest || *no_guest).then_some(*guest),
                     smb_encrypt: (*smb_encrypt || *no_smb_encrypt).then_some(*smb_encrypt),
                     time_machine: (*time_machine || *no_time_machine).then_some(*time_machine),
+                    nfs_clients: nfs_clients.clone(),
+                    no_nfs_clients: no_nfs_clients.clone(),
+                    nfs_squash: *nfs_squash,
                     webdav_port: if *no_webdav_port {
                         Some(None)
                     } else {
@@ -1531,6 +1563,13 @@ fn parse_allow(item: &str) -> Result<(String, crate::shares::Right), String> {
     Ok((who.trim().to_owned(), right))
 }
 
+/// `HOST=r` or `HOST=rw` of `--nfs-client`.
+fn parse_nfs_client(item: &str) -> Result<(String, crate::shares::Right), String> {
+    let (who, right) = parse_allow(item).map_err(|_| format!("{item:?}: write HOST=r or HOST=rw"))?;
+    crate::nfs::check_client(&who)?;
+    Ok((who, right))
+}
+
 /// Runs a change of the shares: the file, then Samba; then the running service is told to read the file again.
 fn change_shares(
     cli: &Cli,
@@ -1706,7 +1745,11 @@ fn share_add(
     allow: &[String],
     services: &[String],
     (guest, smb_encrypt, webdav_port, quota): (bool, bool, Option<u16>, Option<u64>),
-    time_machine: bool,
+    (time_machine, nfs_clients, nfs_squash): (
+        bool,
+        std::collections::BTreeMap<String, crate::shares::Right>,
+        crate::nfs::Squash,
+    ),
     confirm: bool,
 ) -> ExitCode {
     let mut access = std::collections::BTreeMap::new();
@@ -1757,6 +1800,8 @@ fn share_add(
         recycle: true,
         smb_encrypt,
         time_machine,
+        nfs_clients,
+        nfs_squash,
         webdav_port,
         enabled: true,
         quota,
@@ -1786,6 +1831,11 @@ pub struct ShareEdit {
     guest: Option<bool>,
     smb_encrypt: Option<bool>,
     time_machine: Option<bool>,
+    /// HOST=r|rw given (or changed).
+    nfs_clients: Vec<String>,
+    /// Hosts taken away.
+    no_nfs_clients: Vec<String>,
+    nfs_squash: Option<crate::nfs::Squash>,
     /// `Some(None)` takes the port away.
     webdav_port: Option<Option<u16>>,
     enabled: Option<bool>,
@@ -2602,6 +2652,13 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
             Err(e) => return report_error(cli, &e),
         }
     }
+    let mut nfs_grants = Vec::new();
+    for item in &change.nfs_clients {
+        match parse_nfs_client(item) {
+            Ok(g) => nfs_grants.push(g),
+            Err(e) => return report_error(cli, &e),
+        }
+    }
     let path = match &change.path {
         Some(p) => {
             let config = match load_config(&cli.config) {
@@ -2657,6 +2714,15 @@ fn share_set(cli: &Cli, name: &str, change: &ShareEdit, confirm: bool) -> ExitCo
             }
             if let Some(on) = change.time_machine {
                 share.time_machine = on;
+            }
+            for who in &change.no_nfs_clients {
+                share.nfs_clients.remove(who);
+            }
+            for (who, right) in &nfs_grants {
+                share.nfs_clients.insert(who.clone(), *right);
+            }
+            if let Some(squash) = change.nfs_squash {
+                share.nfs_squash = squash;
             }
             if let Some(port) = change.webdav_port {
                 share.webdav_port = port;
@@ -3046,6 +3112,8 @@ mod tests {
                     guest: false,
                     no_smb_encrypt: false,
                     time_machine: false,
+                    nfs_clients: vec![],
+                    nfs_squash: None,
                     webdav_port: None,
                     quota: None,
                     confirm: false,
@@ -3089,6 +3157,8 @@ mod tests {
             recycle: true,
             smb_encrypt: true,
             time_machine: false,
+            nfs_clients: std::collections::BTreeMap::new(),
+            nfs_squash: crate::nfs::Squash::Root,
             webdav_port: None,
             enabled: true,
             quota: None,

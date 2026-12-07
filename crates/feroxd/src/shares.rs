@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 /// The services a share can be served by.
-pub const SERVICES: &[&str] = &["smb", "sftp", "webdav"];
+pub const SERVICES: &[&str] = &["smb", "sftp", "webdav", "nfs"];
 
 /// Everybody who has an account for the shares.
 pub const EVERYONE: &str = "*";
@@ -38,10 +38,11 @@ const HEADER: &str = "\
 # [share.NAME]
 # path = \"/srv/volumes/data/photos\"   # an existing folder
 # description = \"\"                   # optional
-# services = [\"smb\"]                  # smb, sftp, webdav
+# services = [\"smb\"]                  # smb, sftp, webdav, nfs
 # guest = false                       # true: no password needed (Samba)
 # smb_encrypt = true                  # Samba: the traffic is encrypted (slow on an old processor)
-# time_machine = false               # Samba: Macs may back up into it with Time Machine (quota = its most)
+# time_machine = false                # Samba: Macs may back up into it with Time Machine (quota = its most)
+# nfs_squash = \"root\"                # NFS: root (client's root is nobody), none (Proxmox), all
 # webdav_port = 8443                  # WebDAV: this share alone on its own port (else under /dav/ of the interface)
 # quota = \"100G\"                    # the most the folder may hold (the volume needs project quotas)
 # enabled = false                     # the share is kept but nothing serves it (the default is true)
@@ -53,6 +54,9 @@ const HEADER: &str = "\
 # anna = \"rw\"
 # \"@family\" = \"r\"                     # @ = a group
 # \"*\" = \"r\"                           # every account; nothing here means nobody
+#
+# [share.NAME.nfs_clients]            # NFS: the computers that may mount it, r or rw
+# \"192.168.1.0/24\" = \"rw\"
 ";
 
 /// What an account may do in a share.
@@ -116,6 +120,13 @@ pub struct ShareDef {
     /// Samba: Macs may back up into it with Time Machine (its size, if any, is the most a backup may take).
     #[serde(default)]
     pub time_machine: bool,
+    /// NFS: the computers that may mount it (an address, a network such as `192.168.1.0/24`, a name, `*`), each with
+    /// its right.
+    #[serde(default)]
+    pub nfs_clients: BTreeMap<String, Right>,
+    /// NFS: what becomes of the accounts of those computers.
+    #[serde(default)]
+    pub nfs_squash: crate::nfs::Squash,
 }
 
 /// A size in the file is a number of bytes or a text such as `100G`.
@@ -352,6 +363,9 @@ pub fn check(share: &ShareDef) -> Result<(), String> {
     }
     for who in share.access.keys() {
         check_who(who).map_err(|e| format!("share {:?}: {e}", share.name))?;
+    }
+    for client in share.nfs_clients.keys() {
+        crate::nfs::check_client(client).map_err(|e| format!("share {:?}: {e}", share.name))?;
     }
     Ok(())
 }
@@ -633,6 +647,8 @@ pub fn import_from_samba(sections: &[Section]) -> Vec<ShareDef> {
                 recycle: true,
                 smb_encrypt: true,
                 time_machine: false,
+                nfs_clients: std::collections::BTreeMap::new(),
+                nfs_squash: crate::nfs::Squash::Root,
                 webdav_port: None,
                 enabled: true,
                 quota: None,
@@ -943,6 +959,31 @@ impl ShareFile {
                     entry.remove("webdav_port");
                 }
             }
+            if share.nfs_squash == crate::nfs::Squash::default() {
+                entry.remove("nfs_squash");
+            } else {
+                set_kept(entry, "nfs_squash", share.nfs_squash.as_str().into());
+            }
+            if share.nfs_clients.is_empty() {
+                entry.remove("nfs_clients");
+            } else {
+                let clients = entry
+                    .entry("nfs_clients")
+                    .or_insert_with(|| Item::Table(Table::new()))
+                    .as_table_mut()
+                    .ok_or_else(|| format!("share {:?}: `nfs_clients` is not a table", share.name))?;
+                let gone: Vec<String> = clients
+                    .iter()
+                    .map(|(k, _)| k.to_owned())
+                    .filter(|k| !share.nfs_clients.contains_key(k))
+                    .collect();
+                for who in gone {
+                    clients.remove(&who);
+                }
+                for (who, right) in &share.nfs_clients {
+                    set_kept(clients, who, right.as_str().into());
+                }
+            }
             let access = entry
                 .entry("access")
                 .or_insert_with(|| Item::Table(Table::new()))
@@ -1059,6 +1100,7 @@ impl<'a> Manager<'a> {
         let mut any_guest = false;
         let supers = self.file.superusers();
         self.sync_sftp(shares, &supers, &mut outcome);
+        self.sync_nfs(shares, &mut outcome);
         for share in shares.iter().filter(|s| s.served_by("smb")) {
             match (self.check_folder)(&share.path) {
                 Ok(path) => {
@@ -1103,6 +1145,31 @@ impl<'a> Manager<'a> {
         let applied = self.samba.apply_generated(&globals, &sections, confirmed)?;
         outcome.warnings.extend(applied.warning);
         Ok(outcome)
+    }
+
+    /// NFS follows the shares too (only when a share uses it, or used it).
+    fn sync_nfs(&self, shares: &[ShareDef], outcome: &mut Outcome) {
+        let wanted = shares.iter().any(|s| s.served_by("nfs"));
+        if !wanted && !Path::new(crate::nfs::EXPORTS).exists() {
+            return;
+        }
+        let mut checked = Vec::new();
+        for share in shares.iter().filter(|s| s.served_by("nfs")) {
+            match (self.check_folder)(&share.path) {
+                Ok(path) => {
+                    let mut kept = share.clone();
+                    kept.path = path;
+                    checked.push(kept);
+                }
+                Err(why) => outcome
+                    .warnings
+                    .push(format!("share {:?} is not served by NFS: {why}", share.name)),
+            }
+        }
+        match crate::nfs::sync(self.samba.runner(), &checked) {
+            Ok(said) => outcome.warnings.extend(said),
+            Err(e) => outcome.warnings.push(e),
+        }
     }
 
     /// SFTP follows the shares too (only when a share uses it, or used it: else nothing is looked at).

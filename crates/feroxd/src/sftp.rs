@@ -594,6 +594,8 @@ mod tests {
             recycle: true,
             smb_encrypt: true,
             time_machine: false,
+            nfs_clients: std::collections::BTreeMap::new(),
+            nfs_squash: crate::nfs::Squash::Root,
             webdav_port: None,
             enabled: true,
             quota: None,

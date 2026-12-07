@@ -18,6 +18,7 @@ mod links;
 mod machine;
 mod metrics;
 mod names;
+mod nfs;
 mod permissions;
 mod power;
 mod prompt;

@@ -26,12 +26,14 @@ const SERVICES = [
   { id: "smb", label: "SMB", icon: "smb", byDefault: true },
   { id: "sftp", label: "SFTP", icon: "lock", byDefault: false },
   { id: "webdav", label: "WebDAV", icon: "network", byDefault: false },
+  { id: "nfs", label: "NFS", icon: "network", byDefault: false },
 ];
 
 export async function load() {
   // the folders worth suggesting come from the summary, which not everybody may see
-  const [samba, summary, accounts, sftp] = await Promise.all([api.samba(), api.summary().catch(() => null), api.accounts().catch(() => null), api.sftp().catch(() => null)]);
+  const [samba, summary, accounts, sftp, services] = await Promise.all([api.samba(), api.summary().catch(() => null), api.accounts().catch(() => null), api.sftp().catch(() => null), api.services().catch(() => null)]);
   samba.status.sftp_installed = Boolean(sftp && sftp.installed);
+  samba.status.nfs_installed = Boolean(services && services.some((s) => s.id === "nfs" && s.installed));
   return { samba, summary, accounts };
 }
 
@@ -52,6 +54,7 @@ function serviceReady(status, id) {
   if (id === "sftp") return status.sftp_installed;
   // served by Feroxd itself
   if (id === "webdav") return true;
+  if (id === "nfs") return status.nfs_installed;
   return false;
 }
 
@@ -196,6 +199,37 @@ function shareDialog(data, share, reload, volumes = []) {
   const fitDav = () => (webdavPart.hidden = !davBox.checked);
   davBox.addEventListener("change", fitDav);
   fitDav();
+  // NFS: one computer a line, HOST=r or HOST=rw (rw when nothing is said)
+  const nfsClients = h("textarea", { id: "f-nfs-clients", rows: "3", spellcheck: "false", placeholder: "192.168.1.0/24=rw" });
+  nfsClients.value = Object.entries((share && share.nfs_clients) || {})
+    .map(([who, right]) => `${who}=${right}`)
+    .join("\n");
+  const nfsSquash = h(
+    "select",
+    { id: "f-nfs-squash" },
+    ["root", "none", "all"].map((v) => h("option", { value: v }, t(`shares.f.nfs_squash_${v}`))),
+  );
+  nfsSquash.value = (share && share.nfs_squash) || "root";
+  const nfsValue = () => {
+    const out = {};
+    for (const line of nfsClients.value.split("\n").map((l) => l.trim()).filter(Boolean)) {
+      const at = line.lastIndexOf("=");
+      const right = at > 0 ? line.slice(at + 1).trim() : "rw";
+      out[(at > 0 ? line.slice(0, at) : line).trim()] = right === "r" ? "r" : "rw";
+    }
+    return out;
+  };
+  const nfsPart = h(
+    "div",
+    {},
+    h("h4", { class: "form-h" }, "NFS"),
+    field("f-nfs-clients", t("shares.f.nfs_clients"), nfsClients),
+    field("f-nfs-squash", t("shares.f.nfs_squash"), nfsSquash),
+  );
+  const nfsBox = services.find((s) => s.id === "nfs").box.input;
+  const fitNfs = () => (nfsPart.hidden = !nfsBox.checked);
+  nfsBox.addEventListener("change", fitNfs);
+  fitNfs();
   const confirm = cautious ? checkbox("f-confirm", t("shares.f.confirm"), false) : null;
 
   const body = h(
@@ -218,6 +252,7 @@ function shareDialog(data, share, reload, volumes = []) {
     timeMachine.row,
     confirm ? confirm.row : null,
     webdavPart,
+    nfsPart,
   );
 
   openDialog({
@@ -238,6 +273,8 @@ function shareDialog(data, share, reload, volumes = []) {
             recycle: recycle.input.checked,
             smb_encrypt: encrypt.input.checked,
             time_machine: timeMachine.input.checked,
+            nfs_clients: nfsValue(),
+            nfs_squash: nfsSquash.value,
             webdav_port: davPort.value.trim() ? Number(davPort.value) : null,
             enabled: share ? share.enabled !== false : true,
             quota: quotaBytes(),

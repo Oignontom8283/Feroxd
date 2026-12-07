@@ -12,6 +12,8 @@ fn share(name: &str, access: &[(&str, Right)]) -> ShareDef {
         recycle: false,
         smb_encrypt: false,
         time_machine: false,
+        nfs_clients: std::collections::BTreeMap::new(),
+        nfs_squash: crate::nfs::Squash::Root,
         webdav_port: None,
         enabled: true,
         quota: None,
@@ -394,6 +396,8 @@ fn the_recycle_bin_is_samba_s_own_and_needs_its_module() {
         recycle: true,
         smb_encrypt: false,
         time_machine: false,
+        nfs_clients: std::collections::BTreeMap::new(),
+        nfs_squash: crate::nfs::Squash::Root,
         ..share("Docs", &[("anna", Right::Write)])
     };
     // without the module: served, without a bin, and said
