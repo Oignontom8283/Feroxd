@@ -182,6 +182,10 @@ pub struct Config {
     pub recycle_days: u32,
     /// Size in MiB of the blocks files are sent and received in (1 to 64).
     pub transfer_block_mib: u32,
+    /// Answer multicast DNS: `NAME.local` and the services of the shares (Mac, Linux, recent Windows).
+    pub mdns: bool,
+    /// Answer WS-Discovery: the machine in the "Network" of Windows Explorer.
+    pub wsd: bool,
 }
 
 impl Default for Config {
@@ -214,6 +218,8 @@ impl Default for Config {
             log_max_megabytes: 20,
             recycle_days: 7,
             transfer_block_mib: 25,
+            mdns: true,
+            wsd: true,
         }
     }
 }
@@ -513,6 +519,10 @@ pub struct Settings {
     pub recycle_days: u32,
     /// Size in MiB of the blocks of the transfers.
     pub transfer_block_mib: u32,
+    /// Multicast DNS is answered.
+    pub mdns: bool,
+    /// WS-Discovery is answered.
+    pub wsd: bool,
     /// Certificate for HTTPS, if one is set.
     pub cert: Option<String>,
     /// Key of the certificate.
@@ -549,6 +559,8 @@ impl Config {
             log_max_megabytes: self.log_max_megabytes,
             recycle_days: self.recycle_days,
             transfer_block_mib: self.transfer_block_mib,
+            mdns: self.mdns,
+            wsd: self.wsd,
             cert: self.cert.as_ref().map(|p| p.display().to_string()),
             cert_key: self.cert_key.as_ref().map(|p| p.display().to_string()),
             certificate: self.certificate.clone(),
@@ -632,6 +644,11 @@ password = \"{password}\"
 # Size in MiB of the blocks files are sent and received in by the web interface (1 to 64). A proxy that limits a
 # request (Cloudflare: 100 MB) needs blocks under that limit.
 # transfer_block_mib = 25
+
+# Being found on the network: multicast DNS (NAME.local and the services of the shares, for Mac, Linux and recent
+# Windows) and WS-Discovery (the machine in the \"Network\" of Windows Explorer).
+# mdns = true
+# wsd = true
 "
     )
 }
@@ -689,6 +706,8 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("log_max_megabytes", false),
     ("recycle_days", false),
     ("transfer_block_mib", true),
+    ("mdns", true),
+    ("wsd", true),
     // the certificate is replaced at once while HTTPS runs; starting or stopping HTTPS needs a restart
     ("certificate", true),
     ("https_bind", false),

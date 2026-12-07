@@ -38,6 +38,8 @@ const FIELDS = [
   ["log_max_megabytes", "number", "settings.log_mb", "settings.h.zero"],
   ["recycle_days", "number", "settings.recycle_days", "settings.h.recycle"],
   ["transfer_block_mib", "number", "settings.block_mib", "settings.h.block"],
+  ["mdns", "bool", "settings.mdns", ""],
+  ["wsd", "bool", "settings.wsd", ""],
   ["state_dir", "text", "settings.state_dir", ""],
   ["updates.enabled", "bool", "updates.enabled", ""],
   ["updates.interval_days", "number", "settings.upd_days", ""],

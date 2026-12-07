@@ -275,6 +275,15 @@ pub fn run(config_path: &Path) -> ExitCode {
                 tokio::time::sleep(crate::metrics::INTERVAL).await;
             }
         });
+        // being found on the network (multicast DNS, WS-Discovery): with or without the web interface
+        tokio::spawn(crate::discovery::run(
+            state.clone(),
+            config_path.to_owned(),
+            crate::discovery::Ports {
+                http: (web && http_mode == crate::config::HttpMode::Serve).then(|| addr.port()),
+                https: web.then(|| https.map(|a| a.port())).flatten(),
+            },
+        ));
         if !web {
             journal.info(
                 "web",
@@ -506,7 +515,7 @@ fn redirect_to_https(port: u16) -> axum::Router {
     )
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
