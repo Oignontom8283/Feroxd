@@ -205,6 +205,20 @@ fn a_conflict_replaces_a_file_merges_a_folder_and_never_mixes_them() {
     assert!(root.join("d/f").is_dir() && root.join("f").is_file());
     // a folder is not merged into itself
     assert!(share.move_to("b", "b/a", true).is_err());
+    // a copy that is stopped leaves nothing at the destination
+    std::fs::write(root.join("big"), vec![7_u8; 9 << 20]).unwrap();
+    assert_eq!(share.bytes_of("big").unwrap(), 9 << 20);
+    let stopped = share.copy_watched("big", &share, "d/big", owner, false, &mut |_| false);
+    assert!(stopped.is_err());
+    assert_eq!(std::fs::read_dir(root.join("d")).unwrap().count(), 1);
+    let mut seen = 0;
+    share
+        .copy_watched("big", &share, "d/big", owner, false, &mut |n| {
+            seen += n;
+            true
+        })
+        .unwrap();
+    assert_eq!(seen, 9 << 20);
     // a move without conflict is a plain rename
     share.move_to("f", "d/g", false).unwrap();
     assert_eq!(std::fs::read_to_string(root.join("d/g")).unwrap(), "file");

@@ -426,7 +426,7 @@ export function explorerView(data, ctx) {
       const landed = list.map((p) => names[p] || p.split("/").pop());
       await refresh(to === path ? landed : null);
     } catch (err) {
-      toast(err.message, "error");
+      if (!err.cancelled) toast(err.message, "error");
       await refresh();
     }
   }

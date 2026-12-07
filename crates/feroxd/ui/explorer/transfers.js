@@ -10,7 +10,7 @@
 
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
-import { api } from "../api.js";
+import { api, setTaskFollower } from "../api.js";
 import * as fmt from "../format.js";
 import { openFloating } from "../components.js";
 import { call } from "../transfer/http.js";
@@ -113,7 +113,7 @@ export function download(item) {
 
 /**
  * Follows a task of the server (an archive being made or opened) in the same window: its progress, a button to stop
- * it. `done(ok, error)` is called at the end; when it answers true, a failure leaves the list.
+ * it. `done(ok, error, cancelled)` is called at the end; when it answers true, a failure leaves the list.
  */
 export function track({ task, title, done }) {
   const job = fresh({ op: true, kind: "op", task, path: title, share: "", file: { size: 100 }, state: "sending", done });
@@ -126,19 +126,40 @@ export function track({ task, title, done }) {
       if (st.state === "running") {
         setTimeout(poll, 600);
       } else {
-        job.state = st.state === "succeeded" ? "done" : job.state === "cancelled" ? "cancelled" : "failed";
+        const cancelled = job.state === "cancelled";
+        job.state = st.state === "succeeded" ? "done" : cancelled ? "cancelled" : "failed";
         job.error = st.detail || "";
         if (job.state !== "failed") forget(job);
         // a failure the caller takes care of (a password to ask) leaves the list
-        if (done && done(job.state === "done", job.error) === true && job.state === "failed") forget(job);
+        if (done && done(job.state === "done", job.error, cancelled) === true && job.state === "failed") forget(job);
       }
     } catch (e) {
       job.state = "failed";
       job.error = e.message;
+      if (done) done(false, job.error, false);
     }
     queueDraw();
   };
   poll();
+}
+
+// a copy or a move that takes long is shown here; who asked for it waits for its end (and says what went wrong)
+setTaskFollower(
+  ({ task, title }) =>
+    new Promise((resolve, reject) => {
+      const done = (ok, error, cancelled) => {
+        if (ok) resolve();
+        else reject(Object.assign(new Error(error), { cancelled }));
+        return true;
+      };
+      track({ task, title, done });
+    }),
+);
+
+/** Shows again what was still going on when the page was left. */
+async function resume() {
+  const running = await api.myTasks().catch(() => []);
+  for (const { task, title } of running) if (!jobs.some((j) => j.task === task)) track({ task, title });
 }
 
 /** The button of the header bar that brings the window back; hidden while there is nothing in the list. */
@@ -147,6 +168,7 @@ export function transfersButton() {
     reopenCount = h("span");
     reopenButton = h("button", { type: "button", class: "tr-reopen", title: t("tr.title"), "aria-label": t("tr.title") }, icon("upload"), reopenCount);
     reopenButton.addEventListener("click", show);
+    resume();
   }
   syncButton();
   return reopenButton;
@@ -170,9 +192,9 @@ function forget(job) {
   queueDraw();
 }
 
-/** Whether something is being sent (the page asks before it is left). */
+/** Whether something is being transferred (the page asks before it is left; the operations of the server go on). */
 export function busy() {
-  return jobs.some((j) => j.state === "sending" || j.state === "waiting");
+  return jobs.some((j) => !j.op && (j.state === "sending" || j.state === "waiting"));
 }
 
 window.addEventListener("beforeunload", (e) => {

@@ -132,6 +132,8 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
 
 ## Uploading and downloading
 
+- A **copy or a move** that takes more than a moment goes on in the **Transfers and operations** window, with its
+  progress and a button to stop it. It goes on if the page is closed. A file appears at its destination once whole.
 - **Drop files or folders** from your computer onto the list (or use **Upload**). They are sent three at a time, cut
   into blocks (25 MiB by default, `transfer_block_mib` in [configuration.md](configuration.md)): a proxy that limits the size or the duration of a request (Cloudflare: 100 MB) is no
   obstacle. Each block is checked on arrival against its SHA-256 fingerprint; a damaged block is sent again. A

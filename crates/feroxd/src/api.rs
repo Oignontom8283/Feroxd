@@ -39,6 +39,8 @@ pub struct AppState {
     pub journal: Journal,
     /// Tasks started from the interface.
     pub tasks: TaskRegistry,
+    /// What is being pasted now (share and path), so that it is not written twice at once.
+    pub(crate) pasting: Mutex<std::collections::HashSet<String>>,
     /// Logged-in browsers.
     pub sessions: Sessions,
     /// Limit on password guessing.
@@ -302,6 +304,7 @@ impl AppState {
     ) -> Shared {
         Arc::new(Self {
             tasks: TaskRegistry::new(journal.clone()),
+            pasting: Mutex::default(),
             journal,
             sessions: Sessions::new(session_ttl),
             limiter: LoginLimiter::new(
@@ -479,6 +482,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/me/shares", get(my_shares))
         .route("/api/services/{id}/{action}", post(service_act))
         .route("/api/tasks", get(tasks))
+        .route("/api/me/tasks", get(my_tasks))
         .route("/api/me/tasks/{id}", get(my_task))
         .route("/api/me/tasks/{id}/cancel", post(my_task_cancel))
         .route(
@@ -1769,6 +1773,28 @@ fn own_task(state: &AppState, who: &Authed, id: u32) -> Result<feroxd_core::task
         .get(feroxd_core::tasks::TaskId(id))
         .filter(|t| t.owner.as_deref() == Some(who.user.as_str()))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such task of yours"))
+}
+
+#[derive(Serialize)]
+struct Running {
+    task: u32,
+    title: String,
+}
+
+/// What the person started and is still going on (a page that was closed shows it again).
+async fn my_tasks(State(state): State<Shared>, who: Authed) -> Json<Vec<Running>> {
+    Json(
+        state
+            .tasks
+            .list()
+            .into_iter()
+            .filter(|t| !t.state.is_finished() && t.owner.as_deref() == Some(who.user.as_str()))
+            .map(|t| Running {
+                task: t.id.0,
+                title: t.title,
+            })
+            .collect(),
+    )
 }
 
 /// A task the person started (an archive being made…): where it stands.

@@ -65,6 +65,12 @@ function upload(url, data, onProgress) {
   });
 }
 
+let follower = null;
+/** Who shows an operation of the server that goes on after its request: given {task, title}, resolves at its end. */
+export function setTaskFollower(follow) {
+  follower = follow;
+}
+
 export const api = {
   health: () => request("GET", "/api/health"),
   login: (username, password, code = "") => request("POST", "/api/login", { username, password, code }),
@@ -110,7 +116,12 @@ export const api = {
   sizeOf: (share, path, names = null) => request("GET", `/api/files/${encodeURIComponent(share)}/size?path=${encodeURIComponent(path)}${names ? `&names=${encodeURIComponent(JSON.stringify(names))}` : ""}`),
   binInfo: (share) => request("GET", `/api/files/${encodeURIComponent(share)}/bin`),
   emptyBin: (share) => request("DELETE", `/api/files/${encodeURIComponent(share)}/bin`),
-  pasteFiles: (share, body) => request("POST", `/api/files/${encodeURIComponent(share)}/paste`, body),
+  pasteFiles: async (share, body) => {
+    const answer = await request("POST", `/api/files/${encodeURIComponent(share)}/paste`, body);
+    if (answer && answer.task !== undefined && follower) await follower(answer);
+    return answer;
+  },
+  myTasks: () => request("GET", "/api/me/tasks"),
   uploadFile: (share, path, data, replace = false, onProgress = null) => upload(`/api/files/${encodeURIComponent(share)}/upload?path=${encodeURIComponent(path)}&replace=${replace}`, data, onProgress),
   explorerPrefs: () => request("GET", "/api/me/explorer"),
   setExplorerPrefs: (prefs) => request("PUT", "/api/me/explorer", prefs),

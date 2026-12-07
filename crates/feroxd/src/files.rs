@@ -476,6 +476,47 @@ impl Share {
         owner: Owner,
         replace: bool,
     ) -> Result<(), FileError> {
+        self.copy_watched(from, target, to, owner, replace, &mut |_| true)
+    }
+
+    /// How many bytes the files at `path` hold (what a copy of it has to move).
+    ///
+    /// # Errors
+    /// If the path is not acceptable, or it cannot be read.
+    pub fn bytes_of(&self, path: &str) -> Result<u64, FileError> {
+        match self.kind_at(path)? {
+            Some(rustix::fs::FileType::RegularFile) => Ok(self
+                .open_file(path)?
+                .metadata()
+                .map_err(|e| from_io(path, &e))?
+                .len()),
+            Some(rustix::fs::FileType::Directory) => {
+                let mut total = 0;
+                for entry in self.list(path)? {
+                    if entry.kind == "dir" || entry.kind == "file" {
+                        total += self.bytes_of(&format!("{path}/{}", entry.name))?;
+                    }
+                }
+                Ok(total)
+            }
+            _ => Ok(0),
+        }
+    }
+
+    /// As [`Self::copy_replacing`], telling `watch` how many more bytes were written; the copy stops when it answers
+    /// false. A file takes its name only once whole.
+    ///
+    /// # Errors
+    /// As [`Self::copy_replacing`], or when `watch` stopped it.
+    pub fn copy_watched(
+        &self,
+        from: &str,
+        target: &Share,
+        to: &str,
+        owner: Owner,
+        replace: bool,
+        watch: &mut dyn FnMut(u64) -> bool,
+    ) -> Result<(), FileError> {
         let names = self.names(from)?;
         let joined = names.join("/");
         let meta = rustix::fs::statat(
@@ -516,12 +557,13 @@ impl Share {
             }
             for entry in self.list(from)? {
                 if entry.kind == "dir" || entry.kind == "file" {
-                    self.copy_replacing(
+                    self.copy_watched(
                         &format!("{from}/{}", entry.name),
                         target,
                         &format!("{to}/{}", entry.name),
                         owner,
                         replace,
+                        watch,
                     )?;
                 }
             }
@@ -529,37 +571,55 @@ impl Share {
         } else if kind == rustix::fs::FileType::RegularFile {
             let mut src = self.open_file(from)?;
             match target.kind_at(to)? {
-                None => {
-                    let mut dst = target.create_file(to, false, owner)?;
-                    io::copy(&mut src, &mut dst).map_err(|e| from_io(to, &e))?;
-                    Ok(())
+                None => {}
+                Some(rustix::fs::FileType::RegularFile) if replace => {}
+                Some(rustix::fs::FileType::RegularFile) => {
+                    return Err(FileError::Exists(format!(
+                        "{to}: something with this name is already there"
+                    )));
                 }
-                Some(rustix::fs::FileType::RegularFile) if replace => {
-                    // written under a hidden name beside it, then put in its place: the old file stays whole until then
-                    let (dir, name) = target.parent(to)?;
-                    let temp = format!(".{name}.feroxd-{}", std::process::id());
-                    let temp_path = match to.trim_matches('/').rsplit_once('/') {
-                        Some((d, _)) => format!("{d}/{temp}"),
-                        None => temp.clone(),
-                    };
-                    let written = (|| {
-                        let mut dst = target.create_file(&temp_path, true, owner)?;
-                        io::copy(&mut src, &mut dst).map_err(|e| from_io(to, &e))?;
-                        rustix::fs::renameat(dir.as_fd(), temp.as_str(), dir.as_fd(), name)
-                            .map_err(|e| from_errno(to, e))
-                    })();
-                    if written.is_err() {
-                        let _ = rustix::fs::unlinkat(dir.as_fd(), temp.as_str(), AtFlags::empty());
-                    }
-                    written
+                Some(_) => {
+                    return Err(FileError::Exists(format!(
+                        "{to}: a folder and a file cannot replace each other"
+                    )));
                 }
-                Some(rustix::fs::FileType::RegularFile) => Err(FileError::Exists(format!(
-                    "{to}: something with this name is already there"
-                ))),
-                Some(_) => Err(FileError::Exists(format!(
-                    "{to}: a folder and a file cannot replace each other"
-                ))),
             }
+            // written under a hidden name beside it, then put in its place: nobody sees half a file, and what it
+            // replaces stays whole until then
+            static COPIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (dir, name) = target.parent(to)?;
+            let short: String = name.chars().take(60).collect();
+            let temp = format!(".{short}.feroxd-{}-{n}", std::process::id());
+            let temp_path = match to.trim_matches('/').rsplit_once('/') {
+                Some((d, _)) => format!("{d}/{temp}"),
+                None => temp.clone(),
+            };
+            let written = (|| {
+                let mut dst = target.create_file(&temp_path, true, owner)?;
+                loop {
+                    // a piece at a time (the kernel copies it itself), so that it can be followed and stopped
+                    let got = io::copy(&mut io::Read::take(&mut src, 4 << 20), &mut dst)
+                        .map_err(|e| from_io(to, &e))?;
+                    if !watch(got) {
+                        return Err(FileError::Invalid("cancelled".to_owned()));
+                    }
+                    if got == 0 {
+                        break;
+                    }
+                }
+                if !replace && target.kind_at(to)?.is_some() {
+                    return Err(FileError::Exists(format!(
+                        "{to}: something with this name is already there"
+                    )));
+                }
+                rustix::fs::renameat(dir.as_fd(), temp.as_str(), dir.as_fd(), name)
+                    .map_err(|e| from_errno(to, e))
+            })();
+            if written.is_err() {
+                let _ = rustix::fs::unlinkat(dir.as_fd(), temp.as_str(), AtFlags::empty());
+            }
+            written
         } else {
             Ok(())
         }

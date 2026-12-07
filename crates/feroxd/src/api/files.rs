@@ -2265,21 +2265,92 @@ struct PasteBody {
     names: std::collections::BTreeMap<String, String>,
 }
 
+/// One thing to paste: where it is, where it goes, whether what is there is replaced.
+struct Piece {
+    from: String,
+    to: String,
+    replace: bool,
+}
+
+/// A paste that was checked and is ready to be done.
+struct Paste {
+    source: crate::files::Share,
+    target: crate::files::Share,
+    owner: crate::files::Owner,
+    pieces: Vec<Piece>,
+    /// The things are cut inside one share: they are renamed, nothing is copied.
+    renames: bool,
+    cut: bool,
+}
+
+impl Paste {
+    fn run(&self, task: &feroxd_core::tasks::TaskHandle) -> Result<(), crate::files::FileError> {
+        let mut total = 0;
+        if !self.renames {
+            for p in &self.pieces {
+                total += self.source.bytes_of(&p.from)?;
+            }
+            task.progress(0);
+        }
+        let (mut done, mut shown) = (0_u64, 0_u64);
+        for p in &self.pieces {
+            if self.renames {
+                self.target.move_to(&p.from, &p.to, p.replace)?;
+                continue;
+            }
+            self.source.copy_watched(
+                &p.from,
+                &self.target,
+                &p.to,
+                self.owner,
+                p.replace,
+                &mut |more| {
+                    done += more;
+                    let percent = (done * 100).checked_div(total).unwrap_or(0).min(99);
+                    if percent != shown {
+                        shown = percent;
+                        task.progress(u8::try_from(percent).unwrap_or(99));
+                    }
+                    !task.cancel_asked()
+                },
+            )?;
+            if self.cut {
+                self.source.delete(&p.from)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct Pasted {
+    ok: bool,
+    /// The task that goes on, when it is not over yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+}
+
+/// How long the answer of a paste waits for it to end before it hands over a task to follow.
+const PASTE_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+
 /// Copies (or moves) things into a folder, from this share or another. Nothing is replaced unless asked for, path by
-/// path (`replace`); a thing can take another name there (`names`).
+/// path (`replace`); a thing can take another name there (`names`). What takes long goes on as a task.
 async fn paste(
     State(state): State<Shared>,
     who: Authed,
     Path(name): Path<String>,
     Json(b): Json<PasteBody>,
-) -> Result<Json<Changed>, ApiError> {
+) -> Result<Json<Pasted>, ApiError> {
     who.require(&state, "files.browse")?;
-    blocking(move || {
+    let (task, title, ended) = blocking(move || {
         let (target, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
         let same = b.from_share.eq_ignore_ascii_case(&name);
         let need = if b.cut { Right::Write } else { Right::Read };
         let (source, _, _) = open_share(&state, &who.user, &b.from_share, need)?;
         let to = b.to.trim_matches('/');
+        let mut pieces = Vec::new();
         for p in &b.paths {
             let leaf = match b.names.get(p) {
                 Some(n) => {
@@ -2293,28 +2364,105 @@ async fn paste(
             } else {
                 format!("{to}/{leaf}")
             };
-            let replace = b.replace.contains(p);
+            // pasted where it already is: nothing to do (Windows makes a copy named "- Copy"; the interface asks)
             if same && dest.trim_matches('/') == p.trim_matches('/') {
-                // pasted where it already is: nothing to do (Windows makes a copy named "- Copy"; the interface asks)
                 continue;
             }
-            if same && b.cut {
-                target.move_to(p, &dest, replace).map_err(file_error)?;
-            } else {
-                source
-                    .copy_replacing(p, &target, &dest, owner, replace)
-                    .map_err(file_error)?;
-                if b.cut {
-                    source.delete(p).map_err(file_error)?;
+            pieces.push(Piece {
+                from: p.clone(),
+                to: dest,
+                replace: b.replace.contains(p),
+            });
+        }
+        let place = if to.is_empty() {
+            name.clone()
+        } else {
+            format!("{name}/{to}")
+        };
+        let first = pieces.first().map_or("", |p| {
+            p.from.trim_matches('/').rsplit('/').next().unwrap_or("")
+        });
+        let more = match pieces.len() {
+            0 | 1 => String::new(),
+            n => format!(" +{}", n - 1),
+        };
+        let title = format!("{first}{more} → {place}");
+        // the same thing is not written twice at once
+        let keys: Vec<String> = pieces
+            .iter()
+            .map(|p| format!("{}/{}", name.to_lowercase(), p.to))
+            .collect();
+        {
+            let mut busy = state
+                .pasting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(key) = keys.iter().find(|k| busy.contains(*k)) {
+                let leaf = key.rsplit('/').next().unwrap_or(key);
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    format!("{leaf}: it is already being copied there"),
+                ));
+            }
+            busy.extend(keys.iter().cloned());
+        }
+        let paste = Paste {
+            source,
+            target,
+            owner,
+            pieces,
+            renames: same && b.cut,
+            cut: b.cut,
+        };
+        let task = state.tasks.start_for(&title, &who.user);
+        let id = task.id().0;
+        task.log(if b.cut { "move" } else { "copy" });
+        let (say, ended) = tokio::sync::oneshot::channel();
+        let state = state.clone();
+        std::thread::spawn(move || {
+            let outcome = paste.run(&task);
+            {
+                let mut busy = state
+                    .pasting
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for key in &keys {
+                    busy.remove(key);
                 }
             }
-        }
-        Ok(Json(Changed {
-            ok: true,
-            warning: None,
-        }))
+            match &outcome {
+                Ok(()) => task.succeed(),
+                Err(_) if task.cancel_asked() => task.stop("cancelled"),
+                Err(e) => task.fail(&e.to_string()),
+            }
+            // nobody waits any more once the answer is gone
+            let _ = say.send(outcome);
+        });
+        Ok((id, title, ended))
     })
-    .await
+    .await?;
+    match tokio::time::timeout(PASTE_WAIT, ended).await {
+        Ok(outcome) => {
+            outcome
+                .map_err(|_| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "the copy was interrupted",
+                    )
+                })?
+                .map_err(file_error)?;
+            Ok(Json(Pasted {
+                ok: true,
+                task: None,
+                title: None,
+            }))
+        }
+        Err(_) => Ok(Json(Pasted {
+            ok: true,
+            task: Some(task),
+            title: Some(title),
+        })),
+    }
 }
 
 #[cfg(test)]
