@@ -11,6 +11,7 @@ fn share(name: &str, access: &[(&str, Right)]) -> ShareDef {
         // the recycle bin has its own test
         recycle: false,
         smb_encrypt: false,
+        time_machine: false,
         webdav_port: None,
         enabled: true,
         quota: None,
@@ -346,7 +347,7 @@ fn the_shares_made_before_are_imported_once() {
 
 #[test]
 fn in_a_prepared_folder_samba_works_as_the_group_of_the_shares() {
-    let s = samba_section_in(&share("A", &[("anna", Right::Write)]), true, false);
+    let s = samba_section_in(&share("A", &[("anna", Right::Write)]), true, false, false);
     for (k, v) in [
         ("force group", "feroxd"),
         ("create mask", "0664"),
@@ -392,6 +393,7 @@ fn the_recycle_bin_is_samba_s_own_and_needs_its_module() {
     let with_bin = ShareDef {
         recycle: true,
         smb_encrypt: false,
+        time_machine: false,
         ..share("Docs", &[("anna", Right::Write)])
     };
     // without the module: served, without a bin, and said
@@ -416,7 +418,7 @@ fn the_recycle_bin_is_samba_s_own_and_needs_its_module() {
         bench.include()
     );
     // with it: each account its bin, kept as the folders were, hidden
-    let s = samba_section_in(&with_bin, true, true);
+    let s = samba_section_in(&with_bin, true, true, false);
     let p = params(&s);
     let get = |k: &str| p.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
     assert_eq!(get("vfs objects").as_deref(), Some("recycle"));
@@ -428,7 +430,8 @@ fn the_recycle_bin_is_samba_s_own_and_needs_its_module() {
         params(&samba_section_in(
             &share("Tmp", &[("anna", Right::Write)]),
             true,
-            true
+            true,
+            false
         ))
         .iter()
         .all(|(k, _)| !k.starts_with("recycle"))
@@ -449,25 +452,25 @@ fn the_recycle_bin_is_samba_s_own_and_needs_its_module() {
 fn smb3_signing_and_encryption_are_written_and_a_guest_share_is_spared() {
     let mut photos = share("Photos", &[("anna", Right::Write)]);
     photos.smb_encrypt = true;
-    let section = samba_section_in(&photos, false, false);
+    let section = samba_section_in(&photos, false, false, false);
     assert_eq!(section.get("server smb encrypt"), Some("required"));
     photos.guest = true;
-    let section = samba_section_in(&photos, false, false);
+    let section = samba_section_in(&photos, false, false, false);
     assert_eq!(
         section.get("server smb encrypt"),
         None,
         "a guest has no key"
     );
     let on = SmbSettings { signing: true };
-    let g = samba_globals(on, false);
+    let g = samba_globals(on, false, false);
     assert!(g.contains(&("server min protocol".to_owned(), "SMB3".to_owned())));
     assert!(g.contains(&("server signing".to_owned(), "mandatory".to_owned())));
-    let g = samba_globals(on, true);
+    let g = samba_globals(on, true, false);
     assert!(
         g.contains(&("server signing".to_owned(), "auto".to_owned())),
         "a guest share is served"
     );
-    let g = samba_globals(SmbSettings { signing: false }, false);
+    let g = samba_globals(SmbSettings { signing: false }, false, false);
     assert!(
         g.contains(&("server min protocol".to_owned(), "SMB3".to_owned())),
         "SMB 3 always"
@@ -663,4 +666,36 @@ fn the_size_of_a_share_is_written_as_a_short_text_and_read_back() {
         "{text}"
     );
     assert_eq!(file.reload().unwrap()[0].quota, Some(500 << 20));
+}
+
+#[test]
+fn time_machine_loads_the_apple_extensions_on_every_share_and_spares_its_bin() {
+    let mut backups = share("Backups", &[("anna", Right::Write)]);
+    backups.time_machine = true;
+    backups.recycle = true;
+    backups.quota = Some(500 << 30);
+    let s = samba_section_in(&backups, false, true, true);
+    assert_eq!(s.get("vfs objects"), Some("catia fruit streams_xattr"), "no bin: Time Machine deletes all the time");
+    assert_eq!(s.get("fruit:time machine"), Some("yes"));
+    assert_eq!(s.get("fruit:time machine max size"), Some("500G"));
+    // the other shares get the extensions too, with their bin
+    let mut docs = share("Docs", &[("anna", Right::Write)]);
+    docs.recycle = true;
+    let s = samba_section_in(&docs, false, true, true);
+    assert_eq!(s.get("vfs objects"), Some("catia fruit streams_xattr recycle"));
+    assert_eq!(s.get("fruit:time machine"), None);
+    // without the modules: nothing of Apple
+    let s = samba_section_in(&backups, false, true, false);
+    assert_eq!(s.get("vfs objects"), Some("recycle"));
+    assert_eq!(s.get("fruit:time machine"), None);
+    let g = samba_globals(SmbSettings { signing: true }, false, true);
+    assert!(g.contains(&("fruit:metadata".to_owned(), "stream".to_owned())));
+    assert!(!samba_globals(SmbSettings { signing: true }, false, false).iter().any(|(k, _)| k.starts_with("fruit:")));
+    // the file says it only when it is on
+    let bench = Bench::new(true);
+    let file = bench.file();
+    file.save(&[backups, docs]).unwrap();
+    let text = std::fs::read_to_string(bench.dir.path().join("shares.toml")).unwrap();
+    assert_eq!(text.matches("time_machine = true").count(), 1, "{text}");
+    assert!(file.reload().unwrap().iter().find(|s| s.name == "Backups").unwrap().time_machine);
 }

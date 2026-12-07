@@ -2859,6 +2859,9 @@ struct ShareBody {
     /// Samba: the traffic is encrypted.
     #[serde(default = "yes")]
     smb_encrypt: bool,
+    /// Samba: Time Machine may back up into it.
+    #[serde(default)]
+    time_machine: bool,
     /// WebDAV: a port of its own for this share.
     #[serde(default)]
     webdav_port: Option<u16>,
@@ -2893,6 +2896,7 @@ impl ShareBody {
                 access: self.access,
                 recycle: self.recycle,
                 smb_encrypt: self.smb_encrypt,
+                time_machine: self.time_machine,
                 webdav_port: self.webdav_port,
                 enabled: self.enabled,
                 quota: self.quota,
