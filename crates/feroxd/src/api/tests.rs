@@ -3254,6 +3254,12 @@ async fn webdav_serves_the_shares_of_a_person_with_their_rights() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
+    let csp = r.headers().get("content-security-policy").unwrap();
+    assert!(csp.to_str().unwrap().starts_with("sandbox"), "{csp:?}");
+    assert_eq!(
+        r.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
     assert_eq!(
         &r.into_body().collect().await.unwrap().to_bytes()[..],
         b"hello"

@@ -592,7 +592,20 @@ async fn webdav_first(
 ) -> Response {
     let path = request.uri().path();
     if path == crate::webdav::PREFIX || path.starts_with(&format!("{}/", crate::webdav::PREFIX)) {
-        return webdav(state, request, None).await;
+        let mut response = webdav(state, request, None).await;
+        // what a share holds is shown as an inert document on the origin of the interface: a page that a share
+        // holds cannot run a script there, whoever opens it
+        let h = response.headers_mut();
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'"),
+        );
+        h.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
     }
     next.run(request).await
 }
