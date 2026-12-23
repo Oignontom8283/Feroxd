@@ -391,3 +391,24 @@ fn a_link_in_the_middle_of_a_path_hides_what_is_behind_it() {
     assert!(!s.is_plain_dir("x") && !s.is_plain_dir("inside"));
     assert!(!s.is_plain_dir("photos/a.txt"));
 }
+
+#[test]
+fn a_pipe_is_refused_at_once_and_a_wildcard_search_stays_fast() {
+    let (d, s) = share();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        d.path().join("pipe"),
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o644),
+        0,
+    )
+    .unwrap();
+    assert!(matches!(s.open_file("pipe"), Err(FileError::Invalid(_))));
+    assert!(s.open_write("pipe").is_err());
+    let name = "a".repeat(60);
+    let started = std::time::Instant::now();
+    assert!(!matches(&name, "*a*a*a*a*a*a*a*a*a*b"));
+    assert!(matches(&name, "*a*a*a*a*a*a*a*a*a*a"));
+    assert!(matches("abc", "a*c") && matches("abc", "*") && !matches("abc", "a*d"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}

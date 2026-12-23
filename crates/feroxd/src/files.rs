@@ -295,7 +295,8 @@ impl Share {
         let fd = rustix::fs::openat2(
             self.root.as_fd(),
             names.join("/").as_str(),
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            // NONBLOCK: opening a pipe waits for the other end for ever, a file does not mind
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
             BENEATH,
         )
@@ -342,7 +343,7 @@ impl Share {
         let fd = rustix::fs::openat2(
             self.root.as_fd(),
             names.join("/").as_str(),
-            OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
             Mode::empty(),
             BENEATH,
         )
@@ -975,14 +976,26 @@ pub fn matches(name: &str, query: &str) -> bool {
     if !query.contains(['*', '?']) {
         return query.split_whitespace().all(|w| name.contains(w));
     }
+    // two pointers, going back to the last `*` only: never more than the length of the name times that of the query
     fn glob(n: &[char], q: &[char]) -> bool {
-        match (q.first(), n.first()) {
-            (None, None) => true,
-            (Some('*'), _) => glob(n, &q[1..]) || (!n.is_empty() && glob(&n[1..], q)),
-            (Some('?'), Some(_)) => glob(&n[1..], &q[1..]),
-            (Some(a), Some(b)) if a == b => glob(&n[1..], &q[1..]),
-            _ => false,
+        let (mut i, mut j) = (0, 0);
+        let mut star: Option<(usize, usize)> = None;
+        while i < n.len() {
+            if j < q.len() && (q[j] == '?' || q[j] == n[i]) {
+                i += 1;
+                j += 1;
+            } else if j < q.len() && q[j] == '*' {
+                star = Some((i, j));
+                j += 1;
+            } else if let Some((si, sj)) = star {
+                star = Some((si + 1, sj));
+                i = si + 1;
+                j = sj + 1;
+            } else {
+                return false;
+            }
         }
+        q[j..].iter().all(|c| *c == '*')
     }
     let n: Vec<char> = name.chars().collect();
     let q: Vec<char> = query.chars().collect();
