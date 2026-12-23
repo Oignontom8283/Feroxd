@@ -412,3 +412,24 @@ fn a_pipe_is_refused_at_once_and_a_wildcard_search_stays_fast() {
     assert!(matches("abc", "a*c") && matches("abc", "*") && !matches("abc", "a*d"));
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
 }
+
+#[test]
+fn what_a_person_can_cause_is_an_answer_and_not_a_fault() {
+    let (_d, s) = share();
+    // a file where a folder is expected
+    assert!(matches!(
+        s.make_dir("readme.md/inside", NOBODY),
+        Err(FileError::NotFound(_))
+    ));
+    assert!(matches!(
+        s.delete("readme.md/inside"),
+        Err(FileError::NotFound(_))
+    ));
+    // a name that is too long
+    let long = "n".repeat(300);
+    assert!(s.make_dir(&long, NOBODY).is_err());
+    assert!(!matches!(
+        s.make_dir(&long, NOBODY),
+        Err(FileError::Failed(_))
+    ));
+}

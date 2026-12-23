@@ -2541,6 +2541,23 @@ async fn guessing_the_code_of_an_account_from_everywhere_closes_it_for_a_while()
     assert!(headers.get("set-cookie").is_none());
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn asking_for_an_account_that_has_no_login_is_a_404() {
+    let (app, _dir, admin, _anna) = app_with_anna().await;
+    let body = serde_json::json!({ "password_level": null });
+    let (status, _, answer) = send(
+        &app,
+        request(
+            "PUT",
+            "/api/users/nobody/requirements",
+            Some(&admin),
+            Some(body),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+}
+
 // ------------------------------------------------------------------------------------------------- the explorer
 
 async fn body_text(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {

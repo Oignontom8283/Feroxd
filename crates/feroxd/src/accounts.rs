@@ -479,10 +479,7 @@ impl<'a> Accounts<'a> {
     pub fn overview(&self) -> Result<Overview, AccountError> {
         let (passwd, group) = self.read()?;
         let samba_users = self.samba_users();
-        let logins = self
-            .web
-            .all()
-            .map_err(|e| AccountError::new(ErrorKind::Failed, e))?;
+        let logins = self.web.all().map_err(from_web)?;
         let login_of = |name: &str| logins.get(name);
         let private = |g: &GroupLine| passwd.iter().any(|u| u.name == g.name && u.gid == g.gid);
         let mut users: Vec<UserInfo> = passwd
@@ -800,9 +797,7 @@ impl<'a> Accounts<'a> {
 
     /// Records the password of the interface of a user.
     fn keep_login(&self, name: &str, hash: &str) -> Result<(), AccountError> {
-        self.web
-            .set_password_hash(name, hash)
-            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+        self.web.set_password_hash(name, hash).map_err(from_web)
     }
 
     /// The password policy of an account: the global one, as the account's own requirement changes it.
@@ -836,9 +831,7 @@ impl<'a> Accounts<'a> {
             ));
         }
         self.set_password_rule(actor, target, rule)?;
-        self.web
-            .set_totp_rule(target, totp)
-            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+        self.web.set_totp_rule(target, totp).map_err(from_web)
     }
 
     fn set_password_rule(
@@ -861,9 +854,7 @@ impl<'a> Accounts<'a> {
                 "there is nothing to be exempt from: the global level of passwords is weak",
             ));
         }
-        self.web
-            .set_password_rule(target, rule)
-            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+        self.web.set_password_rule(target, rule).map_err(from_web)
     }
 
     /// Sets what a user may do in the interface. Nobody can give or take away a permission they do not have
@@ -893,7 +884,7 @@ impl<'a> Accounts<'a> {
         let current = self
             .web
             .get(target)
-            .map_err(|e| AccountError::new(ErrorKind::Failed, e))?
+            .map_err(from_web)?
             .ok_or_else(|| {
                 AccountError::new(
                     ErrorKind::NotFound,
@@ -915,9 +906,7 @@ impl<'a> Accounts<'a> {
                 ));
             }
         }
-        self.web
-            .set_permissions(target, &list)
-            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+        self.web.set_permissions(target, &list).map_err(from_web)
     }
 
     /// Changes the password of a user for the shares and for the interface, whichever kind of account it is.
@@ -1058,9 +1047,7 @@ impl<'a> Accounts<'a> {
             ));
         }
         self.run("smbpasswd", &["-x", name], None)?;
-        self.web
-            .remove(name)
-            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+        self.web.remove(name).map_err(from_web)
     }
 
     /// Deletes a user created by Feroxd, its Samba password and its private group. Its files are not touched.
@@ -1093,9 +1080,7 @@ impl<'a> Accounts<'a> {
         if leftover.is_some() {
             self.run("groupdel", &[name], None)?;
         }
-        self.web
-            .remove(name)
-            .map_err(|e| AccountError::new(ErrorKind::Failed, e))
+        self.web.remove(name).map_err(from_web)
     }
 
     /// Creates a group.
@@ -1173,3 +1158,13 @@ impl<'a> Accounts<'a> {
 pub mod testing;
 #[cfg(test)]
 mod tests;
+
+/// The error of the file of the web logins: an account that has no login is a missing thing, not a fault.
+fn from_web(message: String) -> AccountError {
+    let kind = if message.contains("has no login for the interface") {
+        ErrorKind::NotFound
+    } else {
+        ErrorKind::Failed
+    };
+    AccountError::new(kind, message)
+}

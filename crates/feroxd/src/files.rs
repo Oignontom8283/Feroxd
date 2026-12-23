@@ -59,6 +59,22 @@ fn from_io(what: &str, e: &io::Error) -> FileError {
                 "{what}: a symbolic link or a path out of the share cannot be followed"
             ))
         }
+        // what a person can cause by asking for something that does not fit is an answer, not a fault of the service
+        _ if e.raw_os_error() == Some(rustix::io::Errno::NOTDIR.raw_os_error()) => {
+            FileError::NotFound(format!("{what}: a folder of this path is a file"))
+        }
+        _ if e.raw_os_error() == Some(rustix::io::Errno::ISDIR.raw_os_error()) => {
+            FileError::Invalid(format!("{what}: it is a folder"))
+        }
+        _ if e.raw_os_error() == Some(rustix::io::Errno::NOTEMPTY.raw_os_error()) => {
+            FileError::Exists(format!("{what}: the folder is not empty"))
+        }
+        _ if e.raw_os_error() == Some(rustix::io::Errno::NAMETOOLONG.raw_os_error()) => {
+            FileError::Invalid(format!("{what}: the name is too long"))
+        }
+        _ if matches!(e.kind(), io::ErrorKind::PermissionDenied) => {
+            FileError::Invalid(format!("{what}: permission denied"))
+        }
         _ => FileError::Failed(format!("{what}: {e}")),
     }
 }
