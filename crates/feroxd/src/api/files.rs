@@ -1443,13 +1443,16 @@ pub fn sweep_uploads(state: &super::AppState) {
     let uploads = crate::uploads::Uploads::new(&state.state_dir);
     for s in uploads.abandoned(now()) {
         give_up(state, &s);
-        state.journal.info(
-            "files",
-            &format!(
-                "the upload of {}/{} by {} was given up after a day",
-                s.share, s.path, s.user
-            ),
-        );
+        // an upload that ended is only forgotten; the others were left alone for a day
+        if s.state != crate::uploads::State::Done {
+            state.journal.info(
+                "files",
+                &format!(
+                    "the upload of {}/{} by {} was given up after a day",
+                    s.share, s.path, s.user
+                ),
+            );
+        }
     }
 }
 
@@ -1582,6 +1585,51 @@ async fn delete(
 
 /// The user `nobody`.
 const NOBODY: u32 = 65534;
+
+/// How many copies, archives and extractions one account has under way at once (each takes a thread and, often, a
+/// process: on a small machine a hundred of them would be the end of it).
+const MAX_RUNNING_PER_USER: usize = 6;
+
+fn too_many_running(state: &Shared, user: &str) -> Result<(), ApiError> {
+    let running = state
+        .tasks
+        .list()
+        .iter()
+        .filter(|t| !t.state.is_finished() && t.owner.as_deref() == Some(user) && t.cancellable)
+        .count();
+    if running >= MAX_RUNNING_PER_USER {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("{running} operations are already under way: wait for one to end"),
+        ));
+    }
+    Ok(())
+}
+
+/// Searches and counts of sizes going on (each can last twenty seconds and holds a thread).
+static LOOKING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+struct Looking;
+
+impl Looking {
+    fn begin() -> Result<Self, ApiError> {
+        use std::sync::atomic::Ordering;
+        if LOOKING.fetch_add(1, Ordering::AcqRel) >= 2 {
+            LOOKING.fetch_sub(1, Ordering::AcqRel);
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "a search is already going on: try again in a moment",
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for Looking {
+    fn drop(&mut self) {
+        LOOKING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
 
 /// Who the work runs as: the account of the person (the administrator of Feroxd is no account: the service itself).
 fn identity_of(state: &Shared, user: &str) -> crate::archives::Identity {
@@ -1798,6 +1846,7 @@ async fn compress(
             .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let temp = crate::uploads::temp_path(&target, &id);
         let ident = identity_of(&state, &who.user);
+        too_many_running(&state, &who.user)?;
         let task = state
             .tasks
             .start_for(&format!("Archive {to_name}/{target}"), &who.user);
@@ -1933,6 +1982,7 @@ async fn extract(
         }
         let sevenzip = crate::archives::sevenzip();
         let ident = identity_of(&state, &who.user);
+        too_many_running(&state, &who.user)?;
         let task = state
             .tasks
             .start_for(&format!("Extract {name}/{}", b.path), &who.user);
@@ -2033,7 +2083,9 @@ async fn search(
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<SearchResult>, ApiError> {
     who.require(&state, "files.browse")?;
+    let looking = Looking::begin()?;
     blocking(move || {
+        let _looking = looking;
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut entries = Vec::new();
@@ -2092,7 +2144,9 @@ async fn size_of(
         })?,
         None => Vec::new(),
     };
+    let looking = Looking::begin()?;
     blocking(move || {
+        let _looking = looking;
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut out = SizeOf {
@@ -2472,6 +2526,7 @@ async fn paste(
             renames: same && b.cut,
             cut: b.cut,
         };
+        too_many_running(&state, &who.user)?;
         let task = state.tasks.start_for(&title, &who.user);
         task.set_cancellable();
         let id = task.id().0;
@@ -2479,16 +2534,23 @@ async fn paste(
         let (say, ended) = tokio::sync::oneshot::channel();
         let state = state.clone();
         std::thread::spawn(move || {
-            let outcome = paste.run(&task);
-            {
-                let mut busy = state
-                    .pasting
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                for key in &keys {
-                    busy.remove(key);
+            // the places are free again whatever happens, a panic included
+            struct Free<'a>(&'a crate::api::AppState, Vec<String>);
+            impl Drop for Free<'_> {
+                fn drop(&mut self) {
+                    let mut busy = self
+                        .0
+                        .pasting
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    for key in &self.1 {
+                        busy.remove(key);
+                    }
                 }
             }
+            let free = Free(&state, keys);
+            let outcome = paste.run(&task);
+            drop(free);
             match &outcome {
                 Ok(()) => task.succeed(),
                 Err(_) if task.cancel_asked() => task.stop("cancelled"),

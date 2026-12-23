@@ -123,9 +123,11 @@ export function track({ task, title, done }) {
   const job = fresh({ op: true, kind: "op", task, path: title, share: "", file: { size: 100 }, state: "sending", done });
   jobs.push(job);
   show();
+  let misses = 0;
   const poll = async () => {
     try {
       const st = await api.myTask(task);
+      misses = 0;
       if (st.progress !== null && st.progress !== undefined) job.sent = st.progress;
       if (st.state === "running") {
         setTimeout(poll, 600);
@@ -138,6 +140,11 @@ export function track({ task, title, done }) {
         if (done && done(job.state === "done", job.error, cancelled) === true && job.state === "failed") forget(job);
       }
     } catch (e) {
+      // a hiccup of the network (or a restart of the service) is not the end of the task: ask a few times more
+      if (++misses < 5 && job.state === "sending") {
+        setTimeout(poll, 1500);
+        return;
+      }
       job.state = "failed";
       job.error = e.message;
       if (done) done(false, job.error, false);

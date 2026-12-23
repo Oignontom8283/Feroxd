@@ -85,7 +85,8 @@ pub fn list(state: &AppState) -> Vec<Operation> {
             title: format!("{}/{}", s.share, s.path),
             user: s.user,
             started: None,
-            cancellable: true,
+            // the file is read again and named by the service meanwhile: it ends by itself
+            cancellable: s.state == crate::uploads::State::Receiving,
         });
     }
     out

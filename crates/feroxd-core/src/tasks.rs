@@ -211,7 +211,10 @@ impl TaskHandle {
     /// Was the task asked to stop?
     #[must_use]
     pub fn cancel_asked(&self) -> bool {
-        self.registry.get(self.id).is_some_and(|t| t.cancel_asked)
+        // read in place: copying the task (and its log) at each step of a long copy would cost more than the copy
+        let mut asked = false;
+        self.registry.update(self.id, |t| asked = t.cancel_asked);
+        asked
     }
 
     /// Ends the task successfully.
@@ -237,7 +240,7 @@ impl TaskHandle {
         );
     }
 
-    fn finish(self, state: TaskState, level: Level, message: &str) {
+    fn finish(&self, state: TaskState, level: Level, message: &str) {
         let finished = self.registry.journal.timestamp();
         self.registry.update(self.id, |t| {
             t.state = state;
@@ -246,6 +249,24 @@ impl TaskHandle {
         self.registry
             .journal
             .log(level, "task", &format!("#{} {message}", self.id.0));
+    }
+}
+
+impl Drop for TaskHandle {
+    /// A task whose work vanished without saying how it ended (a panic, a thread that was lost) does not stay
+    /// "running" for ever.
+    fn drop(&mut self) {
+        let running = self
+            .registry
+            .get(self.id)
+            .is_some_and(|t| !t.state.is_finished());
+        if running {
+            self.finish(
+                TaskState::Failed("interrupted".to_owned()),
+                Level::Error,
+                "failed: interrupted",
+            );
+        }
     }
 }
 
@@ -303,6 +324,23 @@ mod tests {
         assert!(!r.get(ib).unwrap().cancellable && r.get(ib).unwrap().owner.is_none());
         assert!(r.cancel(ia));
         assert!(r.get(ia).unwrap().cancel_asked);
+    }
+
+    #[test]
+    fn a_task_that_is_dropped_without_an_end_is_marked_failed() {
+        let r = registry();
+        let id = {
+            let t = r.start("lost");
+            t.id()
+        };
+        assert_eq!(
+            r.get(id).unwrap().state,
+            TaskState::Failed("interrupted".to_owned())
+        );
+        let ok = r.start("fine");
+        let id = ok.id();
+        ok.succeed();
+        assert_eq!(r.get(id).unwrap().state, TaskState::Succeeded);
     }
 
     #[test]

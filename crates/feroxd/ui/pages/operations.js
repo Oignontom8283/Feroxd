@@ -85,14 +85,20 @@ export function openOperations({ user = null, changed = () => {} }) {
     empty.hidden = shown.length > 0;
   }
 
+  let failed = false;
   async function refresh() {
     clearTimeout(timer);
-    try {
-      current = await api.operations();
-      draw();
-    } catch (e) {
-      toast(e.message, "error");
-      return;
+    if (!(win && win.win.isConnected) && win) return;
+    if (!document.hidden) {
+      try {
+        current = await api.operations();
+        draw();
+        failed = false;
+      } catch (e) {
+        // said once; the window goes on asking
+        if (!failed) toast(e.message, "error");
+        failed = true;
+      }
     }
     if (win && win.win.isConnected) timer = setTimeout(refresh, EVERY);
   }

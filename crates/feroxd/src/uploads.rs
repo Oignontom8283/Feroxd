@@ -192,11 +192,8 @@ impl Uploads {
         let path = self
             .file(&s.id)
             .ok_or_else(|| std::io::Error::other("bad identifier"))?;
-        std::fs::create_dir_all(&self.dir)?;
         let text = serde_json::to_string(s).map_err(std::io::Error::other)?;
-        let temp = path.with_extension("tmp");
-        std::fs::write(&temp, text)?;
-        std::fs::rename(temp, path)
+        crate::fsutil::write_private(&path, &text)
     }
 
     /// A session, if it exists and belongs to `user`.
