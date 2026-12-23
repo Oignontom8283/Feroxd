@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_PASSWORD_MIN: u16 = 5;
 /// Most characters in a password, unless the configuration says otherwise.
 pub const DEFAULT_PASSWORD_MAX: u16 = 128;
-const MAX_SESSIONS: usize = 64;
+/// Open logins of one account (the oldest is closed for a new one), so that one account cannot push out the others.
+const MAX_PER_USER: usize = 16;
+/// Open logins of all the accounts together.
+const MAX_SESSIONS: usize = 256;
 const GENERATED_LEN: usize = 16;
 /// Letters and digits without the look-alikes (`i l o 0 1`): 31 symbols.
 const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
@@ -484,14 +487,21 @@ impl Sessions {
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
         let mut map = self.lock();
         map.retain(|_, s| s.expires.is_none_or(|e| e > now));
-        if map.len() >= MAX_SESSIONS {
-            if let Some(oldest) = map
-                .iter()
+        let oldest_of = |map: &HashMap<String, Session>, user: Option<&str>| {
+            map.iter()
+                .filter(|(_, s)| user.is_none_or(|u| s.user == u))
                 .min_by_key(|(_, s)| s.created)
                 .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest);
-            }
+        };
+        if map.values().filter(|s| s.user == user).count() >= MAX_PER_USER
+            && let Some(oldest) = oldest_of(&map, Some(user))
+        {
+            map.remove(&oldest);
+        }
+        if map.len() >= MAX_SESSIONS
+            && let Some(oldest) = oldest_of(&map, None)
+        {
+            map.remove(&oldest);
         }
         map.insert(
             fingerprint(&token),
@@ -874,14 +884,14 @@ mod tests {
         let first = sessions.create_at("admin", t0).unwrap();
         sessions.revoke(&first);
         assert!(sessions.user_at(&first, t0).is_none());
-        let tokens: Vec<String> = (0..MAX_SESSIONS + 5)
+        let tokens: Vec<String> = (0..MAX_PER_USER + 5)
             .map(|i| sessions.create_at("admin", t0 + i as u64).unwrap())
             .collect();
         let alive = tokens
             .iter()
             .filter(|t| sessions.user_at(t, t0 + 1).is_some())
             .count();
-        assert_eq!(alive, MAX_SESSIONS);
+        assert_eq!(alive, MAX_PER_USER);
         assert!(
             sessions.user_at(&tokens[0], t0).is_none(),
             "the oldest was dropped"
