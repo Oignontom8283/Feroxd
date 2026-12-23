@@ -603,6 +603,12 @@ async fn archive(
     };
     if zip {
         // checked through the share first (no way out of it), then made by bsdtar as the person
+        if !share.is_plain_dir(&base) {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                format!("{base}: not a folder"),
+            ));
+        }
         for n in &names {
             let p = if base.is_empty() {
                 n.clone()

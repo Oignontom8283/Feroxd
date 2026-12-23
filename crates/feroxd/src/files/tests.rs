@@ -374,3 +374,20 @@ fn a_rename_the_disk_keeps_apart_is_told_from_a_path_out_of_the_share() {
         FileError::NotFound(_)
     ));
 }
+
+#[test]
+fn a_link_in_the_middle_of_a_path_hides_what_is_behind_it() {
+    let (d, s) = share();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("secret"), "x").unwrap();
+    std::os::unix::fs::symlink(outside.path(), d.path().join("x")).unwrap();
+    std::os::unix::fs::symlink("photos", d.path().join("inside")).unwrap();
+    assert!(!s.exists_at("x/secret"), "behind a link out of the share");
+    assert!(!s.exists_at("inside/a.txt"), "behind any link");
+    assert!(s.exists_at("x"), "the link itself is there");
+    assert!(s.exists_at("photos/a.txt"));
+    assert!(!s.exists_at("photos/nothing/at/all"));
+    assert!(s.is_plain_dir("") && s.is_plain_dir("photos/2024"));
+    assert!(!s.is_plain_dir("x") && !s.is_plain_dir("inside"));
+    assert!(!s.is_plain_dir("photos/a.txt"));
+}

@@ -302,6 +302,16 @@ fn command(id: &Identity, program: &str, args: &[String]) -> Command {
     c
 }
 
+/// A name of the folder to archive, written so that the tool takes it for a name: `bsdtar` reads `-C dir` and `@archive`
+/// among the names even after `--`, and 7-Zip reads `@list`.
+fn plain_name(name: &str) -> String {
+    if name.starts_with(['-', '@']) {
+        format!("./{name}")
+    } else {
+        name.to_owned()
+    }
+}
+
 /// The arguments to make `output` with `names` of the folder `dir`.
 ///
 /// # Errors
@@ -324,8 +334,7 @@ pub fn create_args(
         dir.display().to_string(),
         "--".to_owned(),
     ]);
-    // a name that starts with "-" is not taken for an option, after "--"
-    a.extend(names.iter().cloned());
+    a.extend(names.iter().map(|n| plain_name(n)));
     Ok(a)
 }
 
@@ -379,9 +388,10 @@ pub fn create_job(
         a.push("-mhe=on".to_owned());
     }
     // its lines on the error output (one "+ name" a file), no progress bar, names never taken for wildcards
-    a.extend(["-bb1", "-bso2", "-bse2", "-bsp0", "-y", "-spd", "--"].map(str::to_owned));
+    // -snl: a link is kept as a link, never replaced by what it points to
+    a.extend(["-snl", "-bb1", "-bso2", "-bse2", "-bsp0", "-y", "-spd", "--"].map(str::to_owned));
     a.push(output.display().to_string());
-    a.extend(names.iter().cloned());
+    a.extend(names.iter().map(|n| plain_name(n)));
     Ok(Job {
         tool: Tool::SevenZip(program.to_owned()),
         args: a,
@@ -877,7 +887,7 @@ pub fn zip_to(
         dir.display().to_string(),
         "--".to_owned(),
     ]);
-    args.extend(names.iter().cloned());
+    args.extend(names.iter().map(|n| plain_name(n)));
     let mut child = command(id, "bsdtar", &args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -921,6 +931,21 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_looks_like_an_option_or_a_list_stays_a_name() {
+        assert_eq!(plain_name("-C.."), "./-C..");
+        assert_eq!(plain_name("@x"), "./@x");
+        assert_eq!(plain_name("photos"), "photos");
+        let args = create_args(
+            Settings::of(Format::Zip),
+            Path::new("/o.zip"),
+            Path::new("/s"),
+            &["-C..".to_owned(), "B".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(&args[args.len() - 2..], ["./-C..", "B"]);
+    }
+
+    #[test]
     fn the_commands_keep_names_apart_from_options_and_never_keep_owners() {
         let c = create_args(
             Settings::of(Format::Zip),
@@ -930,7 +955,7 @@ mod tests {
         )
         .unwrap();
         let dash = c.iter().position(|a| a == "--").unwrap();
-        assert_eq!(&c[dash + 1..], ["-rf", "a b"]);
+        assert_eq!(&c[dash + 1..], ["./-rf", "a b"]);
         assert!(c.contains(&"zip".to_owned()));
         let tar = create_args(
             Settings::of(Format::Tar),
@@ -1062,7 +1087,7 @@ mod tests {
             );
         }
         let dash = job.args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(&job.args[dash + 1..], ["/s/.x.7z.part", "-rf", "a*b"]);
+        assert_eq!(&job.args[dash + 1..], ["/s/.x.7z.part", "./-rf", "a*b"]);
         // without a password, bsdtar as before; a ZIP with one too
         let plain = create_job(
             Settings::of(Format::SevenZip),

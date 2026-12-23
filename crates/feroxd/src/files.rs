@@ -406,20 +406,26 @@ impl Share {
     /// What kind of thing is at a path (a link is not followed), or None when nothing is there.
     fn kind_at(&self, path: &str) -> Result<Option<rustix::fs::FileType>, FileError> {
         let names = self.names(path)?;
-        let joined = names.join("/");
-        match rustix::fs::statat(
-            self.root.as_fd(),
-            if joined.is_empty() {
-                "."
-            } else {
-                joined.as_str()
+        // the folders above are opened without following a link: only the last name may be one
+        let (dir, last) = match names.split_last() {
+            Some((last, parents)) => match self.dir(parents) {
+                Ok(dir) => (dir, *last),
+                Err(FileError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(e),
             },
-            AtFlags::SYMLINK_NOFOLLOW,
-        ) {
+            None => (self.dir(&[])?, "."),
+        };
+        match rustix::fs::statat(&dir, last, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => Ok(Some(rustix::fs::FileType::from_raw_mode(st.st_mode))),
             Err(rustix::io::Errno::NOENT) => Ok(None),
             Err(e) => Err(from_errno(path, e)),
         }
+    }
+
+    /// Is this path a folder reached without any link on the way (the share itself with an empty path)?
+    #[must_use]
+    pub fn is_plain_dir(&self, path: &str) -> bool {
+        self.names(path).is_ok_and(|n| self.dir(&n).is_ok())
     }
 
     /// Moves something inside the share to `to`. With `replace`, what is there is replaced: a file by a file (at
