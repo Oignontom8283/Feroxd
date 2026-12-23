@@ -343,7 +343,7 @@ pub fn run(config_path: &Path) -> ExitCode {
             let l = crate::tls::TlsListener::new(limited(l), Arc::new(config))?;
             axum::serve(
                 l,
-                app.clone()
+                api::over_https(app.clone())
                     .into_make_service_with_connect_info::<crate::limits::Peer>(),
             )
             .with_graceful_shutdown(shutdown_signal())

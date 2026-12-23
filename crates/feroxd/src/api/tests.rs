@@ -2463,6 +2463,42 @@ async fn the_settings_that_run_commands_as_root_are_not_changed_from_the_interfa
     assert!(editable.iter().any(|k| k == "session_hours"));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn the_session_cookie_travels_only_over_https_when_the_login_came_that_way() {
+    let app = router(state_with(reference_nas(), password()));
+    let (_, plain, _) = send(&app, login_request(PASSWORD)).await;
+    let plain = plain
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(!plain.contains("Secure"), "{plain}");
+    let mut request = login_request(PASSWORD);
+    request.extensions_mut().insert(Secure);
+    let (status, headers, _) = send(&app, request).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = headers.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(
+        cookie.contains("; Secure")
+            && cookie.contains("HttpOnly")
+            && cookie.contains("SameSite=Strict"),
+        "{cookie}"
+    );
+    // the wrapper of the HTTPS port does both, and asks browsers to stay on HTTPS
+    let secure = over_https(router(state_with(reference_nas(), password())));
+    let (_, headers, _) = send(&secure, login_request(PASSWORD)).await;
+    assert!(
+        headers
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("; Secure")
+    );
+    assert!(headers.get("strict-transport-security").is_some());
+}
+
 // ------------------------------------------------------------------------------------------------- the explorer
 
 async fn body_text(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {

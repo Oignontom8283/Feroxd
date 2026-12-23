@@ -53,5 +53,8 @@ Changing a password applies at once; the other sessions of that person have to l
 - The interface only loads its own files: no script, style, font or image comes from another site, and nothing is
   sent to anybody else.
 - What comes from the machine (names of shares, comments, folder names) is always shown as text, never interpreted.
-- It speaks plain HTTP for now. Use it on a private network, or behind a reverse proxy that provides HTTPS.
+- It speaks HTTPS with its own certificate (see [certificates.md](certificates.md)). On the HTTPS port the session
+  cookie is marked `Secure` and browsers are told to stay on HTTPS for six months (`Strict-Transport-Security`). The
+  plain HTTP port is meant for a private network: `http = "redirect"` sends everything from it to HTTPS, `http = "off"`
+  closes it.
 - Everything the interface does is also available with the [command line](command-line.md), with the same checks.

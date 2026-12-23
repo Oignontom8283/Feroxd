@@ -995,6 +995,7 @@ fn dummy_hash() -> String {
 async fn login(
     State(state): State<Shared>,
     Client(ip): Client,
+    Https(secure): Https,
     Json(body): Json<LoginBody>,
 ) -> Result<Response, ApiError> {
     if let Err(wait) = state.limiter.check(ip) {
@@ -1078,7 +1079,7 @@ async fn login(
     state
         .journal
         .info("login", &format!("{username} logged in"));
-    let cookie = session_cookie(&state.sessions, &token);
+    let cookie = session_cookie(&state.sessions, &token, secure);
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(header::SET_COOKIE, value);
@@ -1086,12 +1087,44 @@ async fn login(
     Ok(response)
 }
 
+/// Marks a request that came in over HTTPS (set by [`over_https`]; the tests, which open no connection, have none).
+#[derive(Clone, Copy)]
+pub struct Secure;
+
+/// Whether the request came in over HTTPS.
+struct Https(bool);
+
+impl<S: Send + Sync> FromRequestParts<S> for Https {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(parts.extensions.get::<Secure>().is_some()))
+    }
+}
+
+/// What the interface does on its HTTPS port: the session cookie only travels over HTTPS, and browsers are told to
+/// come back over HTTPS (for six months).
+pub fn over_https(app: Router) -> Router {
+    app.layer(axum::middleware::from_fn(
+        |mut request: axum::extract::Request, next: axum::middleware::Next| async move {
+            request.extensions_mut().insert(Secure);
+            let mut response = next.run(request).await;
+            response.headers_mut().insert(
+                header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=15552000"),
+            );
+            response
+        },
+    ))
+}
+
 /// The cookie that holds a session in the browser.
-fn session_cookie(sessions: &auth::Sessions, token: &str) -> String {
+fn session_cookie(sessions: &auth::Sessions, token: &str, secure: bool) -> String {
     let lifetime = sessions
         .cookie_max_age()
         .map_or_else(String::new, |s| format!("; Max-Age={s}"));
-    format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{lifetime}")
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/{secure}{lifetime}")
 }
 
 /// A session that is used does not end: each request pushes its end back, and the browser's cookie with it.
@@ -1101,25 +1134,29 @@ async fn keep_session(
     next: axum::middleware::Next,
 ) -> Response {
     let token = cookie_value(request.headers(), SESSION_COOKIE);
+    let secure = request.extensions().get::<Secure>().is_some();
     let renewed = token.filter(|t| state.sessions.renew(t));
     let mut response = next.run(request).await;
     // not over what the request itself says of the cookie (logging out)
     if let Some(token) = renewed
         && !response.headers().contains_key(header::SET_COOKIE)
-        && let Ok(value) = HeaderValue::from_str(&session_cookie(&state.sessions, &token))
+        && let Ok(value) = HeaderValue::from_str(&session_cookie(&state.sessions, &token, secure))
     {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
     response
 }
 
-async fn logout(State(state): State<Shared>, who: Authed) -> Response {
+async fn logout(State(state): State<Shared>, Https(secure): Https, who: Authed) -> Response {
     state.sessions.revoke(&who.token);
     state
         .journal
         .info("login", &format!("{} logged out", who.user));
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
-    let expired = format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    let expired = format!(
+        "{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/{}; Max-Age=0",
+        if secure { "; Secure" } else { "" }
+    );
     if let Ok(value) = HeaderValue::from_str(&expired) {
         response.headers_mut().insert(header::SET_COOKIE, value);
     }
