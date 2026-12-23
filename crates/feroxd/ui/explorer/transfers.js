@@ -6,13 +6,14 @@
 // the NAS) and, when it is over, the fingerprint of the file. What ends well stays a few seconds, what failed stays
 // until it is retried or dismissed, and the window closes itself when nothing is left. Closing it stops nothing: a
 // button of the header bar (transfersButton) brings it back. The browser warns before leaving the page while something
-// travels.
+// travels. The files of a folder that is sent are one line, which unfolds into them; "Cancel all" stops everything.
 
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
 import { api, setTaskFollower } from "../api.js";
 import * as fmt from "../format.js";
-import { openFloating } from "../components.js";
+import { openFloating, button } from "../components.js";
+import { summarize } from "./groups.js";
 import { call } from "../transfer/http.js";
 import { uploaders, downloaders, pick } from "../transfer/index.js";
 import { shortHash } from "../transfer/blocks.js";
@@ -28,6 +29,7 @@ const jobs = [];
 let win = null;
 let listEl = null;
 let summaryEl = null;
+let cancelAllButton = null;
 let drawQueued = false;
 /** The row of each job: kept from one drawing to the next, so that a button is not replaced under the pointer. */
 const rows = new WeakMap();
@@ -69,7 +71,9 @@ async function run(job) {
     job.phase = "done";
     job.sent = job.file.size;
     job.speed = 0;
-    setTimeout(() => forget(job), LINGER);
+    // the files of a folder go together, once all are there
+    const mates = job.group ? jobs.filter((j) => j.group === job.group) : [job];
+    if (mates.every((j) => j.state === "done")) setTimeout(() => mates.forEach(forget), LINGER);
     if (job.kind === "up") for (const l of finishedListeners) l({ share: job.share, path: job.path });
   } catch (e) {
     if (job.state === "cancelled") return;
@@ -97,7 +101,7 @@ function pump() {
 
 const fresh = (job) => ({ state: "waiting", sent: 0, speed: 0, error: "", phase: "", block: 0, blocks: 0, blockIndex: 0, blockBytes: 0, doneBytes: 0, ...job });
 
-/** Adds files to send: [{file, share, path, replace}]. Opens the window. */
+/** Adds files to send: [{file, share, path, replace, group}]; the files with the same `group` ({name}) are a folder. Opens the window. */
 export function upload(items) {
   for (const item of items) jobs.push(fresh({ ...item, kind: "up", id: null }));
   show();
@@ -201,6 +205,11 @@ window.addEventListener("beforeunload", (e) => {
   if (busy()) e.preventDefault();
 });
 
+/** Stops everything: each file, each operation of the server. */
+function cancelAll() {
+  for (const job of [...jobs]) cancel(job);
+}
+
 /** Stops a job under way, or dismisses one that failed. */
 function cancel(job) {
   const was = job.state;
@@ -230,7 +239,8 @@ function show() {
   }
   listEl = h("div", { class: "tr-list" });
   summaryEl = h("span", { class: "small" });
-  win = openFloating({ title: t("tr.title"), body: listEl, tools: [summaryEl], width: 600, height: 400, onClose: () => (win = null) });
+  cancelAllButton = button(t("tr.cancel_all"), { iconName: "close", onClick: cancelAll });
+  win = openFloating({ title: t("tr.title"), body: listEl, tools: [cancelAllButton, summaryEl], width: 600, height: 400, onClose: () => (win = null) });
   queueDraw();
 }
 
@@ -357,18 +367,91 @@ function updateRow(job, row) {
   }
 }
 
+/** The line of a folder that is sent: its progress, a button to stop it, and its files when it is unfolded. */
+function makeGroupRow(group) {
+  const fill = h("i");
+  const line = h("span", { class: "tr-line small muted" });
+  const toggle = h("button", { type: "button", class: "btn fx-btn icon-only tr-fold", title: t("tr.unfold"), "aria-label": t("tr.unfold") }, icon("chevron"));
+  const name = h("span", { class: "tr-name" });
+  const actions = h("span", { class: "tr-actions" });
+  const files = h("div", { class: "tr-files" });
+  const root = h("div", {}, h("div", { class: "tr-head" }, toggle, h("span", { class: "tr-dir" }, icon("folder")), name, actions), h("span", { class: "tr-bar" }, fill), line, files);
+  toggle.addEventListener("click", () => {
+    group.open = !group.open;
+    queueDraw();
+  });
+  return { root, fill, line, toggle, name, actions, files, state: "", children: new Map() };
+}
+
+function updateGroupRow(group, row, members) {
+  const sum = summarize(members);
+  row.root.className = `tr-item tr-group ${sum.state}${group.open ? " open" : ""}`;
+  row.name.textContent = group.name;
+  row.name.title = group.name;
+  row.fill.className = sum.state;
+  row.fill.style.width = `${Math.round((sum.bytes ? sum.sent / sum.bytes : 1) * 100)}%`;
+  const parts = [t("tr.group_files", { done: sum.done, n: sum.count }), `${fmt.size(sum.sent)} / ${fmt.size(sum.bytes)}`];
+  if (sum.failed) parts.push(t("tr.failures", { n: sum.failed }));
+  row.line.textContent = parts.join(" · ");
+  row.line.className = `tr-line small${sum.failed ? " bad" : " muted"}`;
+  row.toggle.classList.toggle("open", Boolean(group.open));
+  const shape = `${sum.state} ${sum.failed > 0}`;
+  if (row.state !== shape) {
+    row.state = shape;
+    const actions = [];
+    if (sum.failed) actions.push(actionButton("refresh", t("tr.retry_failed"), () => members.filter((j) => j.state === "failed").forEach(retry)));
+    if (sum.state !== "done") actions.push(actionButton("close", sum.state === "failed" ? t("tr.dismiss") : t("tr.cancel"), () => members.forEach(cancel)));
+    row.actions.replaceChildren(...actions);
+  }
+  // the lines of the files exist only while they are shown
+  if (!group.open) {
+    if (row.children.size) {
+      row.files.replaceChildren();
+      row.children.clear();
+    }
+    return;
+  }
+  for (const job of [...row.children.keys()]) if (!members.includes(job)) row.children.delete(job);
+  const wanted = members.map((job) => {
+    if (!row.children.has(job)) row.children.set(job, rows.get(job) || makeRow(job));
+    const child = row.children.get(job);
+    rows.set(job, child);
+    updateRow(job, child);
+    return child.root;
+  });
+  for (const node of [...row.files.children]) if (!wanted.includes(node)) node.remove();
+  wanted.forEach((node, i) => {
+    if (row.files.children[i] !== node) row.files.insertBefore(node, row.files.children[i] || null);
+  });
+}
+
+const groupRows = new WeakMap();
+
 function draw() {
   if (!win || !win.win.isConnected) return;
   const active = jobs.filter((j) => !j.op && (j.state === "sending" || j.state === "waiting"));
   const total = active.reduce((s, j) => s + j.file.size, 0);
   const sent = active.reduce((s, j) => s + j.sent, 0);
   summaryEl.textContent = active.length ? t("tr.summary", { n: active.length, sent: fmt.size(sent), total: fmt.size(total) }) : "";
-  const wanted = jobs.map((job) => {
-    if (!rows.has(job)) rows.set(job, makeRow(job));
-    const row = rows.get(job);
-    updateRow(job, row);
-    return row.root;
-  });
+  cancelAllButton.hidden = !jobs.length;
+  // a folder is one line, where its first file is; the others of the same folder are inside it
+  const seen = new Set();
+  const wanted = [];
+  for (const job of jobs) {
+    if (job.group) {
+      if (seen.has(job.group)) continue;
+      seen.add(job.group);
+      if (!groupRows.has(job.group)) groupRows.set(job.group, makeGroupRow(job.group));
+      const row = groupRows.get(job.group);
+      updateGroupRow(job.group, row, jobs.filter((j) => j.group === job.group));
+      wanted.push(row.root);
+    } else {
+      if (!rows.has(job)) rows.set(job, makeRow(job));
+      const row = rows.get(job);
+      updateRow(job, row);
+      wanted.push(row.root);
+    }
+  }
   // only what left or arrived is touched: moving a row would lose a click on it
   for (const node of [...listEl.children]) if (!wanted.includes(node)) node.remove();
   wanted.forEach((node, i) => {

@@ -135,3 +135,13 @@ test("a folder of pictures is two thirds pictures, three at least", () => {
   assert.equal(mostlyPictures([f("a.jpg"), f("b.jpg"), f("c.jpg"), f("d.txt")], isPicture), true);
   assert.equal(mostlyPictures([f("a.jpg"), f("b.jpg"), f("c.jpg"), f("d.txt"), f("e.txt")], isPicture), false);
 });
+
+import { summarize } from "../../crates/feroxd/ui/explorer/groups.js";
+
+test("a folder that is sent adds up its files: done, left, failed and bytes", () => {
+  const job = (state, size, sent = 0) => ({ state, file: { size }, sent });
+  assert.deepEqual(summarize([job("done", 10), job("sending", 20, 5), job("waiting", 30)]), { count: 3, done: 1, failed: 0, active: 2, bytes: 60, sent: 15, state: "sending" });
+  assert.equal(summarize([job("done", 10), job("failed", 20, 5)]).state, "failed");
+  assert.equal(summarize([job("done", 10), job("done", 20)]).state, "done");
+  assert.equal(summarize([job("failed", 20, 99)]).sent, 20, "never more than the file");
+});

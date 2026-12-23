@@ -145,7 +145,7 @@ Escape in the field goes back to the folder. A search stops after 2,000 results 
   The **Transfers and operations** window shows what is under way: the total progress, speed and time left, the
   number of blocks, the progress of the current block and how many blocks are done, and the checking at the end. It
   can cancel a transfer. What ends well leaves the window at once; what failed stays, to retry or dismiss; the window
-  closes itself when nothing is left. Closing it stops nothing: the button with the number of transfers, in the header
+  closes itself when nothing is left. A folder that is sent is one line, with its progress and a button to stop it; its arrow shows the files it holds. **Cancel all** at the top stops everything. Closing it stops nothing: the button with the number of transfers, in the header
   bar, opens it again. The browser asks before you leave the page while something is being sent.
 - **Download** saves one file as it is. A file bigger than 25 MiB comes in blocks too, each one checked, with the same
   window; if the file changes on the NAS during the download, it stops and starts again. Several items, or a folder, come as one `.zip` (made while it is downloaded,

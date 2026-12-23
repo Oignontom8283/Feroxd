@@ -592,6 +592,10 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .tr-reopen[hidden] { display: none; }
 .tr-reopen.bad { color: var(--bad); }
 .tr-line[hidden] { display: none; }
+.tr-fold svg { transition: transform 0.12s; transform: rotate(-90deg); }
+.tr-fold.open svg { transform: none; }
+.tr-files { margin: 4px 0 0 18px; border-left: 2px solid var(--line-soft); }
+.tr-files[hidden], .tr-files:empty { display: none; }
 .tr-item { display: flex; flex-direction: column; gap: 3px; padding: 6px 10px; border-bottom: 1px solid var(--line-soft); }
 .tr-head { display: flex; align-items: center; gap: 6px; min-height: 22px; }
 .tr-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

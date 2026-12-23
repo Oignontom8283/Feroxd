@@ -740,7 +740,15 @@ export function explorerView(data, ctx) {
     const folders = [...new Set(items.flatMap((i) => i.rel.split("/").slice(0, -1).map((_, k, parts) => parts.slice(0, k + 1).join("/"))))];
     folders.sort((x, y) => x.split("/").length - y.split("/").length);
     for (const f of folders) await api.makeDir(share, joinPath(path, f)).catch(() => {});
-    upload(items.map((i) => ({ file: i.file, share, path: joinPath(path, i.rel), replace: Boolean(i.replace) })));
+    // what comes from a folder is one send, which holds its files
+    const groups = new Map();
+    const groupOf = (rel) => {
+      const [top, ...rest] = rel.split("/");
+      if (!rest.length) return null;
+      if (!groups.has(top)) groups.set(top, { name: top, open: false });
+      return groups.get(top);
+    };
+    upload(items.map((i) => ({ file: i.file, share, path: joinPath(path, i.rel), replace: Boolean(i.replace), group: groupOf(i.rel) })));
     if (folders.length) await refresh();
   }
 

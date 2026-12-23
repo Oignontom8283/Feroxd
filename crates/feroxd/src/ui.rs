@@ -54,6 +54,7 @@ const ASSETS: &[Asset] = &[
     asset!("/explorer/model.js", JS, "explorer/model.js"),
     asset!("/explorer/view.js", JS, "explorer/view.js"),
     asset!("/explorer/viewers.js", JS, "explorer/viewers.js"),
+    asset!("/explorer/groups.js", JS, "explorer/groups.js"),
     asset!("/explorer/transfers.js", JS, "explorer/transfers.js"),
     asset!("/transfer/blocks.js", JS, "transfer/blocks.js"),
     asset!("/transfer/download.js", JS, "transfer/download.js"),
