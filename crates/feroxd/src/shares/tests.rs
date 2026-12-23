@@ -748,3 +748,18 @@ fn the_folder_of_a_share_can_be_renamed_inside_its_volume_only() {
     assert_eq!(new, volumes.join("data/Pictures"));
     assert!(new.join("inner").is_dir() && !volumes.join("data/Photos").exists());
 }
+
+#[test]
+fn a_name_a_description_or_a_path_cannot_break_a_line_of_a_file() {
+    assert!(check_name("..").is_err() && check_name(".hidden").is_err());
+    assert!(check_name("Photos 2024.old").is_ok());
+    let mut s = share("Photos", &[]);
+    s.description = "Photos \\".to_owned();
+    assert!(check(&s).is_err(), "a line that goes on in the next one");
+    s.description = "two\rlines".to_owned();
+    assert!(check(&s).is_err());
+    s.description = "Photos of the family".to_owned();
+    assert!(check(&s).is_ok());
+    s.path = "/srv/photos\\".to_owned();
+    assert!(check(&s).is_err());
+}

@@ -264,7 +264,7 @@ struct FileContent {
 pub fn check_name(name: &str) -> Result<(), String> {
     let ok = !name.is_empty()
         && name.chars().count() <= 80
-        && !name.starts_with(' ')
+        && !name.starts_with([' ', '.'])
         && !name.ends_with(' ')
         && name
             .chars()
@@ -381,13 +381,20 @@ fn check_who(who: &str) -> Result<(), String> {
 /// What is wrong with it.
 pub fn check(share: &ShareDef) -> Result<(), String> {
     check_name(&share.name)?;
-    if !share.path.starts_with('/') || share.path.contains('\n') || share.path.contains('\0') {
+    if !share.path.starts_with('/')
+        || share.path.chars().any(char::is_control)
+        || share.path.ends_with('\\')
+    {
         return Err(format!(
             "share {:?}: the folder must be an absolute path",
             share.name
         ));
     }
-    if share.description.chars().count() > 200 || share.description.contains('\n') {
+    // no control character, and no "\" at the end: Samba would take the next line of the file for its continuation
+    if share.description.chars().count() > 200
+        || share.description.chars().any(char::is_control)
+        || share.description.ends_with('\\')
+    {
         return Err(format!(
             "share {:?}: the description is one line of at most 200 characters",
             share.name

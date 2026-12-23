@@ -1580,13 +1580,24 @@ async fn delete(
 
 // -------------------------------------------------------------------------------------------------- archives
 
+/// The user `nobody`.
+const NOBODY: u32 = 65534;
+
 /// Who the work runs as: the account of the person (the administrator of Feroxd is no account: the service itself).
 fn identity_of(state: &Shared, user: &str) -> crate::archives::Identity {
     let passwd = std::fs::read_to_string(&state.account_files.0).unwrap_or_default();
-    crate::archives::Identity {
-        uid: crate::files::uid_of(&passwd, user),
-        gid: crate::files::gid_of(&passwd, user),
+    let (uid, gid) = (
+        crate::files::uid_of(&passwd, user),
+        crate::files::gid_of(&passwd, user),
+    );
+    if user != crate::webusers::ADMIN && (uid.is_none() || gid.is_none()) {
+        // a person with no account on the machine never gets the service's own rights
+        return crate::archives::Identity {
+            uid: Some(NOBODY),
+            gid: Some(NOBODY),
+        };
     }
+    crate::archives::Identity { uid, gid }
 }
 
 struct TaskReport(feroxd_core::tasks::TaskHandle);
