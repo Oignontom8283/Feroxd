@@ -45,39 +45,104 @@ pub enum Step {
     Wrong,
 }
 
+/// Checking and using up a code happen under this lock: two requests with the same code cannot both pass.
+static CODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const MAX_WRONG_CODES: u32 = 5;
+const CODES_CLOSED_FOR: Duration = Duration::from_secs(15 * 60);
+
+/// Wrong codes of each account, to stop a code being guessed from many addresses: five wrong ones close the second
+/// step of that account for a quarter of an hour.
+pub type WrongCodes =
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>;
+
+fn wrong_codes<T>(
+    state: &Shared,
+    work: impl FnOnce(&mut std::collections::HashMap<String, (std::time::Instant, u32)>) -> T,
+) -> T {
+    let mut map = state
+        .wrong_codes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // an account that was left alone is forgotten
+    map.retain(|_, (since, _)| since.elapsed() < CODES_CLOSED_FOR);
+    work(&mut map)
+}
+
 /// Checks the one-time code of an account that has one (a recovery code does as well, once).
 pub async fn second_step(state: &Shared, user: &str, code: &str, ip: IpAddr) -> Step {
-    let Some(record) = state
+    if state
         .webusers
         .get(user)
         .ok()
         .flatten()
         .filter(crate::webusers::Record::has_totp)
-    else {
+        .is_none()
+    {
         return Step::Pass;
-    };
+    }
     if code.trim().is_empty() {
         return Step::NeedCode;
     }
-    if let Some(step) = totp::verify(
-        &record.totp_secret,
-        code,
-        auth::unix_now(),
-        record.totp_last,
-    ) {
-        let _ = state.webusers.set_second_step(user, |s| s.last = step);
-        return Step::Pass;
+    if wrong_codes(state, |m| {
+        m.get(user).is_some_and(|(_, n)| *n >= MAX_WRONG_CODES)
+    }) {
+        state.journal.warn(
+            "login",
+            &format!("the code of {user} is closed for a while: too many wrong ones"),
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        return Step::Wrong;
     }
-    let fingerprint = totp::fingerprint(code);
-    if record.totp_recovery.contains(&fingerprint) {
-        let _ = state
+    let passed = {
+        let _one_at_a_time = CODE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // read again under the lock: what an earlier request used is seen
+        let record = state
             .webusers
-            .set_second_step(user, |s| s.recovery.retain(|f| *f != fingerprint));
-        state
-            .journal
-            .warn("login", &format!("{user} used a recovery code"));
+            .get(user)
+            .ok()
+            .flatten()
+            .filter(crate::webusers::Record::has_totp);
+        record.is_some_and(|record| {
+            let fingerprint = totp::fingerprint(code);
+            if let Some(step) = totp::verify(
+                &record.totp_secret,
+                code,
+                auth::unix_now(),
+                record.totp_last,
+            ) {
+                // a code that could not be marked as used is not accepted
+                state
+                    .webusers
+                    .set_second_step(user, |s| s.last = step)
+                    .is_ok()
+            } else if record.totp_recovery.contains(&fingerprint) {
+                let used = state
+                    .webusers
+                    .set_second_step(user, |s| s.recovery.retain(|f| *f != fingerprint))
+                    .is_ok();
+                if used {
+                    state
+                        .journal
+                        .warn("login", &format!("{user} used a recovery code"));
+                }
+                used
+            } else {
+                false
+            }
+        })
+    };
+    if passed {
+        wrong_codes(state, |m| m.remove(user));
         return Step::Pass;
     }
+    wrong_codes(state, |m| {
+        let entry = m
+            .entry(user.to_owned())
+            .or_insert((std::time::Instant::now(), 0));
+        entry.1 += 1;
+    });
     log_failed_login(state, ip, user);
     tokio::time::sleep(Duration::from_millis(300)).await;
     Step::Wrong

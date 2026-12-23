@@ -175,3 +175,9 @@ Somebody with `users.manage` can change another account (its password, its one-t
 requirements, its groups, its permissions, or remove it) only if they hold **every permission that account holds**.
 Otherwise the change is refused: an account that manages the accounts cannot take over the administrator or an
 account that can do more. Changing the password of another account also ends that account's open logins.
+
+## One-time codes and guessing
+
+Five wrong one-time codes for an account, from any addresses, close the code step of that account for a quarter of an
+hour: even the right code is refused until then. A code is accepted once; if it cannot be marked as used, it is
+refused.

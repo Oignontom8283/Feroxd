@@ -41,6 +41,8 @@ pub struct AppState {
     pub tasks: TaskRegistry,
     /// What is being pasted now (share and path), so that it is not written twice at once.
     pub(crate) pasting: Mutex<std::collections::HashSet<String>>,
+    /// Wrong one-time codes per account.
+    pub(crate) wrong_codes: signin::WrongCodes,
     /// Logged-in browsers.
     pub sessions: Sessions,
     /// Limit on password guessing.
@@ -305,6 +307,7 @@ impl AppState {
         Arc::new(Self {
             tasks: TaskRegistry::new(journal.clone()),
             pasting: Mutex::default(),
+            wrong_codes: Mutex::default(),
             journal,
             sessions: Sessions::new(session_ttl),
             limiter: LoginLimiter::new(auth::DEFAULT_FAILURES_PER_ADDRESS, Duration::from_secs(60)),

@@ -680,28 +680,50 @@ impl LoginLimiter {
     }
 }
 
-/// Passwords being worked out at once: Argon2 takes a thread, memory and a second of a small processor.
-static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-/// How many are waiting for their turn, beyond which the answer is "busy".
-static WAITING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-const MAX_WAITING: u32 = 6;
+/// Lets a few passwords be worked out at once (Argon2 takes a thread, memory and a second of a small processor), and
+/// a few more wait: past that the answer is "busy".
+struct Gate {
+    turns: tokio::sync::Semaphore,
+    waiting: std::sync::atomic::AtomicU32,
+    max_waiting: u32,
+}
+
+impl Gate {
+    const fn new(at_once: usize, max_waiting: u32) -> Self {
+        Self {
+            turns: tokio::sync::Semaphore::const_new(at_once),
+            waiting: std::sync::atomic::AtomicU32::new(0),
+            max_waiting,
+        }
+    }
+
+    async fn verify(&self, stored: String, password: String) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        if self.waiting.fetch_add(1, Ordering::AcqRel) >= self.max_waiting {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        let permit = self.turns.acquire().await;
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+        let _permit = permit.ok()?;
+        Some(
+            tokio::task::spawn_blocking(move || verify_password(&stored, &password))
+                .await
+                .unwrap_or(false),
+        )
+    }
+}
+
+// the tests run many logins at once in one process, which a real machine does not
+#[cfg(not(test))]
+static GATE: Gate = Gate::new(2, 6);
+#[cfg(test)]
+static GATE: Gate = Gate::new(2, 100_000);
 
 /// Checks a password on a thread of its own, two at a time. `None` when too many are already waiting: the caller
 /// answers "busy" at once rather than let guesses crowd out everything else.
 pub async fn verify_gated(stored: String, password: String) -> Option<bool> {
-    use std::sync::atomic::Ordering;
-    if WAITING.fetch_add(1, Ordering::AcqRel) >= MAX_WAITING {
-        WAITING.fetch_sub(1, Ordering::AcqRel);
-        return None;
-    }
-    let permit = HASHING.acquire().await;
-    WAITING.fetch_sub(1, Ordering::AcqRel);
-    let _permit = permit.ok()?;
-    Some(
-        tokio::task::spawn_blocking(move || verify_password(&stored, &password))
-            .await
-            .unwrap_or(false),
-    )
+    GATE.verify(stored, password).await
 }
 
 #[cfg(test)]
@@ -1018,10 +1040,11 @@ mod tests {
 
     #[tokio::test]
     async fn too_many_passwords_waiting_get_a_busy_answer() {
+        static SMALL: Gate = Gate::new(1, 2);
         let hash = hash_password("a long enough password").unwrap();
         let mut held = Vec::new();
-        for _ in 0..(MAX_WAITING + 2) {
-            held.push(tokio::spawn(verify_gated(hash.clone(), "wrong".to_owned())));
+        for _ in 0..6 {
+            held.push(tokio::spawn(SMALL.verify(hash.clone(), "wrong".to_owned())));
         }
         let mut busy = 0;
         for h in held {
@@ -1031,7 +1054,9 @@ mod tests {
         }
         assert!(busy >= 1, "some were turned away");
         assert_eq!(
-            verify_gated(hash, "a long enough password".to_owned()).await,
+            SMALL
+                .verify(hash, "a long enough password".to_owned())
+                .await,
             Some(true)
         );
     }

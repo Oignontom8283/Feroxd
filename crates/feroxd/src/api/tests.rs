@@ -2049,6 +2049,16 @@ async fn changing_the_disks_needs_its_own_permissions() {
     );
 }
 
+fn login_from_with_code(ip: [u8; 4], username: &str, password: &str, code: &str) -> Request<Body> {
+    let mut request = login_with_code(username, password, code);
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::limits::Peer(
+            std::net::IpAddr::from(ip),
+        )));
+    request
+}
+
 fn login_from(ip: [u8; 4], username: &str, password: &str) -> Request<Body> {
     let mut request = Request::builder()
         .method("POST")
@@ -2497,6 +2507,38 @@ async fn the_session_cookie_travels_only_over_https_when_the_login_came_that_way
             .contains("; Secure")
     );
     assert!(headers.get("strict-transport-security").is_some());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn guessing_the_code_of_an_account_from_everywhere_closes_it_for_a_while() {
+    let (app, _state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    let (secret, _) = enroll(&app, &anna).await;
+    let now = crate::auth::unix_now();
+    // five wrong codes, each from another address
+    for last in 1..=5u8 {
+        let (status, _, _) = send(
+            &app,
+            login_from_with_code([203, 0, 113, last], "anna", "anna password 1", "123456"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // the right code, from one more address, is not taken any more
+    let right = crate::totp::code_now(&secret, now + 30);
+    let (status, headers, _) = send(
+        &app,
+        login_from_with_code([203, 0, 113, 99], "anna", "anna password 1", &right),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(headers.get("set-cookie").is_none());
 }
 
 // ------------------------------------------------------------------------------------------------- the explorer
