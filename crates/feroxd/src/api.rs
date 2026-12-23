@@ -1952,6 +1952,13 @@ async fn my_task_cancel(
     Path(id): Path<u32>,
 ) -> Result<Json<Changed>, ApiError> {
     let t = own_task(&state, &who, id)?;
+    if !t.cancellable {
+        // work on disks or packages stopped half way would leave them in a state nobody planned
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "this cannot be stopped without harm: wait for it to end",
+        ));
+    }
     state.tasks.cancel(t.id);
     Ok(Json(Changed {
         ok: true,
@@ -3810,6 +3817,7 @@ async fn other_revoke(
     let result = account_change(state, done, move |a| a.revoke_access(&name, q.confirm)).await;
     if result.is_ok() {
         sessions.sessions.revoke_user(&who_gone);
+        crate::webdav::remembered().forget_all();
     }
     result
 }
@@ -3828,6 +3836,7 @@ async fn user_remove(
     let result = account_change(state, done, move |a| a.remove_user(&name, q.confirm)).await;
     if result.is_ok() {
         sessions.sessions.revoke_user(&who_gone);
+        crate::webdav::remembered().forget_all();
     }
     result
 }
