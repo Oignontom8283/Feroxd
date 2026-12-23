@@ -592,6 +592,7 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .tr-reopen[hidden] { display: none; }
 .tr-reopen.bad { color: var(--bad); }
 .tr-line[hidden] { display: none; }
+.opcount { background: none; border: 0; padding: 0 4px; font: inherit; color: var(--link, #1a6fb5); text-decoration: underline; cursor: pointer; }
 .tr-fold svg { transition: transform 0.12s; transform: rotate(-90deg); }
 .tr-fold.open svg { transform: none; }
 .tr-files { margin: 4px 0 0 18px; border-left: 2px solid var(--line-soft); }

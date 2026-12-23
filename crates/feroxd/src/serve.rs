@@ -174,6 +174,12 @@ pub fn run(config_path: &Path) -> ExitCode {
             &format!("cannot write the process number in {}: {e} (`feroxd reload` will not reach this service)", config.state_dir.display()),
         );
     }
+    if let Err(e) = crate::control::serve(state.clone(), &config.state_dir) {
+        journal.warn(
+            "feroxd",
+            &format!("cannot listen for the command line ({e}): `feroxd operations` will not reach this service"),
+        );
+    }
     let sampled = state.clone();
     let updating = state.clone();
     let reloading = state.clone();
@@ -350,6 +356,7 @@ pub fn run(config_path: &Path) -> ExitCode {
         }
     });
     crate::daemon::forget_pid(&config.state_dir);
+    crate::control::forget(&config.state_dir);
     match result {
         Ok(()) => {
             journal.info("feroxd", "stopped");

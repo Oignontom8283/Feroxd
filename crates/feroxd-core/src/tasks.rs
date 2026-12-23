@@ -57,6 +57,9 @@ pub struct Task {
     pub owner: Option<String>,
     /// Somebody asked it to stop; the task stops at its next step.
     pub cancel_asked: bool,
+    /// It can be stopped without harm (copying files, making an archive). Work on disks and packages cannot: stopped
+    /// half way, it would leave them in a state nobody planned.
+    pub cancellable: bool,
 }
 
 struct Inner {
@@ -123,6 +126,7 @@ impl TaskRegistry {
                 progress: None,
                 owner: None,
                 cancel_asked: false,
+                cancellable: false,
             });
             id
         };
@@ -191,6 +195,11 @@ impl TaskHandle {
         self.registry
             .journal
             .info("task", &format!("#{}: {line}", self.id.0));
+    }
+
+    /// Says that the task can be stopped at any time without harm.
+    pub fn set_cancellable(&self) {
+        self.registry.update(self.id, |t| t.cancellable = true);
     }
 
     /// Says how far the task is (percent, 0 to 100).
@@ -280,6 +289,20 @@ mod tests {
             r.get(ib).unwrap().state,
             TaskState::Stopped("unknown filesystem feature".into())
         );
+    }
+
+    #[test]
+    fn a_task_says_whose_it_is_and_whether_it_can_be_stopped() {
+        let r = registry();
+        let a = r.start_for("copy", "anna");
+        let b = r.start("update");
+        let (ia, ib) = (a.id(), b.id());
+        a.set_cancellable();
+        assert_eq!(r.get(ia).unwrap().owner.as_deref(), Some("anna"));
+        assert!(r.get(ia).unwrap().cancellable);
+        assert!(!r.get(ib).unwrap().cancellable && r.get(ib).unwrap().owner.is_none());
+        assert!(r.cancel(ia));
+        assert!(r.get(ia).unwrap().cancel_asked);
     }
 
     #[test]

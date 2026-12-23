@@ -122,6 +122,8 @@ export const api = {
     return answer;
   },
   myTasks: () => request("GET", "/api/me/tasks"),
+  operations: () => request("GET", "/api/operations"),
+  cancelOperations: (filter) => request("POST", "/api/operations/cancel", filter),
   uploadFile: (share, path, data, replace = false, onProgress = null) => upload(`/api/files/${encodeURIComponent(share)}/upload?path=${encodeURIComponent(path)}&replace=${replace}`, data, onProgress),
   explorerPrefs: () => request("GET", "/api/me/explorer"),
   setExplorerPrefs: (prefs) => request("PUT", "/api/me/explorer", prefs),

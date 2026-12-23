@@ -25,6 +25,9 @@ pub const MAX_BLOCKS: u64 = 50_000;
 pub const ABANDONED_AFTER: i64 = 24 * 3600;
 /// A finished upload is remembered this long, for the browser that asks how it ended.
 pub const DONE_KEPT: i64 = 600;
+/// An upload that received something this recently is under way.
+pub const ACTIVE_WITHIN: i64 = 120;
+
 /// A verification that has not moved for this long is taken for dead (the service was restarted meanwhile).
 pub const STALLED_AFTER: i64 = 120;
 
@@ -234,6 +237,18 @@ impl Uploads {
         read.flatten()
             .filter_map(|e| {
                 serde_json::from_str::<Session>(&std::fs::read_to_string(e.path()).ok()?).ok()
+            })
+            .collect()
+    }
+
+    /// The uploads that are going on: blocks arriving or the check under way, touched in the last minutes.
+    #[must_use]
+    pub fn active(&self, now: i64) -> Vec<Session> {
+        self.all()
+            .into_iter()
+            .filter(|s| {
+                matches!(s.state, State::Receiving | State::Verifying)
+                    && now - s.touched <= ACTIVE_WITHIN
             })
             .collect()
     }

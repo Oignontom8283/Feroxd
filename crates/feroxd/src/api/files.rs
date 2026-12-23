@@ -1416,17 +1416,7 @@ fn block_to(
 pub fn sweep_uploads(state: &super::AppState) {
     let uploads = crate::uploads::Uploads::new(&state.state_dir);
     for s in uploads.abandoned(now()) {
-        if let Some(def) = state
-            .shares
-            .all()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|d| d.enabled && d.name.eq_ignore_ascii_case(&s.share))
-            && let Ok(share) = Share::open(&def.path)
-        {
-            let _ = share.delete(&s.temp);
-        }
-        uploads.forget(&s.id);
+        give_up(state, &s);
         state.journal.info(
             "files",
             &format!(
@@ -1435,6 +1425,21 @@ pub fn sweep_uploads(state: &super::AppState) {
             ),
         );
     }
+}
+
+/// Gives an upload up: its hidden file is deleted, and the upload is forgotten.
+pub(crate) fn give_up(state: &super::AppState, s: &crate::uploads::Session) {
+    if let Some(def) = state
+        .shares
+        .all()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|d| d.enabled && d.name.eq_ignore_ascii_case(&s.share))
+        && let Ok(share) = Share::open(&def.path)
+    {
+        let _ = share.delete(&s.temp);
+    }
+    crate::uploads::Uploads::new(&state.state_dir).forget(&s.id);
 }
 
 // ------------------------------------------------------------------------------------------------ the changes
@@ -1759,6 +1764,7 @@ async fn compress(
         let task = state
             .tasks
             .start_for(&format!("Archive {to_name}/{target}"), &who.user);
+        task.set_cancellable();
         let task_id = task.id().0;
         let st = state.clone();
         let user = who.user.clone();
@@ -1893,6 +1899,7 @@ async fn extract(
         let task = state
             .tasks
             .start_for(&format!("Extract {name}/{}", b.path), &who.user);
+        task.set_cancellable();
         let task_id = task.id().0;
         let st = state.clone();
         let user = who.user.clone();
@@ -2429,6 +2436,7 @@ async fn paste(
             cut: b.cut,
         };
         let task = state.tasks.start_for(&title, &who.user);
+        task.set_cancellable();
         let id = task.id().0;
         task.log(if b.cut { "move" } else { "copy" });
         let (say, ended) = tokio::sync::oneshot::channel();

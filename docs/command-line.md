@@ -40,6 +40,7 @@ feroxd [--config FILE] [--json] COMMAND
 | `share prepare NAME` | Gives the folder to the group of the shares, so that the rights of the share are what counts. |
 | `share remove NAME` | Stops sharing a folder (its files are not touched). |
 | `reload` | Tells the running service to read its files again (configuration, users, shares). |
+| `operations list [--user NAME]`, `operations cancel (--user NAME \| --id ID \| --all)` | What is under way for every account, and stopping it. See [users.md](users.md). The service must be running. |
 | `user list`, `user add`, `user passwd`, `user remove` | The users of the shares: see [users.md](users.md). |
 | `user perms`, `permissions` | What a user may do in the interface, and the list of permissions: see [permissions.md](permissions.md). |
 | `user grant`, `user revoke` | Let an account that already exists on the machine open shares, or take that back. |

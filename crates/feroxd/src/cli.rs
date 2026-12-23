@@ -93,6 +93,11 @@ pub enum Command {
     Permissions,
     /// Tell the running service to read its files again (configuration, users, shares)
     Reload,
+    /// What is under way for every account (copies, archives, disks, services, uploads), and stopping it
+    Operations {
+        #[command(subcommand)]
+        action: OperationsAction,
+    },
     /// Partition and format disks
     Disk {
         #[command(subcommand)]
@@ -644,6 +649,29 @@ pub enum ShareAction {
     },
 }
 
+/// What to do with what is under way.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum OperationsAction {
+    /// List what is under way
+    List {
+        /// Only this account's (the system's own: an empty name)
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// Stop what can be stopped: files, archives, uploads. Work on disks and packages is not stopped, and said
+    Cancel {
+        /// Everything of this account
+        #[arg(long, conflicts_with_all = ["id", "all"])]
+        user: Option<String>,
+        /// One operation, by the id `list` gives
+        #[arg(long, conflicts_with = "all")]
+        id: Option<String>,
+        /// Everything of every account
+        #[arg(long)]
+        all: bool,
+    },
+}
+
 /// What to do with the configuration file.
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum ConfigAction {
@@ -847,6 +875,7 @@ pub fn main() -> ExitCode {
             ShareAction::Prepare { name } => share_prepare(&cli, name),
         },
         Command::Reload => reload(&cli),
+        Command::Operations { action } => operations(&cli, action),
         Command::Permissions => permissions_list(&cli),
         Command::Disk { action } => match action {
             DiskAction::Partition {
@@ -1637,6 +1666,85 @@ fn tell_service(cli: &Cli, config: &Config) {
             eprintln!("feroxd: {e}: run `feroxd reload` or restart the service");
         }
     }
+}
+
+/// `feroxd operations`: asks the running service.
+fn operations(cli: &Cli, action: &OperationsAction) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let request = match action {
+        OperationsAction::List { user } => serde_json::json!({ "op": "list", "user": user }),
+        OperationsAction::Cancel { user, id, all } => {
+            if user.is_none() && id.is_none() && !*all {
+                return report_error(cli, "say what to stop: --user NAME, --id ID or --all");
+            }
+            serde_json::json!({ "op": "cancel", "user": user, "id": id, "all": all })
+        }
+    };
+    let answer = match crate::control::ask(&config.state_dir, &request) {
+        Ok(a) => a,
+        Err(e) => return report_error(cli, &e),
+    };
+    if cli.json {
+        print_json(&answer);
+        return ExitCode::SUCCESS;
+    }
+    match action {
+        OperationsAction::List { .. } => {
+            let list = answer.as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("nothing is under way");
+            }
+            for op in list {
+                let text = |k: &str| op.get(k).and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                let progress = op
+                    .get("progress")
+                    .and_then(serde_json::Value::as_u64)
+                    .map_or_else(|| "   ".to_owned(), |p| format!("{p:>2}%"));
+                let user = text("user");
+                let stoppable =
+                    op.get("cancellable").and_then(serde_json::Value::as_bool) == Some(true);
+                println!(
+                    "{:<14} {:<10} {progress}  {}{}",
+                    text("id"),
+                    if user.is_empty() { "(system)" } else { &user },
+                    text("title"),
+                    if stoppable {
+                        ""
+                    } else {
+                        "  [cannot be stopped]"
+                    }
+                );
+            }
+        }
+        OperationsAction::Cancel { .. } => {
+            let names = |k: &str| -> Vec<String> {
+                answer
+                    .get(k)
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let (stopped, kept) = (names("cancelled"), names("kept"));
+            println!("{} stopped", stopped.len());
+            for s in &stopped {
+                println!("  {s}");
+            }
+            if !kept.is_empty() {
+                println!("{} cannot be stopped without harm and go on:", kept.len());
+                for k in &kept {
+                    println!("  {k}");
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn reload(cli: &Cli) -> ExitCode {

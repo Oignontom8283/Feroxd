@@ -145,3 +145,18 @@ test("a folder that is sent adds up its files: done, left, failed and bytes", ()
   assert.equal(summarize([job("done", 10), job("done", 20)]).state, "done");
   assert.equal(summarize([job("failed", 20, 99)]).sent, 20, "never more than the file");
 });
+
+import { countByUser, pick } from "../../crates/feroxd/ui/pages/operations-model.js";
+
+test("what is under way is counted by account, and one account's can be picked", () => {
+  const list = [
+    { id: "task:1", user: "anna", cancellable: true },
+    { id: "task:2", user: "anna", cancellable: false },
+    { id: "upload:x", user: "paul", cancellable: true },
+    { id: "task:3", user: "", cancellable: false },
+  ];
+  assert.deepEqual([...countByUser(list)], [["anna", 2], ["paul", 1], ["", 1]]);
+  assert.equal(pick(list, null).shown.length, 4);
+  assert.deepEqual(pick(list, "anna").stoppable, 1);
+  assert.equal(pick(list, "nobody").shown.length, 0);
+});

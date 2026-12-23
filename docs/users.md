@@ -147,3 +147,24 @@ feroxd admin link              # prints the link; --minutes 5, --base https://na
 ```
 
 The account must be turned on first: a link for a turned off account is refused.
+
+## What is under way
+
+Who may manage the accounts (`users.manage`) sees what every account is doing: copies, archives and uploads of files,
+work on disks, services being installed or started, updates. In **Users**, the **Operations** column gives the number
+for each account; click it (or **Operations** in the toolbar for every account) to see them with their progress, stop one,
+or **Stop all**.
+
+What can be stopped without harm is stopped: copies, moves, archives and uploads. Work on disks, partitions, RAID,
+services and packages cannot be interrupted half way, so it goes on and is listed as such. Stopping is written in the
+journal with who asked.
+
+```
+feroxd operations list [--user anna]
+feroxd operations cancel --user anna        # everything of one account
+feroxd operations cancel --id task:12       # one operation, by the id the list gives
+feroxd operations cancel --all              # everything, for every account
+```
+
+Downloads are not listed: the server does not follow them.
+

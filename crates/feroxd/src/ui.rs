@@ -89,6 +89,12 @@ const ASSETS: &[Asset] = &[
     asset!("/pages/certs.js", JS, "pages/certs.js"),
     asset!("/pages/storage-actions.js", JS, "pages/storage-actions.js"),
     asset!("/pages/storage-wizards.js", JS, "pages/storage-wizards.js"),
+    asset!(
+        "/pages/operations-model.js",
+        JS,
+        "pages/operations-model.js"
+    ),
+    asset!("/pages/operations.js", JS, "pages/operations.js"),
     asset!("/pages/users.js", JS, "pages/users.js"),
 ];
 

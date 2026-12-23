@@ -3642,3 +3642,79 @@ async fn a_link_for_the_administrator_needs_the_administrator_and_sets_the_passw
         StatusCode::OK
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn whoever_manages_the_accounts_sees_what_is_under_way_and_stops_what_can_be_stopped() {
+    let (app, state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    for name in ["anna", "paul"] {
+        let user = serde_json::json!({ "name": name, "password": "a good password 1" });
+        assert_eq!(
+            send(&app, post_json("/api/users", &admin, user)).await.0,
+            StatusCode::OK
+        );
+    }
+    let anna = cookie_of(&app, "anna", "a good password 1").await;
+    // anna copies, paul has a disk operation, the system updates
+    let copy = state.tasks.start_for("a.iso → Main/iso", "anna");
+    copy.set_cancellable();
+    copy.progress(40);
+    let disk = state.tasks.start_for("Format /dev/sdc1", "paul");
+    let _update = state.tasks.start("Package update");
+    let done = state.tasks.start_for("old", "anna");
+    done.succeed();
+
+    // nobody without the right sees or stops anything
+    assert_eq!(
+        send(&app, get("/api/operations", Some(&anna))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let stop = |cookie: &str, body: Value| {
+        request("POST", "/api/operations/cancel", Some(cookie), Some(body))
+    };
+    assert_eq!(
+        send(&app, stop(&anna, serde_json::json!({ "all": true })))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    let (status, _, list) = send(&app, get("/api/operations", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 3, "what ended is not listed: {list:?}");
+    let of = |user: &str| list.iter().filter(|o| o["user"] == user).count();
+    assert_eq!((of("anna"), of("paul"), of("")), (1, 1, 1));
+    let mine = list.iter().find(|o| o["user"] == "anna").unwrap();
+    assert_eq!(
+        (mine["progress"].as_u64(), mine["cancellable"].as_bool()),
+        (Some(40), Some(true))
+    );
+    assert_eq!(
+        list.iter().find(|o| o["user"] == "paul").unwrap()["cancellable"],
+        false
+    );
+
+    // nothing said is nothing stopped
+    let (status, _, _) = send(&app, stop(&admin, serde_json::json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // one account: what can be stopped is, the rest is said
+    let (status, _, out) = send(&app, stop(&admin, serde_json::json!({ "user": "paul" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(out["cancelled"], serde_json::json!([]));
+    assert_eq!(out["kept"].as_array().unwrap().len(), 1);
+    assert!(!state.tasks.get(disk.id()).unwrap().cancel_asked);
+
+    let (_, _, out) = send(&app, stop(&admin, serde_json::json!({ "all": true }))).await;
+    assert_eq!(out["cancelled"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["kept"].as_array().unwrap().len(), 2, "{out}");
+    assert!(state.tasks.get(copy.id()).unwrap().cancel_asked);
+    assert!(
+        state
+            .journal
+            .recent(50)
+            .iter()
+            .any(|e| e.source == "operations" && e.message.contains("admin stopped a.iso"))
+    );
+}

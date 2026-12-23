@@ -482,6 +482,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/me/shares", get(my_shares))
         .route("/api/services/{id}/{action}", post(service_act))
         .route("/api/tasks", get(tasks))
+        .route("/api/operations", get(operations_list))
+        .route("/api/operations/cancel", post(operations_cancel))
         .route("/api/me/tasks", get(my_tasks))
         .route("/api/me/tasks/{id}", get(my_task))
         .route("/api/me/tasks/{id}/cancel", post(my_task_cancel))
@@ -1468,11 +1470,14 @@ async fn service_act(
                 format!("{action:?} is not something a service can do"),
             )
         })?;
-    let task = state.tasks.start(&format!(
-        "{} – {}",
-        service.label,
-        format!("{action:?}").to_lowercase()
-    ));
+    let task = state.tasks.start_for(
+        &format!(
+            "{} – {}",
+            service.label,
+            format!("{action:?}").to_lowercase()
+        ),
+        &who.user,
+    );
     let id = task.id().0;
     state.journal.info(
         "services",
@@ -1647,8 +1652,9 @@ async fn updates_run(State(state): State<Shared>, who: Authed) -> Result<Json<Ch
             .journal
             .info("updates", &format!("update started by {}", who.user));
         let shared = state.clone();
+        let user = who.user.clone();
         std::thread::spawn(move || {
-            let task = shared.tasks.start("Package update");
+            let task = shared.tasks.start_for("Package update", &user);
             let updater = crate::updates::Updater::new(shared.runner.as_ref(), &shared.state_dir);
             let _ = updater.run(&shared.updates, task, crate::updates::now());
         });
@@ -1773,6 +1779,47 @@ fn own_task(state: &AppState, who: &Authed, id: u32) -> Result<feroxd_core::task
         .get(feroxd_core::tasks::TaskId(id))
         .filter(|t| t.owner.as_deref() == Some(who.user.as_str()))
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no such task of yours"))
+}
+
+/// What is going on for every account (who may manage accounts).
+async fn operations_list(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<Vec<crate::operations::Operation>>, ApiError> {
+    who.require(&state, "users.manage")?;
+    blocking(move || Ok(Json(crate::operations::list(&state)))).await
+}
+
+#[derive(Serialize)]
+struct Stopped {
+    ok: bool,
+    cancelled: Vec<String>,
+    /// What cannot be stopped without harm, and goes on.
+    kept: Vec<String>,
+}
+
+/// Stops what the body says (an account, one operation, or everything) and can be stopped.
+async fn operations_cancel(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(filter): Json<crate::operations::Filter>,
+) -> Result<Json<Stopped>, ApiError> {
+    who.require(&state, "users.manage")?;
+    if !filter.is_given() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "say what to stop: a user, an id, or all",
+        ));
+    }
+    blocking(move || {
+        let out = crate::operations::cancel(&state, &filter, &who.user);
+        Ok(Json(Stopped {
+            ok: true,
+            cancelled: out.cancelled,
+            kept: out.kept,
+        }))
+    })
+    .await
 }
 
 #[derive(Serialize)]
@@ -2145,7 +2192,7 @@ fn start_storage_task(
     + Send
     + 'static,
 ) -> Json<Started> {
-    let task = state.tasks.start(&title);
+    let task = state.tasks.start_for(&title, &who.user);
     let id = task.id().0;
     state
         .journal
@@ -3217,7 +3264,7 @@ async fn share_prepare(
         let path = place.path().to_owned();
         let task = state
             .tasks
-            .start(&format!("Prepare the folder of {}", share.name));
+            .start_for(&format!("Prepare the folder of {}", share.name), &who.user);
         let id = task.id().0;
         state.journal.info(
             "shares",

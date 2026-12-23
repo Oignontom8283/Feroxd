@@ -6,13 +6,20 @@ import { api } from "../api.js";
 import { notice, field, checkbox, openDialog, openFloating, toast, toolbar, button, grid, panel, pageBar } from "../components.js";
 import { can, passwordLimits, permissionCatalog } from "../perm.js";
 import { keysEditor } from "../sshkeys.js";
+import { openOperations } from "./operations.js";
+import { countByUser } from "./operations-model.js";
 
 let selectedUser = null;
 let selectedGroup = null;
 
 export async function load() {
-  const [accounts, samba, settings] = await Promise.all([api.accounts(), api.samba(), can("*") ? api.settings().catch(() => null) : null]);
-  return { accounts, samba, configFile: settings && settings.settings ? settings.settings.config_file : "config.toml" };
+  const [accounts, samba, settings, operations] = await Promise.all([
+    api.accounts(),
+    api.samba(),
+    can("*") ? api.settings().catch(() => null) : null,
+    can("users.manage") ? api.operations().catch(() => []) : [],
+  ]);
+  return { accounts, samba, operations, configFile: settings && settings.settings ? settings.settings.config_file : "config.toml" };
 }
 
 function permissionsText(list) {
@@ -332,6 +339,8 @@ export function render(data, { reload }) {
   const canChange = status.installed && (status.support === "full" || status.support === "cautious") && can("users.manage");
   const cautious = status.support === "cautious";
   const rows = can("*") ? [ADMIN_ROW, ...accounts.users] : accounts.users;
+  const counts = countByUser(data.operations || []);
+  const showOperations = (name) => openOperations({ user: name, changed: reload });
   if (!rows.some((u) => u.name === selectedUser)) selectedUser = null;
   if (!accounts.groups.some((g) => g.name === selectedGroup)) selectedGroup = null;
   const picked = rows.find((u) => u.name === selectedUser) || null;
@@ -352,6 +361,7 @@ export function render(data, { reload }) {
       button(t("users.permissions_button"), { iconName: "lock", disabled: !(canChange && user && user.web_login), onClick: () => permissionsDialog(user, reload) }),
       button(t("req.button"), { iconName: "lock", disabled: !(canChange && user && user.web_login), onClick: () => requirementsDialog(user, accounts.global, reload) }),
       button(t("link.button"), { iconName: "gear", disabled: !(isAdmin ? can("*") : canChange && user && user.web_login), onClick: () => linkDialog(picked) }),
+      button(t("users.operations_all"), { iconName: "gear", disabled: !can("users.manage"), onClick: () => showOperations(null) }),
       button(t("app.reload"), { iconName: "refresh", onClick: reload }),
     ),
   );
@@ -366,6 +376,20 @@ export function render(data, { reload }) {
         { title: t("users.member_of"), cell: (u) => u.groups.join(", ") },
         { title: t("users.login"), cell: (u) => (u.web_login ? t("users.can_login") : h("span", { class: "muted" }, t("users.no_login"))) },
         { title: t("users.permissions"), cell: (u) => permissionsText(u.permissions) },
+        {
+          title: t("users.operations"),
+          class: "num",
+          cell: (u) => {
+            const n = counts.get(u.name) || 0;
+            if (!n || !can("users.manage")) return n ? String(n) : "";
+            const open = h("button", { type: "button", class: "opcount", title: t("ops.of", { name: u.name }) }, String(n));
+            open.addEventListener("click", (e) => {
+              e.stopPropagation();
+              showOperations(u.name);
+            });
+            return open;
+          },
+        },
       ],
       rows,
       {
@@ -385,6 +409,7 @@ export function render(data, { reload }) {
                 { label: t("req.button"), iconName: "lock", disabled: !(canChange && u.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => requirementsDialog(u, accounts.global, reload) },
                 { label: t("link.button"), iconName: "gear", disabled: !(canChange && u.web_login), reason: canChange ? t("users.no_login") : t("app.not_allowed"), onClick: () => linkDialog(u) },
                 { label: t("keys.edit"), iconName: "lock", onClick: () => keysDialog(u, canChange) },
+                { label: t("users.operations_of"), iconName: "gear", disabled: !can("users.manage"), reason: t("app.not_allowed"), onClick: () => showOperations(u.name) },
                 { separator: true },
                 { label: t("users.remove"), iconName: "trash", danger: true, disabled: !canChange, reason: t("app.not_allowed"), onClick: () => removeUserDialog(u, cautious, reload) },
               ],
