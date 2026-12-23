@@ -666,6 +666,9 @@ async fn archive(
 
 // ------------------------------------------------------------------------------------------------- streaming in
 
+/// What is gathered from the connection before it is written (and what a thread is taken for).
+const PIECE: usize = 256 * 1024;
+
 /// A file sent by the browser, written as it comes (the body is not kept in memory).
 async fn upload(
     State(state): State<Shared>,
@@ -676,51 +679,60 @@ async fn upload(
 ) -> Result<Json<Changed>, ApiError> {
     use http_body_util::BodyExt;
     who.require(&state, "files.browse")?;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
     let st = state.clone();
     let user = who.user.clone();
     let path = q.path.clone();
-    let writer = tokio::task::spawn_blocking(move || -> Result<u64, ApiError> {
-        let (share, _, owner) = open_share(&st, &user, &name, Right::Write)?;
-        let mut file = share
-            .create_file(&path, q.replace, owner)
-            .map_err(file_error)?;
-        let mut written = 0u64;
-        while let Some(chunk) = rx.blocking_recv() {
-            file.write_all(&chunk).map_err(|e| {
-                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{path}: {e}"))
-            })?;
-            written += chunk.len() as u64;
-        }
-        file.sync_all().map_err(|e| {
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{path}: {e}"))
-        })?;
-        Ok(written)
-    });
-    let mut body = body;
+    let name_ = name.clone();
+    let replace = q.replace;
+    let mut file = blocking(move || {
+        let (share, _, owner) = open_share(&st, &user, &name_, Right::Write)?;
+        share.create_file(&path, replace, owner).map_err(file_error)
+    })
+    .await?;
+    // a thread is taken only for the time of a write: a slow sender holds none
+    let path = q.path.clone();
+    let mut pending = Vec::with_capacity(PIECE);
+    let mut written = 0u64;
     let mut broken = None;
-    while let Some(frame) = body.frame().await {
-        match frame {
-            Ok(frame) => {
+    let mut body = body;
+    loop {
+        let frame = body.frame().await;
+        let last = match frame {
+            Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
-                    if tx.send(data).await.is_err() {
-                        break;
-                    }
+                    pending.extend_from_slice(&data);
                 }
+                false
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 broken = Some(e.to_string());
-                break;
+                true
             }
+            None => true,
+        };
+        if pending.len() >= PIECE || (last && !pending.is_empty()) {
+            let piece = std::mem::replace(&mut pending, Vec::with_capacity(PIECE));
+            written += piece.len() as u64;
+            let p = path.clone();
+            file = blocking(move || {
+                file.write_all(&piece).map_err(|e| {
+                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{p}: {e}"))
+                })?;
+                Ok(file)
+            })
+            .await?;
+        }
+        if last {
+            break;
         }
     }
-    drop(tx);
-    let written = writer.await.map_err(|_| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "the upload was interrupted",
-        )
-    })??;
+    let p = path.clone();
+    blocking(move || {
+        file.sync_all().map_err(|e| {
+            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{p}: {e}"))
+        })
+    })
+    .await?;
     if let Some(e) = broken {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -982,11 +994,11 @@ async fn upload_block(
                 format!("the header {HASH_HEADER} must hold the SHA-256 of the block"),
             )
         })?;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
     let st = state.clone();
     let user = who.user.clone();
-    let writer = tokio::task::spawn_blocking(move || -> Result<(u64, u64), ApiError> {
-        let (s, share) = session_of(&st, &user, &name, &id)?;
+    let (id_, name_) = (id.clone(), name.clone());
+    let (mut file, want) = blocking(move || {
+        let (s, share) = session_of(&st, &user, &name_, &id_)?;
         if s.state != crate::uploads::State::Receiving {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -1004,25 +1016,55 @@ async fn upload_block(
         let fail =
             |e: std::io::Error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         // while it is written the block does not count as arrived
-        crate::uploads::Uploads::new(&st.state_dir).update(&id, &user, |s| {
+        crate::uploads::Uploads::new(&st.state_dir).update(&id_, &user, |s| {
             if let Some(h) = s.hashes.get_mut(n as usize) {
                 h.clear();
             }
         });
         file.seek(SeekFrom::Start(n * s.block)).map_err(fail)?;
-        let mut hasher = Context::new(&SHA256);
-        let mut at = 0u64;
-        while let Some(chunk) = rx.blocking_recv() {
-            at += chunk.len() as u64;
-            if at > want {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("block {n} holds {want} bytes, more arrived"),
-                ));
+        Ok((file, want))
+    })
+    .await?;
+    // a thread is taken only for the time of a write: a slow sender holds none
+    let mut hasher = Context::new(&SHA256);
+    let mut at = 0u64;
+    let mut pending = Vec::with_capacity(PIECE);
+    let mut body = body;
+    loop {
+        let last = match body.frame().await {
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    at += data.len() as u64;
+                    if at > want {
+                        return Err(ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            format!("block {n} holds {want} bytes, more arrived"),
+                        ));
+                    }
+                    pending.extend_from_slice(&data);
+                }
+                false
             }
-            hasher.update(&chunk);
-            file.write_all(&chunk).map_err(fail)?;
+            Some(Err(_)) | None => true,
+        };
+        if pending.len() >= PIECE || (last && !pending.is_empty()) {
+            let piece = std::mem::replace(&mut pending, Vec::with_capacity(PIECE));
+            (file, hasher) = blocking(move || {
+                hasher.update(&piece);
+                file.write_all(&piece).map_err(|e| {
+                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+                })?;
+                Ok((file, hasher))
+            })
+            .await?;
         }
+        if last {
+            break;
+        }
+    }
+    drop(file);
+    let (st, user) = (state.clone(), who.user.clone());
+    let (done, blocks) = blocking(move || {
         if at != want {
             return Err(ApiError::new(
                 StatusCode::BAD_REQUEST,
@@ -1038,7 +1080,7 @@ async fn upload_block(
         }
         // not flushed here: the sender would wait for the disk between two blocks. The whole is flushed before it
         // takes its name, and every block is read back and checked first
-        let (done, blocks) = crate::uploads::Uploads::new(&st.state_dir)
+        crate::uploads::Uploads::new(&st.state_dir)
             .update(&id, &user, |s| {
                 if let Some(h) = s.hashes.get_mut(n as usize) {
                     *h = seen;
@@ -1049,29 +1091,9 @@ async fn upload_block(
                     s.blocks(),
                 )
             })
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the upload was given up"))?;
-        Ok((done, blocks))
-    });
-    let mut body = body;
-    while let Some(frame) = body.frame().await {
-        match frame {
-            Ok(frame) => {
-                if let Ok(data) = frame.into_data()
-                    && tx.send(data).await.is_err()
-                {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    drop(tx);
-    let (done, blocks) = writer.await.map_err(|_| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "the block was interrupted",
-        )
-    })??;
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "the upload was given up"))
+    })
+    .await?;
     Ok(Json(BlockReceived {
         block: n,
         done,
