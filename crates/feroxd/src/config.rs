@@ -730,6 +730,11 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("updates.command", false),
 ];
 
+/// Settings that the interface never changes, even for somebody who may change the others: they decide what the
+/// service runs as root (the command of the updates) or where it keeps and writes its files. They are changed in the
+/// configuration file, by somebody who is on the machine.
+pub const FILE_ONLY: &[&str] = &["updates.command", "state_dir", "log_dir"];
+
 /// Writes settings into the file, keeping everything else (comments included). The result must be an acceptable
 /// configuration, or nothing is written. `changes` maps a name of [`EDITABLE`] to its new value (JSON: a text, a
 /// number, true/false, a list of texts).

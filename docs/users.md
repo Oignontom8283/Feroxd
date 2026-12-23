@@ -168,3 +168,10 @@ feroxd operations cancel --all              # everything, for every account
 
 Downloads are not listed: the server does not follow them.
 
+
+## Who may change which account
+
+Somebody with `users.manage` can change another account (its password, its one-time link, its keys, its
+requirements, its groups, its permissions, or remove it) only if they hold **every permission that account holds**.
+Otherwise the change is refused: an account that manages the accounts cannot take over the administrator or an
+account that can do more. Changing the password of another account also ends that account's open logins.

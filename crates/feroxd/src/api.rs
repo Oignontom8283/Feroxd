@@ -882,6 +882,29 @@ impl Authed {
         self.require_any(state, &[needed])
     }
 
+    /// Refuses (403) unless this user holds every permission of `target`: somebody who manages the accounts cannot
+    /// reach the account of somebody who can do more, or become them.
+    fn outranks(&self, state: &AppState, target: &str) -> Result<(), ApiError> {
+        if target == self.user {
+            return Ok(());
+        }
+        let mine = self.permissions(state);
+        if state
+            .permissions_of(target)
+            .iter()
+            .all(|p| permissions::allows(&mine, p))
+        {
+            Ok(())
+        } else {
+            Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "{target} can do more than you: only somebody with all their permissions can change this account"
+                ),
+            ))
+        }
+    }
+
     /// Refuses (403) unless the user may do at least one of these.
     fn require_any(&self, state: &AppState, needed: &[&str]) -> Result<(), ApiError> {
         if permissions::allows_any(&self.permissions(state), needed) {
@@ -1953,6 +1976,7 @@ async fn settings(
         crate::config::EDITABLE
             .iter()
             .map(|(k, _)| *k)
+            .filter(|k| !crate::config::FILE_ONLY.contains(k))
             .collect::<Vec<_>>()
     );
     Ok(Json(out))
@@ -1965,6 +1989,15 @@ async fn settings_change(
     Json(body): Json<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "settings.manage")?;
+    if let Some(key) = body
+        .keys()
+        .find(|k| crate::config::FILE_ONLY.contains(&k.as_str()))
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            format!("{key} is changed in the configuration file, not from the interface"),
+        ));
+    }
     blocking(move || {
         crate::config::store_settings(&state.config_path, &body)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -2131,6 +2164,7 @@ async fn user_requirements(
     Json(body): Json<RequirementsBody>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "users.manage")?;
+    who.outranks(&state, &name)?;
     let actor = who.user.clone();
     let done = format!("what is asked of {name} changed");
     account_change(state, done, move |a| {
@@ -2146,6 +2180,7 @@ async fn user_permissions(
     Json(body): Json<PermissionsBody>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "users.manage")?;
+    who.outranks(&state, &name)?;
     let actor = who.user.clone();
     let actor_permissions = who.permissions(&state);
     let done = format!("permissions of {name} changed");
@@ -3600,6 +3635,7 @@ async fn set_user_keys(
     Json(b): Json<KeysBody>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "users.manage")?;
+    who.outranks(&state, &name)?;
     blocking(move || store_keys(&state, &who.user, &name, &b.keys)).await
 }
 
@@ -3679,11 +3715,19 @@ async fn user_password(
     Json(b): Json<PasswordOfBody>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "users.manage")?;
+    who.outranks(&state, &name)?;
     let done = format!("password of user {name} changed");
-    account_change(state, done, move |a| {
+    let (sessions, gone, actor) = (state.clone(), name.clone(), who.user.clone());
+    let result = account_change(state, done, move |a| {
         a.set_password(&name, &b.password, b.confirm)
     })
-    .await
+    .await;
+    if result.is_ok() && gone != actor {
+        // somebody who had the old password, or a stolen session, must not keep the account
+        sessions.sessions.revoke_user(&gone);
+        crate::webdav::remembered().forget_all();
+    }
+    result
 }
 
 async fn other_grant(
@@ -3724,6 +3768,7 @@ async fn user_remove(
     Query(q): Query<ConfirmQuery>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "users.manage")?;
+    who.outranks(&state, &name)?;
     let done = format!("user {name} removed");
     let who_gone = name.clone();
     let sessions = state.clone();
@@ -3770,6 +3815,7 @@ async fn member_add(
     Query(q): Query<ConfirmQuery>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "users.manage")?;
+    who.outranks(&state, &user)?;
     let done = format!("user {user} added to group {group}");
     account_change(state, done, move |a| {
         a.set_member(&group, &user, true, q.confirm)
@@ -3784,6 +3830,7 @@ async fn member_remove(
     Query(q): Query<ConfirmQuery>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "users.manage")?;
+    who.outranks(&state, &user)?;
     let done = format!("user {user} removed from group {group}");
     account_change(state, done, move |a| {
         a.set_member(&group, &user, false, q.confirm)

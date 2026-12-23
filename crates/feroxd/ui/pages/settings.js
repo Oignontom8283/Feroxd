@@ -32,7 +32,6 @@ const FIELDS = [
   ["password_level", "choice:weak,medium,high", "settings.pw_level", "settings.h.pw_level"],
   ["require_totp", "bool", "settings.require_totp", "settings.h.require_totp"],
   ["login_failures_per_address", "number", "settings.fail_address", "settings.h.fail"],
-  ["log_dir", "text", "settings.log_dir", ""],
   ["log_retention_days", "number", "settings.log_days", "settings.h.zero"],
   ["log_max_megabytes", "number", "settings.log_mb", "settings.h.zero"],
   ["recycle_days", "number", "settings.recycle_days", "settings.h.recycle"],
@@ -40,11 +39,9 @@ const FIELDS = [
   ["verify_uploads", "bool", "settings.verify_uploads", ""],
   ["mdns", "bool", "settings.mdns", ""],
   ["wsd", "bool", "settings.wsd", ""],
-  ["state_dir", "text", "settings.state_dir", ""],
   ["updates.enabled", "bool", "updates.enabled", ""],
   ["updates.interval_days", "number", "settings.upd_days", ""],
   ["updates.hour", "number", "settings.upd_hour", "settings.h.hour"],
-  ["updates.command", "list", "settings.upd_command", "settings.h.command"],
 ];
 
 function valueOf(settings, key) {

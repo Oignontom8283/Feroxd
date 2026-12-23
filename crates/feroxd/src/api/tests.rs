@@ -2383,6 +2383,86 @@ async fn only_who_holds_everything_can_remove_the_administrator() {
     assert_eq!(send(&app, remove).await.0, StatusCode::FORBIDDEN);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn whoever_manages_the_accounts_cannot_reach_an_account_that_can_do_more() {
+    let (app, _dir, admin, anna) = app_with_anna().await;
+    let chef = serde_json::json!({ "name": "chef", "password": "chef password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, chef)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(give(&app, &admin, "chef", &["*"]).await, StatusCode::OK);
+    assert_eq!(
+        give(&app, &admin, "anna", &["users.manage"]).await,
+        StatusCode::OK
+    );
+    let new_password = serde_json::json!({ "password": "taken over 123" });
+    for (method, uri, body) in [
+        (
+            "POST",
+            "/api/users/chef/password",
+            Some(new_password.clone()),
+        ),
+        ("POST", "/api/users/admin/password", Some(new_password)),
+        ("DELETE", "/api/users/chef", None),
+        (
+            "POST",
+            "/api/users/chef/link",
+            Some(serde_json::json!({ "base": "https://nas.example.org" })),
+        ),
+        (
+            "POST",
+            "/api/users/admin/link",
+            Some(serde_json::json!({ "base": "https://nas.example.org" })),
+        ),
+        (
+            "PUT",
+            "/api/users/chef/requirements",
+            Some(serde_json::json!({ "password_level": null, "totp": "exempt" })),
+        ),
+        (
+            "PUT",
+            "/api/users/chef/permissions",
+            Some(serde_json::json!({ "permissions": [] })),
+        ),
+    ] {
+        let (status, _, body) = send(&app, request(method, uri, Some(&anna), body)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+    }
+    // the password of chef is still the one chef chose
+    let _ = cookie_of(&app, "chef", "chef password 1").await;
+    // somebody who holds as much can still manage
+    assert_eq!(
+        give(&app, &admin, "anna", &["users.manage", "files.browse"]).await,
+        StatusCode::OK
+    );
+    let ok = serde_json::json!({ "password": "another one 12" });
+    assert_eq!(
+        send(&app, post_json("/api/users/anna/password", &anna, ok))
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_settings_that_run_commands_as_root_are_not_changed_from_the_interface() {
+    let (app, _dir, admin, _anna) = app_with_anna().await;
+    for key in ["updates.command", "state_dir", "log_dir"] {
+        let body = serde_json::json!({ key: if key == "updates.command" { serde_json::json!(["/bin/sh"]) } else { serde_json::json!("/tmp/x") } });
+        let (status, _, answer) = send(
+            &app,
+            request("PUT", "/api/settings", Some(&admin), Some(body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{key}: {answer}");
+    }
+    let (_, _, view) = send(&app, get("/api/settings", Some(&admin))).await;
+    let editable = view["editable"].as_array().unwrap();
+    assert!(!editable.iter().any(|k| k == "updates.command"));
+    assert!(editable.iter().any(|k| k == "session_hours"));
+}
+
 // ------------------------------------------------------------------------------------------------- the explorer
 
 async fn body_text(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {

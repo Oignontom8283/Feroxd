@@ -79,9 +79,9 @@ async fn make(
     Json(body): Json<MakeBody>,
 ) -> Result<Json<Made>, ApiError> {
     who.require(&state, "users.manage")?;
+    // an account is opened only by somebody who can do all it can do (the administrator can do everything)
+    who.outranks(&state, &name)?;
     if name == ADMIN {
-        // the account that can do everything is opened only by somebody who can do everything
-        who.require(&state, "*")?;
         if !state.admin_enabled() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
