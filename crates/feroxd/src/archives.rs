@@ -389,7 +389,12 @@ pub fn create_job(
     }
     // its lines on the error output (one "+ name" a file), no progress bar, names never taken for wildcards
     // -snl: a link is kept as a link, never replaced by what it points to
-    a.extend(["-snl", "-bb1", "-bso2", "-bse2", "-bsp0", "-y", "-spd", "--"].map(str::to_owned));
+    a.extend(
+        [
+            "-snl", "-bb1", "-bso2", "-bse2", "-bsp0", "-y", "-spd", "--",
+        ]
+        .map(str::to_owned),
+    );
     a.push(output.display().to_string());
     a.extend(names.iter().map(|n| plain_name(n)));
     Ok(Job {

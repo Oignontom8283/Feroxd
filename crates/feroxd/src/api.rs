@@ -307,11 +307,7 @@ impl AppState {
             pasting: Mutex::default(),
             journal,
             sessions: Sessions::new(session_ttl),
-            limiter: LoginLimiter::new(
-                auth::DEFAULT_FAILURES_PER_ADDRESS,
-                auth::DEFAULT_FAILURES_TOTAL,
-                Duration::from_secs(60),
-            ),
+            limiter: LoginLimiter::new(auth::DEFAULT_FAILURES_PER_ADDRESS, Duration::from_secs(60)),
             policy: RwLock::new(auth::PasswordPolicy::default()),
             require_totp: RwLock::new(false),
             credentials: RwLock::new(credentials),
@@ -671,18 +667,22 @@ async fn webdav(state: Shared, request: axum::extract::Request, only: Option<&st
                 .map(|r| r.hashed_password)
                 .filter(|h| !h.is_empty())
         };
-        let pw = password.clone();
-        let ok =
-            tokio::task::spawn_blocking(move || hash.is_some_and(|h| verify_password(&h, &pw)))
-                .await
-                .unwrap_or(false);
+        let ok = match hash {
+            Some(h) => match auth::verify_gated(h, password.clone()).await {
+                Some(ok) => ok,
+                None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            },
+            None => {
+                let _ = auth::verify_gated(dummy_hash(), password.clone()).await;
+                false
+            }
+        };
         if !ok {
-            state.limiter.failure(ip);
             log_failed_login(&state, ip, &name);
             tokio::time::sleep(Duration::from_millis(300)).await;
             return webdav_challenge();
         }
-        state.limiter.success(ip);
+        state.limiter.refund(ip);
         remembered.keep(&name, &password);
     }
     let places: Vec<crate::webdav::Place> = shares_of_user(&state, &name)
@@ -963,6 +963,12 @@ struct LoginBody {
 /// A hash to check against when the user does not exist, so that answering takes the same time either way.
 static DUMMY_HASH: OnceLock<String> = OnceLock::new();
 
+fn dummy_hash() -> String {
+    DUMMY_HASH
+        .get_or_init(|| auth::hash_password("nobody has this password").unwrap_or_default())
+        .clone()
+}
+
 async fn login(
     State(state): State<Shared>,
     Client(ip): Client,
@@ -1004,19 +1010,16 @@ async fn login(
     };
     let password = body.password;
     let for_shares = (username == ADMIN).then(|| password.clone());
-    let ok = tokio::task::spawn_blocking(move || {
-        let known = hash.is_some();
-        let hash = hash.unwrap_or_else(|| {
-            DUMMY_HASH
-                .get_or_init(|| auth::hash_password("nobody has this password").unwrap_or_default())
-                .clone()
-        });
-        verify_password(&hash, &password) && known
-    })
-    .await
-    .unwrap_or(false);
-    if !ok {
-        state.limiter.failure(ip);
+    let known = hash.is_some();
+    let Some(right) = auth::verify_gated(hash.unwrap_or_else(dummy_hash), password).await else {
+        let mut err = ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many logins at once, try again in a moment",
+        );
+        err.retry_after = Some(5);
+        return Err(err);
+    };
+    if !(right && known) {
         log_failed_login(&state, ip, &username);
         tokio::time::sleep(Duration::from_millis(300)).await;
         return Err(ApiError::unauthorized());
@@ -1025,11 +1028,13 @@ async fn login(
     match signin::second_step(&state, &username, &body.code, ip).await {
         signin::Step::Pass => {}
         signin::Step::NeedCode => {
+            // the password was right: the attempt is given back, the code is what is guessed now
+            state.limiter.refund(ip);
             return Ok(Json(serde_json::json!({ "ok": false, "totp": true })).into_response());
         }
         signin::Step::Wrong => return Err(ApiError::unauthorized()),
     }
-    state.limiter.success(ip);
+    state.limiter.refund(ip);
     // the administrator opens the shares with the same password: its account is made the first time it comes in
     if let Some(password) = for_shares.filter(|_| state.runner.is_real()) {
         let runner = state.runner.clone();
@@ -2037,14 +2042,13 @@ async fn change_own_password(
                 .unwrap_or_default()
         };
         if !verify_password(&current_hash, &body.current) {
-            state.limiter.failure(ip);
             log_failed_login(&state, ip, &who.user);
             return Err(ApiError::new(
                 StatusCode::FORBIDDEN,
                 "the current password is not right",
             ));
         }
-        state.limiter.success(ip);
+        state.limiter.refund(ip);
         if who.user == ADMIN {
             let hash = auth::hash_password(&body.password).map_err(|e| {
                 state.journal.error("settings", &e.to_string());

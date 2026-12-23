@@ -274,7 +274,7 @@ async fn nothing_is_called_free_when_the_mount_table_cannot_be_read() {
 #[tokio::test(flavor = "current_thread")]
 async fn too_many_wrong_passwords_pause_logins_even_for_the_right_one() {
     let mut state = state_with(reference_nas(), password());
-    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(2, 1000, Duration::from_secs(60));
+    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(2, Duration::from_secs(60));
     let app = router(state);
     for _ in 0..2 {
         let (status, _, _) = send(&app, login_request("wrong")).await;
@@ -2071,7 +2071,7 @@ fn login_from(ip: [u8; 4], username: &str, password: &str) -> Request<Body> {
 #[tokio::test(flavor = "current_thread")]
 async fn a_failed_login_is_logged_for_fail2ban_and_punishes_only_its_address() {
     let mut state = state_with(reference_nas(), password());
-    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(2, 1000, Duration::from_secs(60));
+    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(2, Duration::from_secs(60));
     let journal = state.journal.clone();
     let app = router(state);
     for _ in 0..2 {
@@ -2160,21 +2160,39 @@ async fn the_length_of_passwords_follows_the_configuration_and_the_forms_know_it
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_botnet_that_stays_under_the_limit_of_each_address_pauses_everybody() {
+async fn many_addresses_each_under_its_limit_do_not_pause_the_others() {
     let mut state = state_with(reference_nas(), password());
-    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(5, 3, Duration::from_secs(60));
+    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(5, Duration::from_secs(60));
     let app = router(state);
-    for last in 1..=3u8 {
+    for last in 1..=60u8 {
         let (status, _, _) = send(&app, login_from([203, 0, 113, last], "admin", "wrong")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
-    let (status, headers, _) = send(&app, login_from([192, 168, 1, 9], "admin", PASSWORD)).await;
-    assert_eq!(
-        status,
-        StatusCode::TOO_MANY_REQUESTS,
-        "even somebody who never failed"
-    );
-    assert!(headers.get("retry-after").is_some());
+    let (status, _, _) = send(&app, login_from([192, 168, 1, 9], "admin", PASSWORD)).await;
+    assert_eq!(status, StatusCode::OK, "somebody else is not locked out");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn guesses_sent_together_are_counted_before_they_are_examined() {
+    let mut state = state_with(reference_nas(), password());
+    Arc::get_mut(&mut state).unwrap().limiter = LoginLimiter::new(3, Duration::from_secs(60));
+    let app = router(state);
+    let mut tries = Vec::new();
+    for _ in 0..20 {
+        let app = app.clone();
+        tries.push(tokio::spawn(async move {
+            send(&app, login_from([198, 51, 100, 7], "admin", "wrong"))
+                .await
+                .0
+        }));
+    }
+    let mut refused = 0;
+    for t in tries {
+        if t.await.unwrap() == StatusCode::TOO_MANY_REQUESTS {
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 17, "only three were worked out");
 }
 
 #[tokio::test(flavor = "current_thread")]

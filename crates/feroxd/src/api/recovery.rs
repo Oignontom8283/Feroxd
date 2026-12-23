@@ -126,7 +126,6 @@ struct Looked {
 
 /// A wrong token counts like a wrong password: it cannot be guessed at.
 fn refuse(state: &Shared, ip: std::net::IpAddr) -> ApiError {
-    state.limiter.failure(ip);
     log_failed_login(state, ip, "(one-time link)");
     ApiError::new(StatusCode::NOT_FOUND, "this link does not work (any more)")
 }
@@ -150,6 +149,8 @@ async fn look(
     let Some(link) = Links::in_dir(&state.state_dir).peek(&token, auth::unix_now()) else {
         return Err(refuse(&state, ip));
     };
+    // a link that exists is not a guess
+    state.limiter.refund(ip);
     let policy = state.policy_for(&link.user);
     Ok(Json(Looked {
         user: link.user,
@@ -179,6 +180,8 @@ async fn redeem(
         let Some(link) = links.peek(&body.token, auth::unix_now()) else {
             return Err(refuse(&state, ip));
         };
+        // a link that exists is not a guess
+        state.limiter.refund(ip);
         let user = link.user.clone();
         // a password that is too weak is told before the link is used up
         state
@@ -241,7 +244,6 @@ async fn redeem(
         }
         state.sessions.revoke_user(&user);
         crate::webdav::remembered().forget_all();
-        state.limiter.success(ip);
         state.journal.warn(
             "accounts",
             &format!("{user} chose a new password with a one-time link"),

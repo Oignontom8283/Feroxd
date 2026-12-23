@@ -579,38 +579,45 @@ impl Sessions {
 
 const MAX_TRACKED_ADDRESSES: u16 = 512;
 
-/// Wrong passwords per minute from one address, unless the configuration says otherwise.
+/// Attempts per minute from one address, unless the configuration says otherwise.
 pub const DEFAULT_FAILURES_PER_ADDRESS: u16 = 5;
-/// Wrong passwords per minute from everybody together, after which every login is paused, unless the configuration
-/// says otherwise.
-pub const DEFAULT_FAILURES_TOTAL: u16 = 50;
 
-/// Slows down password guessing at two levels: after too many failures from one address, that address (and only it)
-/// must wait; after too many from everybody together (a botnet, each machine trying a few times), everybody must.
+/// Slows down password guessing: an address that has used its attempts must wait, and only that address.
+///
+/// An attempt is counted when it arrives, before the password is worked out, so that a hundred requests sent
+/// together are not all examined. A right password gives its attempt back. An IPv6 address counts as its whole /64:
+/// a machine owns billions of addresses there.
 pub struct LoginLimiter {
     per_address: u16,
-    total: u16,
     window: Duration,
     state: Mutex<LimiterState>,
 }
 
 struct LimiterState {
     addresses: HashMap<IpAddr, (Instant, u32)>,
-    /// When the current window of everybody's failures began, and how many there were.
-    all: (Instant, u32),
+}
+
+/// The address a limit counts for: an IPv6 address stands for its /64.
+fn key_of(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => {
+            let mut o = v6.octets();
+            o[8..].fill(0);
+            IpAddr::V6(o.into())
+        }
+        v4 => v4,
+    }
 }
 
 impl LoginLimiter {
-    /// Allows `per_address` wrong passwords per `window` from each address, and `total` from all of them together.
+    /// Allows `per_address` attempts per `window` from each address.
     #[must_use]
-    pub fn new(per_address: u16, total: u16, window: Duration) -> Self {
+    pub fn new(per_address: u16, window: Duration) -> Self {
         Self {
             per_address,
-            total,
             window,
             state: Mutex::new(LimiterState {
                 addresses: HashMap::new(),
-                all: (Instant::now(), 0),
             }),
         }
     }
@@ -621,43 +628,17 @@ impl LoginLimiter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// `Ok` if a login attempt from `ip` may be examined now, otherwise how long to wait.
+    /// `Ok` if a login attempt from `ip` may be examined now (it is counted at once), otherwise how long to wait.
     ///
     /// # Errors
-    /// The remaining wait, when a limit is reached.
+    /// The remaining wait, when the address has used its attempts.
     pub fn check(&self, ip: IpAddr) -> Result<(), Duration> {
         self.check_at(ip, Instant::now())
     }
 
     pub(crate) fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+        let ip = key_of(ip);
         let mut st = self.lock();
-        let left = |start: Instant| self.window.saturating_sub(now.duration_since(start));
-        if now.duration_since(st.all.0) >= self.window {
-            st.all = (now, 0);
-        } else if st.all.1 >= u32::from(self.total) {
-            return Err(left(st.all.0));
-        }
-        match st.addresses.get(&ip) {
-            Some((start, _)) if now.duration_since(*start) >= self.window => {
-                st.addresses.remove(&ip);
-                Ok(())
-            }
-            Some((start, n)) if *n >= u32::from(self.per_address) => Err(left(*start)),
-            _ => Ok(()),
-        }
-    }
-
-    /// Records a wrong password from `ip`.
-    pub fn failure(&self, ip: IpAddr) {
-        self.failure_at(ip, Instant::now());
-    }
-
-    pub(crate) fn failure_at(&self, ip: IpAddr, now: Instant) {
-        let mut st = self.lock();
-        if now.duration_since(st.all.0) >= self.window {
-            st.all = (now, 0);
-        }
-        st.all.1 = st.all.1.saturating_add(1);
         let room = usize::from(MAX_TRACKED_ADDRESSES);
         if st.addresses.len() >= room && !st.addresses.contains_key(&ip) {
             let window = self.window;
@@ -679,14 +660,48 @@ impl LoginLimiter {
         if now.duration_since(entry.0) >= self.window {
             *entry = (now, 0);
         }
-        entry.1 = entry.1.saturating_add(1);
+        if entry.1 >= u32::from(self.per_address) {
+            return Err(self.window.saturating_sub(now.duration_since(entry.0)));
+        }
+        entry.1 += 1;
+        Ok(())
     }
 
-    /// Records a correct password from `ip`. Only that address starts over: the count of everybody does not, or a
-    /// botnet that owns one account could keep it at zero.
-    pub fn success(&self, ip: IpAddr) {
-        self.lock().addresses.remove(&ip);
+    /// Gives back the attempt of `ip` that was a right password.
+    pub fn refund(&self, ip: IpAddr) {
+        let mut st = self.lock();
+        let key = key_of(ip);
+        if let Some(entry) = st.addresses.get_mut(&key) {
+            entry.1 = entry.1.saturating_sub(1);
+            if entry.1 == 0 {
+                st.addresses.remove(&key);
+            }
+        }
     }
+}
+
+/// Passwords being worked out at once: Argon2 takes a thread, memory and a second of a small processor.
+static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+/// How many are waiting for their turn, beyond which the answer is "busy".
+static WAITING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const MAX_WAITING: u32 = 6;
+
+/// Checks a password on a thread of its own, two at a time. `None` when too many are already waiting: the caller
+/// answers "busy" at once rather than let guesses crowd out everything else.
+pub async fn verify_gated(stored: String, password: String) -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    if WAITING.fetch_add(1, Ordering::AcqRel) >= MAX_WAITING {
+        WAITING.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    let permit = HASHING.acquire().await;
+    WAITING.fetch_sub(1, Ordering::AcqRel);
+    let _permit = permit.ok()?;
+    Some(
+        tokio::task::spawn_blocking(move || verify_password(&stored, &password))
+            .await
+            .unwrap_or(false),
+    )
 }
 
 #[cfg(test)]
@@ -770,36 +785,6 @@ mod tests {
             }
             .request_bytes(),
             263_164
-        );
-    }
-
-    #[test]
-    fn a_botnet_is_stopped_by_the_total_even_when_each_machine_is_polite() {
-        let limiter = LoginLimiter::new(5, 4, Duration::from_secs(60));
-        let t0 = Instant::now();
-        for i in 0..4u8 {
-            let ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, i));
-            assert!(limiter.check_at(ip, t0).is_ok());
-            limiter.failure_at(ip, t0);
-        }
-        let stranger = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 9, 9));
-        assert!(
-            limiter
-                .check_at(stranger, t0 + Duration::from_secs(1))
-                .is_err(),
-            "everybody waits"
-        );
-        // a right password does not give the count back
-        limiter.success(A);
-        assert!(
-            limiter
-                .check_at(stranger, t0 + Duration::from_secs(2))
-                .is_err()
-        );
-        assert!(
-            limiter
-                .check_at(stranger, t0 + Duration::from_secs(61))
-                .is_ok()
         );
     }
 
@@ -976,12 +961,11 @@ mod tests {
     const B: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 11));
 
     #[test]
-    fn too_many_failures_lock_that_address_out_for_a_while() {
-        let limiter = LoginLimiter::new(3, 1000, Duration::from_secs(60));
+    fn an_address_that_used_its_attempts_waits_and_only_it() {
+        let limiter = LoginLimiter::new(3, Duration::from_secs(60));
         let t0 = Instant::now();
         for i in 0..3 {
             assert!(limiter.check_at(A, t0 + Duration::from_secs(i)).is_ok());
-            limiter.failure_at(A, t0 + Duration::from_secs(i));
         }
         let wait = limiter
             .check_at(A, t0 + Duration::from_secs(10))
@@ -998,25 +982,57 @@ mod tests {
     }
 
     #[test]
-    fn a_good_login_resets_the_count() {
-        let limiter = LoginLimiter::new(2, 1000, Duration::from_secs(60));
-        limiter.failure(A);
-        limiter.failure(A);
-        assert!(limiter.check(A).is_err());
-        limiter.success(A);
+    fn an_attempt_is_counted_before_it_is_examined_and_a_right_password_gives_it_back() {
+        let limiter = LoginLimiter::new(2, Duration::from_secs(60));
         assert!(limiter.check(A).is_ok());
+        assert!(limiter.check(A).is_ok());
+        assert!(limiter.check(A).is_err(), "the third is refused unseen");
+        limiter.refund(A);
+        assert!(limiter.check(A).is_ok());
+        assert!(limiter.check(A).is_err());
+    }
+
+    #[test]
+    fn an_ipv6_network_is_one_address() {
+        let limiter = LoginLimiter::new(1, Duration::from_secs(60));
+        let one: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
+        let elsewhere: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert!(limiter.check(one).is_ok());
+        assert!(limiter.check(other).is_err(), "the same /64");
+        assert!(limiter.check(elsewhere).is_ok());
     }
 
     #[test]
     fn the_memory_of_the_limiter_is_bounded() {
-        let limiter = LoginLimiter::new(1, u16::MAX, Duration::from_secs(3600));
+        let limiter = LoginLimiter::new(1, Duration::from_secs(3600));
         for i in 0..(usize::from(MAX_TRACKED_ADDRESSES) + 100) {
             let n = u32::try_from(i).unwrap();
-            limiter.failure_at(
+            let _ = limiter.check_at(
                 IpAddr::V4(std::net::Ipv4Addr::from(0x0a00_0000 + n)),
                 Instant::now(),
             );
         }
         assert!(limiter.lock().addresses.len() <= usize::from(MAX_TRACKED_ADDRESSES));
+    }
+
+    #[tokio::test]
+    async fn too_many_passwords_waiting_get_a_busy_answer() {
+        let hash = hash_password("a long enough password").unwrap();
+        let mut held = Vec::new();
+        for _ in 0..(MAX_WAITING + 2) {
+            held.push(tokio::spawn(verify_gated(hash.clone(), "wrong".to_owned())));
+        }
+        let mut busy = 0;
+        for h in held {
+            if h.await.unwrap().is_none() {
+                busy += 1;
+            }
+        }
+        assert!(busy >= 1, "some were turned away");
+        assert_eq!(
+            verify_gated(hash, "a long enough password".to_owned()).await,
+            Some(true)
+        );
     }
 }

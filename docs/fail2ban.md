@@ -2,17 +2,17 @@
 
 ## What Feroxd does by itself
 
-Two limits, both counted per minute and both set in the [configuration](configuration.md):
+Each address may try **5 logins per minute** (`login_failures_per_address`, set in the
+[configuration](configuration.md)). An attempt is counted as soon as it arrives, so sending many at once does not
+get more of them examined; a right password gives its attempt back. After that, logins from that address are refused
+for the rest of the minute, even with the right password, and the interface says how long to wait. The other
+addresses are not affected: nobody can lock the others out. An IPv6 address counts as its whole /64 network.
 
-- each address may give **5 wrong passwords** (`login_failures_per_address`). After that, logins from that address are
-  refused for the rest of the minute, even with the right password, and the interface says how long to wait. The other
-  addresses are not affected;
-- everybody together may give **50 wrong passwords** (`login_failures_total`). A network of many machines, each
-  trying only a few times, stays under the first limit but not under this one: when it is reached, every login is
-  paused for the rest of the minute, whoever asks. Raise it on a machine many people log in to.
+Passwords are checked two at a time. When many are waiting, the answer is "busy, try again in a moment" instead of
+slowing the whole interface down.
 
-Both apply to the login screen and to the form that changes a password. The address is the one of the connection: a
-header written by the client (such as `X-Forwarded-For`) is never believed.
+This applies to the login screen, to WebDAV, to the form that changes a password and to the one-time links. The
+address is the one of the connection: a header written by the client (such as `X-Forwarded-For`) is never believed.
 
 Every wrong password is written in the [journal](configuration.md) with the address it came from:
 

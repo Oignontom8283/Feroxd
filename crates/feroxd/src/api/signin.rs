@@ -4,8 +4,8 @@
 //! for one account) and not set up yet, the login works but nothing else does until it is: `open_to_enrolling` lists
 //! what stays open.
 
-use super::{ApiError, Authed, Changed, Shared, blocking, log_failed_login};
-use crate::auth::{self, Credentials, verify_password};
+use super::{ApiError, Authed, Changed, Client, Shared, log_failed_login};
+use crate::auth::{self, Credentials};
 use crate::totp;
 use crate::webusers::ADMIN;
 use axum::Json;
@@ -78,7 +78,6 @@ pub async fn second_step(state: &Shared, user: &str, code: &str, ip: IpAddr) -> 
             .warn("login", &format!("{user} used a recovery code"));
         return Step::Pass;
     }
-    state.limiter.failure(ip);
     log_failed_login(state, ip, user);
     tokio::time::sleep(Duration::from_millis(300)).await;
     Step::Wrong
@@ -201,7 +200,20 @@ struct PasswordBody {
 }
 
 /// The password of the account, to check before something that weakens the login.
-async fn password_is(state: &Shared, user: &str, password: String) -> Result<(), ApiError> {
+async fn password_is(
+    state: &Shared,
+    ip: IpAddr,
+    user: &str,
+    password: String,
+) -> Result<(), ApiError> {
+    if let Err(wait) = state.limiter.check(ip) {
+        let mut err = ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts, try again later",
+        );
+        err.retry_after = Some(wait.as_secs() + 1);
+        return Err(err);
+    }
     let hash = if user == ADMIN {
         match state.credentials() {
             Credentials::Password(h) => Some(h),
@@ -216,10 +228,20 @@ async fn password_is(state: &Shared, user: &str, password: String) -> Result<(),
             .map(|r| r.hashed_password)
             .filter(|h| !h.is_empty())
     };
-    let ok = blocking(move || Ok(hash.is_some_and(|h| verify_password(&h, &password)))).await?;
+    let ok = match hash {
+        Some(h) => auth::verify_gated(h, password).await.ok_or_else(|| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy, try again in a moment",
+            )
+        })?,
+        None => false,
+    };
     if ok {
+        state.limiter.refund(ip);
         Ok(())
     } else {
+        log_failed_login(state, ip, user);
         Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "the password is not the right one",
@@ -230,6 +252,7 @@ async fn password_is(state: &Shared, user: &str, password: String) -> Result<(),
 /// Turns the code off (not where it is required).
 async fn disable(
     State(state): State<Shared>,
+    Client(ip): Client,
     who: Authed,
     Json(body): Json<PasswordBody>,
 ) -> Result<Json<Changed>, ApiError> {
@@ -239,7 +262,7 @@ async fn disable(
             "the one-time code is required of this account",
         ));
     }
-    password_is(&state, &who.user, body.password).await?;
+    password_is(&state, ip, &who.user, body.password).await?;
     state
         .webusers
         .set_second_step(&who.user, |s| *s = crate::webusers::SecondStep::default())
@@ -257,6 +280,7 @@ async fn disable(
 /// New recovery codes (the old ones stop working).
 async fn recovery(
     State(state): State<Shared>,
+    Client(ip): Client,
     who: Authed,
     Json(body): Json<PasswordBody>,
 ) -> Result<Json<Confirmed>, ApiError> {
@@ -266,7 +290,7 @@ async fn recovery(
             "no one-time code is set up",
         ));
     }
-    password_is(&state, &who.user, body.password).await?;
+    password_is(&state, ip, &who.user, body.password).await?;
     let (given, kept) = totp::new_recovery_codes().map_err(|e| internal(&e))?;
     state
         .webusers

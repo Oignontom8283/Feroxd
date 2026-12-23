@@ -32,7 +32,6 @@ const FIELDS = [
   ["password_level", "choice:weak,medium,high", "settings.pw_level", "settings.h.pw_level"],
   ["require_totp", "bool", "settings.require_totp", "settings.h.require_totp"],
   ["login_failures_per_address", "number", "settings.fail_address", "settings.h.fail"],
-  ["login_failures_total", "number", "settings.fail_total", "settings.h.fail"],
   ["log_dir", "text", "settings.log_dir", ""],
   ["log_retention_days", "number", "settings.log_days", "settings.h.zero"],
   ["log_max_megabytes", "number", "settings.log_mb", "settings.h.zero"],

@@ -728,9 +728,8 @@ async fn upload(
     }
     let p = path.clone();
     blocking(move || {
-        file.sync_all().map_err(|e| {
-            ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{p}: {e}"))
-        })
+        file.sync_all()
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("{p}: {e}")))
     })
     .await?;
     if let Some(e) = broken {
@@ -1051,9 +1050,8 @@ async fn upload_block(
             let piece = std::mem::replace(&mut pending, Vec::with_capacity(PIECE));
             (file, hasher) = blocking(move || {
                 hasher.update(&piece);
-                file.write_all(&piece).map_err(|e| {
-                    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-                })?;
+                file.write_all(&piece)
+                    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                 Ok((file, hasher))
             })
             .await?;

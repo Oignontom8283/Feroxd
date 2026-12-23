@@ -164,9 +164,10 @@ pub struct Config {
     /// Every account must set up an authenticator application (a one-time code at each login). An account can be
     /// exempt (Users, Requirements).
     pub require_totp: bool,
-    /// Wrong passwords per minute from one address before it is paused.
+    /// Login attempts per minute from one address (an IPv6 /64 counts as one) before it is paused.
     pub login_failures_per_address: u16,
-    /// Wrong passwords per minute from everybody together before every login is paused.
+    /// Kept so that an old configuration file is still read: it has no effect any more (one address cannot pause
+    /// the logins of the others).
     pub login_failures_total: u16,
     /// Where the journal files go.
     pub log_dir: PathBuf,
@@ -212,7 +213,7 @@ impl Default for Config {
             password_level: auth::PasswordLevel::Weak,
             require_totp: false,
             login_failures_per_address: auth::DEFAULT_FAILURES_PER_ADDRESS,
-            login_failures_total: auth::DEFAULT_FAILURES_TOTAL,
+            login_failures_total: 50,
             log_dir: PathBuf::from("/var/log/feroxd"),
             state_dir: PathBuf::from("/var/lib/feroxd"),
             updates: UpdatesConfig::default(),
@@ -626,7 +627,6 @@ password = \"{password}\"
 # Protection against password guessing, per minute: wrong passwords from one address, and from everybody together
 # (a botnet). Past the first, that address is paused; past the second, every login is paused.
 # login_failures_per_address = 5
-# login_failures_total = 50
 
 # Automatic updates of the packages (apt), about once a week, never the kernel. It only runs if this machine can.
 # [updates]

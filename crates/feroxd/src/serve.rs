@@ -131,7 +131,6 @@ pub fn run(config_path: &Path) -> ExitCode {
         inner.set_admin_enabled(config.admin_enabled);
         inner.limiter = crate::auth::LoginLimiter::new(
             config.login_failures_per_address,
-            config.login_failures_total,
             Duration::from_secs(60),
         );
     }
