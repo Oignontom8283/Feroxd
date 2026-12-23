@@ -1,5 +1,5 @@
 //! The size of a share: a project quota of the file system (ext4 `prjquota`). The folder of the share carries a project
-//! number (`chattr +P`, inherited by what is made in it) and the kernel refuses to write more than the limit. It costs
+//! number (`chattr +P` on the folders, inherited by what is made in them) and the kernel refuses to write more than the limit. It costs
 //! nothing while nobody writes, and it lives in the file system: it survives a restart of Feroxd. The accounts that
 //! write (Samba, SFTP) are limited; `root` is not, as with every quota of Linux.
 
@@ -134,8 +134,32 @@ fn new_id(runner: &dyn Runner, mount: &str, path: &Path) -> u64 {
     id
 }
 
-/// Gives the folder of a share a size limit (`None` takes the limit away). The folder and what it holds get a project
-/// number the first time; later, only the limit changes.
+/// Gives the folder and everything in it the project number `id`, and makes the folders pass it on to what is made in
+/// them. The file system refuses that second part for a file, so it is asked of the folders only.
+fn tag(runner: &dyn Runner, id: u64, path: &Path) -> Result<(), String> {
+    let place = path.to_string_lossy();
+    let out = runner
+        .run("chattr", &["-R", "-p", &id.to_string(), &place], LONG)
+        .map_err(|e| format!("chattr: {e}"))?;
+    if !out.success() {
+        return Err(format!("chattr failed: {}", out.explanation()));
+    }
+    let out = runner
+        .run(
+            "find",
+            &[&place, "-type", "d", "-exec", "chattr", "+P", "{}", "+"],
+            LONG,
+        )
+        .map_err(|e| format!("find: {e}"))?;
+    if out.success() {
+        Ok(())
+    } else {
+        Err(format!("chattr +P failed: {}", out.explanation()))
+    }
+}
+
+/// Gives the folder of a share a size limit (`None` takes the limit away). With a limit, the folder and what it holds
+/// are given its project number each time (a folder that has none gets one); lifting it only removes the limit.
 ///
 /// # Errors
 /// If the file system has no project quotas, or a program fails.
@@ -157,18 +181,12 @@ pub fn apply(
             "the file system mounted at {mount} has no project quotas, so a share cannot have a size there (see storage.md: volumes made by Feroxd have them)"
         ));
     }
-    if id == 0 {
+    if id == 0 && limit.is_some() {
         id = new_id(runner, &mount, path);
-        let out = runner
-            .run(
-                "chattr",
-                &["-R", "-p", &id.to_string(), "+P", &path.to_string_lossy()],
-                LONG,
-            )
-            .map_err(|e| format!("chattr: {e}"))?;
-        if !out.success() {
-            return Err(format!("chattr failed: {}", out.explanation()));
-        }
+    }
+    if limit.is_some() {
+        // everything in the folder takes the number (what was put there since, or moved in, has none or another one)
+        tag(runner, id, path)?;
     }
     let hard_kib = limit.map_or(0, |b| b.div_ceil(1024));
     let out = runner
@@ -255,6 +273,7 @@ mod tests {
                 "",
             )
             .on("chattr", 0, "", "")
+            .on("find", 0, "", "")
             .on("setquota", 0, "", "");
         apply(
             &runner,
@@ -266,11 +285,21 @@ mod tests {
         let calls = runner.calls();
         let chattr = calls.iter().find(|c| c.starts_with("chattr")).unwrap();
         assert!(
-            chattr.contains("-R -p ") && chattr.ends_with("+P /srv/volumes/data/photos"),
+            chattr.contains("-R -p ") && chattr.ends_with(" /srv/volumes/data/photos"),
             "{chattr}"
+        );
+        assert!(
+            !chattr.contains("+P"),
+            "the flag is for folders only: {chattr}"
         );
         let id: u64 = chattr.split_whitespace().nth(3).unwrap().parse().unwrap();
         assert!(id >= FIRST_ID && id != 1005);
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "find /srv/volumes/data/photos -type d -exec chattr +P {} +"),
+            "{calls:?}"
+        );
         let set = calls.iter().find(|c| c.starts_with("setquota")).unwrap();
         assert_eq!(
             set,
@@ -302,6 +331,35 @@ mod tests {
                 .iter()
                 .any(|c| c == "setquota -P 4242 0 0 0 0 /srv/volumes/data")
         );
+    }
+
+    #[test]
+    fn a_folder_that_has_a_number_gives_it_again_to_what_it_holds_when_a_limit_is_set() {
+        let runner = FakeRunner::new()
+            .on(
+                "lsattr",
+                0,
+                "   4242 --------------e----P-- /srv/volumes/data/photos\n",
+                "",
+            )
+            .on("chattr", 0, "", "")
+            .on("find", 0, "", "")
+            .on("setquota", 0, "", "");
+        apply(
+            &runner,
+            MOUNTINFO,
+            Path::new("/srv/volumes/data/photos"),
+            Some(5 << 30),
+        )
+        .unwrap();
+        let calls = runner.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "chattr -R -p 4242 /srv/volumes/data/photos"),
+            "{calls:?}"
+        );
+        assert!(calls.iter().any(|c| c.starts_with("find ")));
     }
 
     #[test]
