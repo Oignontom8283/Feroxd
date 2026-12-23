@@ -112,7 +112,7 @@ fn fs_error(e: FileError) -> FsError {
     match e {
         FileError::NotFound(_) => FsError::NotFound,
         FileError::Exists(_) => FsError::Exists,
-        FileError::Invalid(_) => FsError::Forbidden,
+        FileError::Invalid(_) | FileError::Apart(_) => FsError::Forbidden,
         FileError::Failed(_) => FsError::GeneralFailure,
     }
 }

@@ -358,3 +358,19 @@ fn search_by_words_or_wildcards_and_walk_the_tree() {
         "stops when asked"
     );
 }
+
+#[test]
+fn a_rename_the_disk_keeps_apart_is_told_from_a_path_out_of_the_share() {
+    assert!(matches!(
+        from_rename("a", rustix::io::Errno::XDEV),
+        FileError::Apart(_)
+    ));
+    assert!(matches!(
+        from_rename("a", rustix::io::Errno::LOOP),
+        FileError::Invalid(_)
+    ));
+    assert!(matches!(
+        from_rename("a", rustix::io::Errno::NOENT),
+        FileError::NotFound(_)
+    ));
+}

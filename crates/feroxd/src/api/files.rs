@@ -119,7 +119,7 @@ pub fn sweep_thumbs(state: &Shared) {
 
 fn file_error(e: FileError) -> ApiError {
     match e {
-        FileError::Invalid(m) => ApiError::new(StatusCode::BAD_REQUEST, m),
+        FileError::Invalid(m) | FileError::Apart(m) => ApiError::new(StatusCode::BAD_REQUEST, m),
         FileError::NotFound(m) => ApiError::new(StatusCode::NOT_FOUND, m),
         FileError::Exists(m) => ApiError::new(StatusCode::CONFLICT, m),
         FileError::Failed(m) => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, m),
@@ -2295,7 +2295,21 @@ impl Paste {
         let (mut done, mut shown) = (0_u64, 0_u64);
         for p in &self.pieces {
             if self.renames {
-                self.target.move_to(&p.from, &p.to, p.replace)?;
+                match self.target.move_to(&p.from, &p.to, p.replace) {
+                    // folders with other size limits: copied, then the original is deleted
+                    Err(crate::files::FileError::Apart(_)) => {
+                        self.source.copy_watched(
+                            &p.from,
+                            &self.target,
+                            &p.to,
+                            self.owner,
+                            p.replace,
+                            &mut |_| !task.cancel_asked(),
+                        )?;
+                        self.source.delete(&p.from)?;
+                    }
+                    other => other?,
+                }
                 continue;
             }
             self.source.copy_watched(

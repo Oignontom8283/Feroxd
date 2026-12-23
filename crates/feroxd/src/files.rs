@@ -27,6 +27,9 @@ pub enum FileError {
     NotFound(String),
     /// Something is already there.
     Exists(String),
+    /// The file system will not rename it there: its folders have different size limits (project quotas). Copying it
+    /// and deleting the original works.
+    Apart(String),
     /// Something else went wrong (the system said what).
     Failed(String),
 }
@@ -34,9 +37,11 @@ pub enum FileError {
 impl std::fmt::Display for FileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(m) | Self::NotFound(m) | Self::Exists(m) | Self::Failed(m) => {
-                f.write_str(m)
-            }
+            Self::Invalid(m)
+            | Self::NotFound(m)
+            | Self::Exists(m)
+            | Self::Apart(m)
+            | Self::Failed(m) => f.write_str(m),
         }
     }
 }
@@ -60,6 +65,17 @@ fn from_io(what: &str, e: &io::Error) -> FileError {
 
 fn from_errno(what: &str, e: rustix::io::Errno) -> FileError {
     from_io(what, &io::Error::from(e))
+}
+
+/// The error of a rename: a refusal to cross two size limits is told apart from a path that leaves the share.
+fn from_rename(what: &str, e: rustix::io::Errno) -> FileError {
+    if e == rustix::io::Errno::XDEV {
+        FileError::Apart(format!(
+            "{what}: the disk will not move it there (the folders have different size limits): copy it instead"
+        ))
+    } else {
+        from_errno(what, e)
+    }
 }
 
 /// Checks one name of a file or folder: not empty, not `.` or `..`, no `/` and no NUL, at most 255 bytes.
@@ -375,7 +391,7 @@ impl Share {
             )));
         }
         rustix::fs::renameat(from_dir.as_fd(), from_name, to_dir.as_fd(), to_name)
-            .map_err(|e| from_errno(from, e))
+            .map_err(|e| from_rename(from, e))
     }
 
     /// Deletes a file, a link or a folder with everything in it. A link is deleted, never followed.
@@ -432,7 +448,7 @@ impl Share {
                 let (from_dir, from_name) = self.parent(from)?;
                 let (to_dir, to_name) = self.parent(to)?;
                 rustix::fs::renameat(from_dir.as_fd(), from_name, to_dir.as_fd(), to_name)
-                    .map_err(|e| from_errno(from, e))
+                    .map_err(|e| from_rename(from, e))
             }
             (true, true) => {
                 if to
