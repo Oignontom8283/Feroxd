@@ -38,6 +38,7 @@ const FIELDS = [
   ["transfer_block_mib", "number", "settings.block_mib", "settings.h.block"],
   ["verify_uploads", "bool", "settings.verify_uploads", ""],
   ["mdns", "bool", "settings.mdns", ""],
+  ["random_beacons", "bool", "settings.random_beacons", "settings.h.random_beacons"],
   ["wsd", "bool", "settings.wsd", ""],
   ["updates.enabled", "bool", "updates.enabled", ""],
   ["updates.interval_days", "number", "settings.upd_days", ""],

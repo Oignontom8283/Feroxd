@@ -689,3 +689,12 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .totp-secret { word-break: break-all; user-select: all; }
 .recovery { columns: 2; margin: 8px 0; padding: 8px 12px; user-select: all; font-family: ui-monospace, monospace; }
 .link-url { width: 100%; }
+
+.passgen { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.passgen-row { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.passgen-len { width: 5em; }
+.passgen-set { display: inline-flex; gap: 3px; align-items: center; font-size: 12px; }
+.passgen-out { overflow-wrap: anywhere; user-select: all; font-size: 12px; }
+.app-key-list { list-style: none; margin: 0 0 8px; padding: 0; }
+.app-key-list li { padding: 3px 0; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.app-key-secret { display: block; overflow-wrap: anywhere; user-select: all; padding: 8px; }
