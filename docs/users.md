@@ -111,7 +111,8 @@ every 30 seconds. It works without a domain name and without the internet.
 Each person sets it up for themselves, on the page of their account (**Two-step login**): scan the QR code, or type the
 secret, then give a code the application shows. Feroxd then shows **8 recovery codes** once: each replaces the code of
 the application once, if the phone is lost. Keep them somewhere safe. The code covers the interface only; Samba, SFTP
-and WebDAV still use the password.
+and WebDAV still use the password; WebDAV does not take the password of an account that has a code, but a key (see
+[webdav.md](webdav.md)).
 
 - `require_totp = true` (Settings, **Everybody must use a one-time code**) asks it of every account. An account that has
   none yet can log in, but nothing else works until it has set it up.

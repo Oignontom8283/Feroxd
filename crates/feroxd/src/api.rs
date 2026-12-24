@@ -572,6 +572,7 @@ pub fn router(state: Shared) -> Router {
         .merge(files::routes())
         .merge(signin::routes())
         .merge(recovery::routes())
+        .merge(keys::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
         .layer(axum::middleware::from_fn_with_state(
@@ -665,11 +666,18 @@ async fn webdav(state: Shared, request: axum::extract::Request, only: Option<&st
         return webdav_challenge();
     };
     let remembered = crate::webdav::remembered();
-    if !remembered.knows(&name, &password) {
+    if remembered.knows(&name, &password) {
+        // already checked
+    } else if crate::appkeys::AppKeys::in_dir(&state.state_dir).accepts(&name, &password) {
+        remembered.keep(&name, &password);
+    } else {
         if state.limiter.check(ip).is_err() {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
-        let hash: Option<String> = if name == ADMIN {
+        // an account with a one-time code cannot give it here: it uses a key (see `appkeys`) instead of its password
+        let hash: Option<String> = if state.totp_enabled_for(&name) {
+            None
+        } else if name == ADMIN {
             match state.credentials() {
                 Credentials::Password(hash) if state.admin_enabled() => Some(hash),
                 _ => None,
@@ -3817,6 +3825,7 @@ async fn other_revoke(
     let result = account_change(state, done, move |a| a.revoke_access(&name, q.confirm)).await;
     if result.is_ok() {
         sessions.sessions.revoke_user(&who_gone);
+        let _ = crate::appkeys::AppKeys::in_dir(&sessions.state_dir).revoke_all(&who_gone);
         crate::webdav::remembered().forget_all();
     }
     result
@@ -3901,6 +3910,7 @@ async fn member_remove(
 }
 
 pub(crate) mod files;
+mod keys;
 mod recovery;
 pub use recovery::{check_base as check_link_base, url_of as link_url};
 mod signin;

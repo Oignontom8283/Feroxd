@@ -55,6 +55,9 @@ pub fn run(config_path: &Path) -> ExitCode {
         Err(e) => return fail(&e.to_string()),
     };
     let journal = open_journal(&config);
+    if config.random_beacons {
+        crate::random::start_beacons();
+    }
     crate::limits::set_proxies(config.proxies());
     // HTTPS when a certificate is given and can be read; else plain HTTP only, said in the journal (the interface must
     // stay reachable to choose another one)

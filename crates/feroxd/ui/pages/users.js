@@ -6,6 +6,7 @@ import { api } from "../api.js";
 import { notice, field, checkbox, openDialog, openFloating, toast, toolbar, button, grid, panel, pageBar } from "../components.js";
 import { can, passwordLimits, permissionCatalog } from "../perm.js";
 import { keysEditor } from "../sshkeys.js";
+import { passwordGenerator } from "../passgen.js";
 import { openOperations } from "./operations.js";
 import { countByUser } from "./operations-model.js";
 
@@ -159,6 +160,7 @@ function addUserDialog(accounts, cautious, reload) {
     field("u-name", t("users.f.name"), name, t("users.f.name_help")),
     field("u-pw1", t("users.f.password"), first, t("users.f.password_help", passwordLimits())),
     field("u-pw2", t("users.f.repeat"), second),
+    h("div", { class: "frow" }, h("span", {}), h("div", { class: "fcontrol" }, passwordGenerator([first, second], passwordLimits()))),
     groups.length ? h("div", {}, h("div", { class: "frow" }, h("span", {}, t("users.f.groups")), h("div", { class: "fcontrol" })), ...groups.map((g) => g.box.row)) : null,
     confirm ? confirm.row : null,
   );
@@ -198,6 +200,7 @@ function passwordDialog(user, cautious, reload) {
       { onsubmit: (e) => e.preventDefault() },
       field("p-pw1", t("users.f.password"), first, t("users.f.password_help", passwordLimits())),
       field("p-pw2", t("users.f.repeat"), second),
+      h("div", { class: "frow" }, h("span", {}), h("div", { class: "fcontrol" }, passwordGenerator([first, second], passwordLimits()))),
       confirm ? confirm.row : null,
     ),
     actions: [

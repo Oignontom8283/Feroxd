@@ -3917,3 +3917,122 @@ async fn whoever_manages_the_accounts_sees_what_is_under_way_and_stops_what_can_
             .any(|e| e.source == "operations" && e.message.contains("admin stopped a.iso"))
     );
 }
+
+#[tokio::test]
+async fn webdav_refuses_the_password_of_an_account_with_a_one_time_code_and_takes_its_keys() {
+    let (app, state, dir) = accounts_app();
+    let folder = dir.path().join("docs");
+    std::fs::create_dir_all(&folder).unwrap();
+    let docs = crate::shares::ShareDef {
+        name: "Docs".to_owned(),
+        path: folder.display().to_string(),
+        description: String::new(),
+        services: vec!["webdav".to_owned()],
+        guest: false,
+        access: [("anna".to_owned(), crate::shares::Right::Write)]
+            .into_iter()
+            .collect(),
+        recycle: true,
+        smb_encrypt: true,
+        time_machine: false,
+        nfs_clients: std::collections::BTreeMap::new(),
+        nfs_squash: crate::nfs::Squash::Root,
+        webdav_port: None,
+        enabled: true,
+        quota: None,
+    };
+    state.shares.save(&[docs]).unwrap();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    let dav = |who: (&str, &str)| {
+        let token = crate::sftp::encode_base64_for_tests(format!("{}:{}", who.0, who.1).as_bytes());
+        Request::builder()
+            .method("PROPFIND")
+            .uri("/dav/")
+            .header("depth", "1")
+            .header("authorization", format!("Basic {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let code = |r: axum::response::Response| r.status();
+    assert_eq!(
+        code(app.clone().oneshot(dav(("anna", "anna password 1"))).await.unwrap()),
+        StatusCode::MULTI_STATUS
+    );
+    // the account sets up a one-time code: its password stops opening WebDAV
+    state
+        .webusers
+        .set_second_step("anna", |s| s.secret = crate::totp::new_secret().unwrap())
+        .unwrap();
+    crate::webdav::remembered().forget_all();
+    assert_eq!(
+        code(app.clone().oneshot(dav(("anna", "anna password 1"))).await.unwrap()),
+        StatusCode::UNAUTHORIZED
+    );
+    // a key opens it, and only for that account
+    let secret = crate::appkeys::AppKeys::in_dir(&state.state_dir)
+        .create("anna", "office", 1)
+        .unwrap()
+        .1;
+    assert_eq!(
+        code(app.clone().oneshot(dav(("anna", &secret))).await.unwrap()),
+        StatusCode::MULTI_STATUS
+    );
+    assert_eq!(
+        code(app.clone().oneshot(dav(("bob", &secret))).await.unwrap()),
+        StatusCode::UNAUTHORIZED
+    );
+    // taken back: it stops at once, even where it was remembered
+    let id = crate::appkeys::AppKeys::in_dir(&state.state_dir).list("anna")[0]
+        .id
+        .clone();
+    crate::appkeys::AppKeys::in_dir(&state.state_dir)
+        .revoke("anna", &id)
+        .unwrap();
+    crate::webdav::remembered().forget_all();
+    assert_eq!(
+        code(app.clone().oneshot(dav(("anna", &secret))).await.unwrap()),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keys_are_made_listed_and_taken_back_through_the_api_and_never_shown_again() {
+    let (app, _state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let (status, _, made) = send(
+        &app,
+        post_json("/api/me/keys", &admin, serde_json::json!({ "label": "phone" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let secret = made["secret"].as_str().unwrap().to_owned();
+    assert!(secret.starts_with("fx-"));
+    let (_, _, listed) = send(&app, get("/api/me/keys", Some(&admin))).await;
+    assert_eq!(listed[0]["label"], "phone");
+    assert!(!listed.to_string().contains(&secret));
+    let (bad, _, _) = send(
+        &app,
+        post_json("/api/me/keys", &admin, serde_json::json!({ "label": "" })),
+    )
+    .await;
+    assert_eq!(bad, StatusCode::BAD_REQUEST);
+    let id = made["id"].as_str().unwrap();
+    let uri = format!("/api/me/keys/{id}");
+    let delete = || request("DELETE", &uri, Some(&admin), None);
+    assert_eq!(send(&app, delete()).await.0, StatusCode::OK);
+    assert_eq!(send(&app, delete()).await.0, StatusCode::NOT_FOUND);
+    let (status, _, bytes) = send(&app, get("/api/random?bytes=16", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes["hex"].as_str().unwrap().len(), 32);
+    let (many, _, _) = send(&app, get("/api/random?bytes=100000", Some(&admin))).await;
+    assert_eq!(many, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        send(&app, get("/api/random?bytes=16", None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}

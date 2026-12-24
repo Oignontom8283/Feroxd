@@ -7,6 +7,8 @@ import { panel, properties, field, button, toast, pageBar, openDialog } from "..
 import { totpSetup, recoveryCodes } from "../totp.js";
 import { passwordLimits, permissionCatalog } from "../perm.js";
 import { keysEditor } from "../sshkeys.js";
+import { appKeysPanel } from "../appkeys.js";
+import { passwordGenerator } from "../passgen.js";
 
 export async function load() {
   const [me, health] = await Promise.all([api.me(), api.health()]);
@@ -103,6 +105,7 @@ function passwordPanel() {
     field("own-current", t("account.password.current"), current),
     field("own-new", t("account.password.new"), first, t("account.password.help", passwordLimits())),
     field("own-repeat", t("account.password.repeat"), second),
+    h("div", { class: "frow" }, h("span", {}), h("div", { class: "fcontrol" }, passwordGenerator([first, second], passwordLimits()))),
     error,
     h("div", { class: "form-actions" }, submit),
   );
@@ -135,6 +138,7 @@ export function render({ me, health, totp }, { reload }) {
         { class: "col" },
         health.auth === "none" ? panel(t("account.password"), h("p", { class: "muted" }, t("account.password.none"))) : passwordPanel(),
         totp ? totpPanel(totp, reload) : null,
+        health.auth === "none" ? null : appKeysPanel(),
         me.sftp ? panel(t("keys.title"), keysEditor({ load: api.ownKeys, save: api.setOwnKeys })) : null,
       ),
     ),

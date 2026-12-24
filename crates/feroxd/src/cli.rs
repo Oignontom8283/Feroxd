@@ -155,6 +155,26 @@ pub enum UserAction {
         /// The user, or `admin`
         name: String,
     },
+    /// List the WebDAV keys of an account
+    KeyList {
+        /// The user, or `admin`
+        name: String,
+    },
+    /// Make a WebDAV key for an account: a long secret for a program that cannot ask for a one-time code. It is shown
+    /// once
+    KeyAdd {
+        /// The user, or `admin`
+        name: String,
+        /// What it is for ("office computer")
+        label: String,
+    },
+    /// Take back a WebDAV key
+    KeyRemove {
+        /// The user, or `admin`
+        name: String,
+        /// The key (as `key-list` shows it)
+        id: String,
+    },
     /// Show or change what a user may do in the interface (a new user may do nothing)
     Perms {
         /// The user
@@ -971,6 +991,9 @@ pub fn main() -> ExitCode {
                 totp,
             } => user_require(&cli, name, password_level.as_deref(), totp.as_deref()),
             UserAction::TotpReset { name } => user_totp_reset(&cli, name),
+            UserAction::KeyList { name } => user_key(&cli, name, &KeyDo::List),
+            UserAction::KeyAdd { name, label } => user_key(&cli, name, &KeyDo::Add(label)),
+            UserAction::KeyRemove { name, id } => user_key(&cli, name, &KeyDo::Remove(id)),
             UserAction::Revoke { name, confirm } => account_change(
                 &cli,
                 &format!("account {name} can no longer open shares"),
@@ -983,9 +1006,15 @@ pub fn main() -> ExitCode {
             } => user_add(&cli, name, groups, *confirm),
             UserAction::Passwd { name, confirm } => user_passwd(&cli, name, *confirm),
             UserAction::Remove { name, confirm } => {
-                account_change(&cli, &format!("user {name} removed"), |a| {
+                let code = account_change(&cli, &format!("user {name} removed"), |a| {
                     a.remove_user(name, *confirm)
-                })
+                });
+                if code == ExitCode::SUCCESS
+                    && let Ok(config) = Config::load(&cli.config)
+                {
+                    let _ = crate::appkeys::AppKeys::in_dir(&config.state_dir).revoke_all(name);
+                }
+                code
             }
         },
         Command::Group { action } => match action {
@@ -2652,6 +2681,74 @@ fn user_require(
         global,
         |a| a.set_requirements(ADMIN, name, level, totp),
     )
+}
+
+enum KeyDo<'a> {
+    List,
+    Add(&'a str),
+    Remove(&'a str),
+}
+
+/// The WebDAV keys of an account (the same as My account in the interface).
+fn user_key(cli: &Cli, name: &str, what: &KeyDo) -> ExitCode {
+    let config = match Config::load(&cli.config) {
+        Ok(c) => c,
+        Err(e) => return fail(&describe(&e)),
+    };
+    if name != ADMIN && web_of(cli).get(name).ok().flatten().is_none() {
+        return report_error(cli, &format!("{name} has no login for the interface"));
+    }
+    let keys = crate::appkeys::AppKeys::in_dir(&config.state_dir);
+    let note = |text: &str| {
+        if let Some(j) = journal_of(cli) {
+            j.info("login", text);
+        }
+        tell_service_of(cli);
+    };
+    match what {
+        KeyDo::List => {
+            let list = keys.list(name);
+            if cli.json {
+                print_json(&serde_json::json!(
+                    list.iter()
+                        .map(|k| serde_json::json!({"id": k.id, "label": k.label, "created": k.created}))
+                        .collect::<Vec<_>>()
+                ));
+            } else if list.is_empty() {
+                println!("{name} has no WebDAV key");
+            } else {
+                for k in list {
+                    println!("{}  {}", k.id, k.label);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        KeyDo::Add(label) => match keys.create(name, label, auth::unix_now()) {
+            Ok((key, secret)) => {
+                note(&format!(
+                    "the WebDAV key \"{}\" of {name} was made (command line)",
+                    key.label
+                ));
+                if cli.json {
+                    print_json(&serde_json::json!({"id": key.id, "label": key.label, "secret": secret}));
+                } else {
+                    println!("{secret}");
+                    eprintln!("Shown this once: use it as the password of {name} in the WebDAV client.");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(cli, &e),
+        },
+        KeyDo::Remove(id) => match keys.revoke(name, id) {
+            Ok(true) => {
+                note(&format!("a WebDAV key of {name} was taken back (command line)"));
+                print_applied(cli, &format!("the key {id} of {name} is taken back"), None, serde_json::json!({}));
+                ExitCode::SUCCESS
+            }
+            Ok(false) => report_error(cli, &format!("{name} has no key {id}")),
+            Err(e) => report_error(cli, &e),
+        },
+    }
 }
 
 fn user_totp_reset(cli: &Cli, name: &str) -> ExitCode {
