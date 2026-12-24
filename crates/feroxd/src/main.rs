@@ -3,6 +3,7 @@
 
 mod accounts;
 mod api;
+mod appkeys;
 mod archives;
 mod auth;
 mod certs;
@@ -26,6 +27,7 @@ mod power;
 mod prompt;
 mod qr;
 mod quota;
+mod random;
 mod samba;
 mod serve;
 mod services;

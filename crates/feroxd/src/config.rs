@@ -187,6 +187,9 @@ pub struct Config {
     pub verify_uploads: bool,
     /// Answer multicast DNS: `NAME.local` and the services of the shares (Mac, Linux, recent Windows).
     pub mdns: bool,
+    /// Mix the latest values of public random beacons (drand, NIST) into the random numbers of the keys and the
+    /// generated passwords. They only add to the random generator of the system.
+    pub random_beacons: bool,
     /// Answer WS-Discovery: the machine in the "Network" of Windows Explorer.
     pub wsd: bool,
 }
@@ -223,6 +226,7 @@ impl Default for Config {
             transfer_block_mib: 25,
             verify_uploads: true,
             mdns: true,
+            random_beacons: true,
             wsd: true,
         }
     }
@@ -527,6 +531,8 @@ pub struct Settings {
     pub verify_uploads: bool,
     /// Multicast DNS is answered.
     pub mdns: bool,
+    /// Public random beacons are mixed into the random numbers.
+    pub random_beacons: bool,
     /// WS-Discovery is answered.
     pub wsd: bool,
     /// Certificate for HTTPS, if one is set.
@@ -567,6 +573,7 @@ impl Config {
             transfer_block_mib: self.transfer_block_mib,
             verify_uploads: self.verify_uploads,
             mdns: self.mdns,
+            random_beacons: self.random_beacons,
             wsd: self.wsd,
             cert: self.cert.as_ref().map(|p| p.display().to_string()),
             cert_key: self.cert_key.as_ref().map(|p| p.display().to_string()),
@@ -658,6 +665,10 @@ password = \"{password}\"
 # Windows) and WS-Discovery (the machine in the \"Network\" of Windows Explorer).
 # mdns = true
 # wsd = true
+
+# Keys and generated passwords come from the random generator of the system. With this, the latest values of public
+# random beacons (drand, NIST) are mixed in: they only add to it, and need `curl` and internet.
+# random_beacons = true
 "
     )
 }
@@ -717,6 +728,7 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("transfer_block_mib", true),
     ("verify_uploads", true),
     ("mdns", true),
+    ("random_beacons", false),
     ("wsd", true),
     // the certificate is replaced at once while HTTPS runs; starting or stopping HTTPS needs a restart
     ("certificate", true),
