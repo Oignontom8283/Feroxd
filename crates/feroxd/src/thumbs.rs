@@ -173,19 +173,154 @@ fn touch(p: &Path) {
 
 /// Makes the picture of a file of `kind` and `size` bytes read from `file`.
 ///
+/// What decodes a file somebody gave is the likeliest place for a flaw, and a crash there would stop the whole
+/// service: when the service runs as `root`, the decoding is done by another process of this program, with no network,
+/// no rights (`nobody`, no capabilities, nothing to gain), limited time and memory, and the file as its only input.
+///
 /// # Errors
 /// The file is too big, damaged, of a kind not read, or the PDF tool is missing or fails.
 pub fn make(kind: Kind, file: std::fs::File, size: u64) -> Result<Picture, String> {
+    if kind == Kind::Pdf {
+        return pdf(file);
+    }
+    if let Kind::Other(_) = kind
+        && size > MAX_FILE
+    {
+        return Err("too big".into());
+    }
+    if rustix::process::geteuid().is_root()
+        && let Some(name) = worker_name(kind)
+        && let Ok(exe) = std::env::current_exe()
+        // the program was replaced while it runs: its own file is no longer there
+        && exe.is_file()
+    {
+        return isolated(&exe, name, file);
+    }
+    make_here(kind, file)
+}
+
+fn make_here(kind: Kind, file: std::fs::File) -> Result<Picture, String> {
     match kind {
         Kind::Jpeg => jpeg(file),
-        Kind::Other(format) => {
-            if size > MAX_FILE {
-                return Err("too big".into());
-            }
-            other(file, format)
-        }
+        Kind::Other(format) => other(file, format),
         Kind::Pdf => pdf(file),
         Kind::Office => office(file),
+    }
+}
+
+/// The name a kind goes by for the worker.
+fn worker_name(kind: Kind) -> Option<&'static str> {
+    Some(match kind {
+        Kind::Jpeg => "jpeg",
+        Kind::Other(image::ImageFormat::Png) => "png",
+        Kind::Other(image::ImageFormat::Gif) => "gif",
+        Kind::Other(image::ImageFormat::WebP) => "webp",
+        Kind::Other(image::ImageFormat::Bmp) => "bmp",
+        Kind::Office => "office",
+        _ => return None,
+    })
+}
+
+fn kind_named(name: &str) -> Option<Kind> {
+    Some(match name {
+        "jpeg" => Kind::Jpeg,
+        "png" => Kind::Other(image::ImageFormat::Png),
+        "gif" => Kind::Other(image::ImageFormat::Gif),
+        "webp" => Kind::Other(image::ImageFormat::WebP),
+        "bmp" => Kind::Other(image::ImageFormat::Bmp),
+        "office" => Kind::Office,
+        _ => return None,
+    })
+}
+
+/// The decoding done by a process of this program, as nobody, with nothing: it reads the file on its standard input
+/// (the open file itself, so that nothing is opened by name) and writes the picture on its standard output.
+fn isolated(exe: &Path, name: &str, file: std::fs::File) -> Result<Picture, String> {
+    let mut child = Command::new("prlimit")
+        .args(["--cpu=20", "--as=536870912", "--nofile=16", "--"])
+        // no network, no way to reach what the others use
+        .args(["unshare", "--net", "--ipc", "--uts", "--"])
+        .args([
+            "setpriv",
+            "--reuid=nobody",
+            "--regid=nogroup",
+            "--clear-groups",
+            "--no-new-privs",
+            "--inh-caps=-all",
+            "--bounding-set=-all",
+            "--",
+        ])
+        .arg(exe)
+        .args(["thumb-worker", name])
+        .env_clear()
+        .stdin(Stdio::from(file))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("picture worker: {e}"))?;
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()
+        .ok_or("no output")?
+        .take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let mut said = String::new();
+    if let Some(e) = child.stderr.take() {
+        let _ = e.take(2000).read_to_string(&mut said);
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if !status.success() {
+        let said = said.trim();
+        return Err(if said.is_empty() {
+            "the picture could not be made".to_owned()
+        } else {
+            said.to_owned()
+        });
+    }
+    let (mime, body) = match bytes.split_first() {
+        Some((0, body)) => ("image/jpeg", body),
+        Some((1, body)) => ("image/png", body),
+        _ => return Err("the worker gave no picture".into()),
+    };
+    if body.is_empty() || body.len() > 8 * 1024 * 1024 {
+        return Err("the worker gave no usable picture".into());
+    }
+    Ok(Picture {
+        bytes: body.to_vec(),
+        mime,
+    })
+}
+
+/// What `feroxd thumb-worker KIND` does: reads the file on its standard input, writes a byte for the type of picture
+/// (0 JPEG, 1 PNG), then the picture. Its failures are said on the standard error.
+pub fn worker(name: &str) -> std::process::ExitCode {
+    use std::os::fd::AsFd;
+    let result = (|| {
+        let kind = kind_named(name).ok_or("not a kind of picture")?;
+        let file = std::fs::File::from(
+            std::io::stdin()
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|e| e.to_string())?,
+        );
+        make_here(kind, file)
+    })();
+    match result {
+        Ok(p) => {
+            let mut out = std::io::stdout().lock();
+            let tag = u8::from(p.mime == "image/png");
+            if out.write_all(&[tag]).and_then(|()| out.write_all(&p.bytes)).is_ok() {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 
@@ -586,5 +721,21 @@ mod tests {
             None
         );
         assert!(zip_member(&mut std::io::Cursor::new(&big), &OFFICE_PICTURES, 64).is_some());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_the_worker_reads_has_its_name_and_back() {
+        for name in ["jpeg", "png", "gif", "webp", "bmp", "office"] {
+            let kind = kind_named(name).unwrap();
+            assert_eq!(worker_name(kind), Some(name));
+        }
+        assert!(kind_named("pdf").is_none());
+        assert!(worker_name(Kind::Pdf).is_none());
     }
 }

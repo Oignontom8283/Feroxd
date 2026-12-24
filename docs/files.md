@@ -35,7 +35,9 @@ address can be kept as a bookmark.
 - **Tiles**: an icon with the type and the size under the name.
 - **List**, **small icons**, **medium icons**, **large icons**. In the tiles, medium and large icons, images (JPEG,
   PNG, GIF, WebP, BMP), PDF files and office documents show a small picture of what they hold, made by the NAS the
-  first time and kept (`/var/lib/feroxd/thumbs`, pictures not shown for 30 days are removed).
+  first time and kept (`/var/lib/feroxd/thumbs`, pictures not shown for 30 days are removed). A picture is decoded by
+  a separate process with no rights (user `nobody`, no capabilities, no network, limited time and memory) that gets
+  the file and nothing else: a damaged or hostile image cannot reach the service. Damaged files simply get no picture.
   - PDF files need the tool **PDF previews (poppler)** in Settings, Services (the Debian package `poppler-utils`).
   - Office documents show the picture of their first page they hold: LibreOffice (`.odt`, `.ods`, `.odp`…) always
     saves one; Word, Excel and PowerPoint (`.docx`, `.xlsx`, `.pptx`…) only when "Save preview picture" (or

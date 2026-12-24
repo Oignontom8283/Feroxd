@@ -48,6 +48,12 @@ pub struct Cli {
 pub enum Command {
     /// Start the web interface (the service)
     Run,
+    /// Decodes one picture for the explorer (used by the service, which runs it with no rights; not for people)
+    #[command(hide = true)]
+    ThumbWorker {
+        /// jpeg, png, gif, webp, bmp or office
+        kind: String,
+    },
     /// Show what Feroxd sees of this machine
     Status,
     /// List the disks and tell which ones Feroxd refuses to alter
@@ -739,11 +745,16 @@ fn check_root(user: u32) -> Result<(), String> {
 /// Reads the arguments, runs the command and returns the exit code.
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
+    // the picture worker runs with no rights at all, and touches nothing but its standard input and output
+    if let Command::ThumbWorker { kind } = &cli.command {
+        return crate::thumbs::worker(kind);
+    }
     if let Err(message) = check_root(effective_user()) {
         return report_error(&cli, &message);
     }
     match &cli.command {
         Command::Run => serve::run(&cli.config),
+        Command::ThumbWorker { .. } => ExitCode::FAILURE,
         Command::Status => status(&cli),
         Command::Disks => disks(&cli),
         Command::CheckPath { path } => check_path(&cli, path),
