@@ -35,6 +35,7 @@ mod sftp;
 mod shares;
 mod storage;
 mod tar;
+mod terminal;
 mod thumbs;
 mod tls;
 mod totp;

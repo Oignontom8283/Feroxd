@@ -104,6 +104,11 @@ pub const CATALOG: &[Permission] = &[
         group: "files",
         includes: &[],
     },
+    Permission {
+        id: "terminal.use",
+        group: "terminal",
+        includes: &[],
+    },
 ];
 
 /// What a new user may do: see how full the shares they may open are, and open them in the file explorer of the

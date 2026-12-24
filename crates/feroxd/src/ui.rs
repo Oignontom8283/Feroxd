@@ -33,6 +33,8 @@ macro_rules! asset {
 
 const HTML: &str = "text/html; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
+/// The scripts of others (xterm.js): the checks of the program's own scripts do not read them.
+const VENDOR_JS: &str = "application/javascript";
 
 const ASSETS: &[Asset] = &[
     asset!("/", HTML, "index.html"),
@@ -82,6 +84,18 @@ const ASSETS: &[Asset] = &[
         "icons/LICENSE-material.txt"
     ),
     asset!("/pages/account.js", JS, "pages/account.js"),
+    asset!("/pages/terminal.js", JS, "pages/terminal.js"),
+    asset!("/terminal.html", HTML, "terminal.html"),
+    asset!("/terminal-frame.js", JS, "terminal-frame.js"),
+    // the terminal (xterm.js, MIT, see /vendor/LICENSE-xterm.txt)
+    asset!("/vendor/xterm.mjs.gz", VENDOR_JS, "vendor/xterm.mjs.gz", gzip),
+    asset!("/vendor/addon-fit.mjs", VENDOR_JS, "vendor/addon-fit.mjs"),
+    asset!("/vendor/xterm.css", "text/css; charset=utf-8", "vendor/xterm.css"),
+    asset!(
+        "/vendor/LICENSE-xterm.txt",
+        "text/plain; charset=utf-8",
+        "vendor/LICENSE-xterm.txt"
+    ),
     asset!("/pages/disks.js", JS, "pages/disks.js"),
     asset!("/pages/files.js", JS, "pages/files.js"),
     asset!("/pages/home.js", JS, "pages/home.js"),
@@ -129,6 +143,22 @@ pub async fn serve(method: Method, uri: Uri) -> Response {
                 response.headers_mut().insert(
                     header::CONTENT_ENCODING,
                     header::HeaderValue::from_static(encoding),
+                );
+            }
+            if path == "/terminal.html" {
+                // the terminal (xterm.js) sets styles of its own: it lives in a page of its own, shown in a frame of
+                // the interface, where that is allowed and nothing else is
+                let h = response.headers_mut();
+                h.insert(
+                    header::CONTENT_SECURITY_POLICY,
+                    header::HeaderValue::from_static(
+                        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+                         connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+                    ),
+                );
+                h.insert(
+                    header::X_FRAME_OPTIONS,
+                    header::HeaderValue::from_static("SAMEORIGIN"),
                 );
             }
             response

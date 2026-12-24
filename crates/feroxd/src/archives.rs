@@ -587,7 +587,7 @@ fn on_terminal(c: &Command) -> Command {
 
 /// A new pseudo-terminal: its master side (to read what is asked and to answer) and its other side (given to the
 /// command), which belongs to `uid` so that the account the command runs as can use it.
-fn terminal(uid: Option<u32>) -> std::io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
+pub(crate) fn terminal(uid: Option<u32>) -> std::io::Result<(std::fs::File, std::os::fd::OwnedFd)> {
     use rustix::fs::{Mode, OFlags};
     use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
     let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;

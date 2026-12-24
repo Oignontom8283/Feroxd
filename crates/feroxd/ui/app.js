@@ -17,6 +17,7 @@ import * as users from "./pages/users.js";
 import * as journal from "./pages/journal.js";
 import * as settings from "./pages/settings.js";
 import * as account from "./pages/account.js";
+import * as terminal from "./pages/terminal.js";
 import * as files from "./pages/files.js";
 import { transfersButton } from "./explorer/transfers.js";
 
@@ -36,6 +37,7 @@ const ROUTES = {
   "/certs": { label: "nav.certs", icon: "lock", need: ["settings.view"], load: certs.load, render: certs.render, refresh: 0 },
   "/logs": { label: "nav.journal", icon: "list", need: ["logs.view"], load: journal.load, render: journal.render, refresh: 0 },
   "/settings": { label: "nav.settings", icon: "gear", need: ["settings.view"], load: settings.load, render: settings.render, refresh: 0 },
+  "/terminal": { label: "nav.terminal", icon: "terminal", need: ["terminal.use"], load: terminal.load, render: terminal.render, refresh: 0 },
   "/account": { label: "nav.account", icon: "user", need: [], load: account.load, render: account.render, refresh: 0 },
 };
 

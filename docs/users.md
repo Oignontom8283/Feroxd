@@ -63,7 +63,8 @@ names cannot be removed: change the share first.
 ## Logging in to the interface
 
 Users can also log in to the web interface with their name and password, with the permissions the administrator
-gives them (none at first): see [permissions.md](permissions.md).
+gives them (none at first): see [permissions.md](permissions.md). An account can be refused the interface (Users,
+**Requirements**, or `feroxd user require NAME --web denied`), the shares staying open to it.
 
 ## Who can use a share
 
