@@ -130,9 +130,17 @@ partition, a volume or an array that is in use shows why it cannot be changed.
 partition, and `mkfs.ext4` and `blkid` for the file systems. There is no LVM: everything can be read back in `/proc` and
 `/sys`.
 
+## Disk health (SMART)
+
+Select a whole disk and press **SMART** (or `feroxd smart sda`). It shows the verdict of the disk itself, its
+temperature and age, the attributes, the self-test log, and what deserves attention: a disk that says it is failing,
+reallocated, pending or uncorrectable sectors, a temperature of 55 °C or more, a failed self-test. The **Short test** and
+**Long test** buttons (or `feroxd smart sda --test short|long`) start a self-test that the disk runs by itself; read the
+result later on the same window. It needs the `smartmontools` package (`smartctl`).
+
 ## Permissions
 
-`disks.manage` (partition and format), `raid.manage` and `volumes.manage`. Each one includes seeing the disks.
+`disks.manage` (partition, format and start a SMART self-test), `raid.manage` and `volumes.manage`. Each one includes seeing the disks.
 See [permissions.md](permissions.md).
 
 ## Resizing

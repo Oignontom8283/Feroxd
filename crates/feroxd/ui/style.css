@@ -769,3 +769,8 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .term-keys { display: none; flex-wrap: wrap; gap: 4px; padding: 4px; background: var(--bar); border-top: 1px solid var(--line); }
 .term-keys .btn[aria-pressed="true"] { background: var(--accent); color: #fff; }
 @media (pointer: coarse) { .term-keys { display: flex; } }
+
+.smart { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.smart-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.smart-table th, .smart-table td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line, #ccc); overflow-wrap: anywhere; }
+.smart-table tr.bad td { color: var(--danger, #b3261e); }

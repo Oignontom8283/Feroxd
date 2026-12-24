@@ -13,6 +13,7 @@ import { diskRows, treeRows, findBlock, actionsFor, layoutOfArray, natureOf, usa
 import { openMenu } from "../contextmenu.js";
 import { splitter } from "../splitter.js";
 import { runAction, ACTION_ICON } from "./storage-wizards.js";
+import { smartDialog, hasSmart } from "./smart-dialog.js";
 
 let selection = [];
 const BLOCKS = ".dblock, .dlabel";
@@ -169,6 +170,14 @@ export function render(data, { reload }) {
     draw(id);
   }
 
+  /** The disk whose health can be read, when exactly one is selected. */
+  function smartTarget() {
+    if (selection.length !== 1 || !can("disks.view")) return null;
+    const found = findBlock(summary, selection[0], volumes);
+    const name = found && (found.block ? found.block.name : found.row.item.name);
+    return hasSmart(name) ? name : null;
+  }
+
   function menuItems() {
     const entries = actionsFor(summary, selection, volumes, usages).filter((a) => allowedByRole(a.id));
     const items = entries.map((a) => ({
@@ -180,6 +189,8 @@ export function render(data, { reload }) {
       onClick: () => runAction(a.id, ctx()),
     }));
     if (items.length) items.push({ separator: true });
+    const smart = smartTarget();
+    if (smart) items.push({ label: t("smart.title"), iconName: "info", onClick: () => smartDialog(smart) });
     items.push({ label: t("act.properties"), iconName: "info", onClick: () => runAction("properties", ctx()) });
     return items;
   }
@@ -332,6 +343,8 @@ export function render(data, { reload }) {
       if (!a.enabled && a.reason) b.title = reasonText(a.reason);
       actionsBox.append(b);
     }
+    const smart = smartTarget();
+    if (smart) actionsBox.append(button(t("smart.title"), { iconName: "info", onClick: () => smartDialog(smart) }));
     actionsBox.append(button(t("act.properties"), { iconName: "info", onClick: () => runAction("properties", ctx()), disabled: !selection.length }));
   }
 

@@ -4132,3 +4132,39 @@ async fn the_terminal_needs_its_permission() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn smart_is_read_and_a_self_test_started_for_whole_disks_only() {
+    let runner = Arc::new(
+        feroxd_sys::exec::fake::FakeRunner::new()
+            .on(
+                "smartctl -j -a /dev/sda",
+                0,
+                r#"{"model_name":"M","serial_number":"S","smart_status":{"passed":true},"temperature":{"current":30}}"#,
+                "",
+            )
+            .on("smartctl -t short /dev/sda", 0, "Test has begun\n", ""),
+    );
+    let mut state = state_with(reference_nas(), password());
+    Arc::get_mut(&mut state).unwrap().runner = runner;
+    let app = router(state);
+    let cookie = logged_in(&app).await;
+    let (status, _, body) = send(&app, get("/api/disks/sda/smart", Some(&cookie))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model"], "M");
+    assert_eq!(body["passed"], true);
+    // a partition, or something that is no disk, is refused before anything runs
+    for bad in ["sda1", "md0", "..%2Fsda"] {
+        let (status, _, _) = send(&app, get(&format!("/api/disks/{bad}/smart"), Some(&cookie))).await;
+        assert!(status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND, "{bad}: {status}");
+    }
+    let test = |kind: &str| {
+        post_json("/api/disks/sda/smart/test", &cookie, serde_json::json!({ "kind": kind }))
+    };
+    assert_eq!(send(&app, test("short")).await.0, StatusCode::OK);
+    assert_eq!(send(&app, test("weird")).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        send(&app, get("/api/disks/sda/smart", None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}

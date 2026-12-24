@@ -58,6 +58,14 @@ pub enum Command {
     Status,
     /// List the disks and tell which ones Feroxd refuses to alter
     Disks,
+    /// The health of a disk (SMART): its verdict, temperature, attributes and self-tests; `--test short|long` starts a self-test
+    Smart {
+        /// The disk (`sda`)
+        disk: String,
+        /// Start a self-test (`short` or `long`) instead of reading the disk
+        #[arg(long, value_name = "KIND")]
+        test: Option<String>,
+    },
     /// Tell whether Feroxd would accept to delete, replace or share a place
     CheckPath {
         /// A file or a directory
@@ -757,6 +765,7 @@ pub fn main() -> ExitCode {
         Command::ThumbWorker { .. } => ExitCode::FAILURE,
         Command::Status => status(&cli),
         Command::Disks => disks(&cli),
+        Command::Smart { disk, test } => smart(&cli, disk, test.as_deref()),
         Command::CheckPath { path } => check_path(&cli, path),
         Command::SetPassword => set_password(&cli.config),
         Command::Admin { action } => match action {
@@ -1216,6 +1225,52 @@ fn disks(cli: &Cli) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+fn smart(cli: &Cli, disk: &str, test: Option<&str>) -> ExitCode {
+    let runner = feroxd_sys::exec::RealRunner::new();
+    if let Some(kind) = test {
+        return match crate::smart::start_test(&runner, disk, kind) {
+            Ok(()) => {
+                if let Some(j) = journal_of(cli) {
+                    j.info("disks", &format!("a {kind} self-test of {disk} was started (command line)"));
+                }
+                print_applied(cli, &format!("a {kind} self-test of {disk} started"), None, serde_json::json!({}));
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(cli, &e),
+        };
+    }
+    match crate::smart::read(&runner, disk) {
+        Ok(r) => {
+            if cli.json {
+                print_json(&r);
+            } else {
+                println!("{} {} ({}), {}", r.device, r.model, r.serial, match r.passed {
+                    Some(true) => "health: passed",
+                    Some(false) => "health: FAILING",
+                    None => "health: unknown",
+                });
+                if let Some(t) = r.temperature {
+                    println!("temperature: {t} °C");
+                }
+                if let Some(h) = r.hours {
+                    println!("power on: {h} hours");
+                }
+                for a in &r.attributes {
+                    println!("{:>3} {:<28} {:>3} (worst {:>3}, threshold {:>3}) raw {}", a.id, a.name, a.value, a.worst, a.threshold, a.raw);
+                }
+                for t in &r.tests {
+                    println!("test: {} at {} h: {}", t.kind, t.hours, t.status);
+                }
+                for w in &r.warnings {
+                    println!("WARNING: {w}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
+    }
 }
 
 fn format_disks(disks: &[DiskDto]) -> String {

@@ -23,6 +23,7 @@ feroxd [--config FILE] [--json] COMMAND
 | `run` | Starts the web interface. This is what the service runs. |
 | `status` | Host name, uptime, load, memory, number of disks, the places Feroxd never alters, and what it could not read. |
 | `disks` | The disks and their partitions, with the ones Feroxd refuses to alter marked `PROTECTED` and the reasons (the system lives on it, something is mounted from it, a RAID array uses it...). |
+| `smart DISK [--test short\|long]` | The health of a whole disk (`sda`): verdict, temperature, attributes, self-tests, warnings. With `--test`, starts a self-test. Needs `smartctl`. |
 | `check-path PATH` | Says whether Feroxd would accept to delete, replace or share `PATH`, and why not when it refuses. Exit code `1` when refused. |
 | `set-password` | Sets the administrator password in the configuration file. Reads one line on the standard input. |
 | `config path` | Prints the path of the configuration file. |

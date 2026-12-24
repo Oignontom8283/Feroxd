@@ -445,6 +445,8 @@ pub fn router(state: Shared) -> Router {
             "/api/raid/{name}/dissolve",
             post(raid_dissolve).layer(DefaultBodyLimit::max(limit)),
         )
+        .route("/api/disks/{name}/smart", get(disk_smart))
+        .route("/api/disks/{name}/smart/test", post(disk_smart_test))
         .route(
             "/api/disks/{name}/partitions",
             post(partition_add).layer(DefaultBodyLimit::max(limit)),
@@ -2396,6 +2398,52 @@ struct PartitionBody {
 #[serde(deny_unknown_fields)]
 struct PartitionItem {
     size_mib: Option<u64>,
+}
+
+/// The health of a disk (SMART).
+async fn disk_smart(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+) -> Result<Json<crate::smart::Report>, ApiError> {
+    who.require(&state, "disks.view")?;
+    blocking(move || {
+        crate::smart::read(state.runner.as_ref(), &name)
+            .map(Json)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SmartTestBody {
+    /// `short` or `long`.
+    kind: String,
+}
+
+/// Starts a self-test of a disk.
+async fn disk_smart_test(
+    State(state): State<Shared>,
+    who: Authed,
+    Path(name): Path<String>,
+    Json(body): Json<SmartTestBody>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "disks.manage")?;
+    let (user, kind, disk) = (who.user.clone(), body.kind.clone(), name.clone());
+    blocking(move || {
+        crate::smart::start_test(state.runner.as_ref(), &name, &body.kind)
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        state.journal.info(
+            "disks",
+            &format!("{user} started a {kind} self-test of {disk}"),
+        );
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
+    })
+    .await
 }
 
 async fn disk_partition(

@@ -104,6 +104,7 @@ const ASSETS: &[Asset] = &[
     asset!("/pages/shares.js", JS, "pages/shares.js"),
     asset!("/pages/certs.js", JS, "pages/certs.js"),
     asset!("/pages/storage-actions.js", JS, "pages/storage-actions.js"),
+    asset!("/pages/smart-dialog.js", JS, "pages/smart-dialog.js"),
     asset!("/pages/storage-wizards.js", JS, "pages/storage-wizards.js"),
     asset!(
         "/pages/operations-model.js",

@@ -30,6 +30,7 @@ mod quota;
 mod random;
 mod samba;
 mod serve;
+mod smart;
 mod services;
 mod sftp;
 mod shares;
