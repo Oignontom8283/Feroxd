@@ -31,9 +31,8 @@ Restart=on-failure
 ExecReload=/bin/kill -HUP $MAINPID
 RestartSec=5
 MemoryMax=64M
-# nothing the service starts can gain more rights than it has, or make a file that runs as its owner
+# nothing the service starts can gain more rights than it has
 NoNewPrivileges=yes
-RestrictSUIDSGID=yes
 LockPersonality=yes
 ProtectControlGroups=yes
 
