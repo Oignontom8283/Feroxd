@@ -33,6 +33,13 @@ The navigation column, the panel of tasks and logs, and (on the Disks page) the 
 thin handle on their edge with the mouse or a finger, or with the arrow keys when the handle has the focus; a double
 click (or the Home key) gives back the usual size. The sizes are remembered by the browser.
 
+## Phones and tablets
+
+Below 800 pixels of width the navigation becomes a row at the top that scrolls sideways, the windows fill the screen,
+and the panel of tasks and logs starts folded. On a touch screen the buttons and rows are larger, and in the file
+explorer a tap opens a folder or a file, a long press starts choosing (then a tap chooses or drops an item), and a long
+press on a chosen item opens its menu.
+
 ## Pages
 
 | Page | What it shows and does |

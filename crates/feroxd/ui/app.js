@@ -43,10 +43,13 @@ const app = { health: null, hostname: "", timers: [], logOpen: readLogOpen(), lo
 
 /** Is the tasks and logs panel unfolded? Remembered by this browser. */
 function readLogOpen() {
+  // on a phone it starts folded: it would take a third of the screen
+  const narrow = typeof matchMedia === "function" && matchMedia("(max-width: 800px)").matches;
   try {
-    return localStorage.getItem("feroxd.log.open") !== "0";
+    const kept = localStorage.getItem("feroxd.log.open");
+    return kept === null ? !narrow : kept !== "0";
   } catch {
-    return true;
+    return !narrow;
   }
 }
 
@@ -356,7 +359,7 @@ function userMenu() {
   const me = whoAmI();
   if (app.health.auth !== "password") return h("span", { class: "top-note" }, me.user);
   return dropdown(
-    [icon("user"), me.user],
+    [icon("user"), h("span", { class: "who" }, me.user)],
     [
       { label: t("nav.account"), iconName: "user", href: "#/account" },
       { label: t("app.logout"), iconName: "logout", onClick: logout },

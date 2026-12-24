@@ -45,7 +45,9 @@ export function fileView(options) {
   const o = options;
   const grid = TILES[o.mode] || null;
   // as in Windows 11: the compact rows are close together; the others breathe, with a slightly larger icon
-  const rowHeight = grid ? grid.h : o.compact ? 24 : 34;
+  // a finger needs taller rows than a mouse
+  const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+  const rowHeight = grid ? grid.h : coarse ? 46 : o.compact ? 24 : 34;
   const rowIcon = o.compact ? 16 : 20;
   let entries = o.entries;
   // an item is known by its key: its name, or its path for the results of a search (two can have one name)
@@ -276,7 +278,74 @@ export function fileView(options) {
   let marquee = null; // {x0, y0, base, toggle, lastX, lastY, range}
   let frame = 0;
 
+  // A finger: a tap opens, a long press starts choosing (then a tap chooses or drops one, a long press on a chosen one
+  // opens its menu). Scrolling is the browser's own.
+  let touch = null; // {x, y, index, timer, long}
+  let choosing = false;
+  let lastTouchAt = 0;
+  const LONG_PRESS = 450;
+  function touchDown(e) {
+    lastTouchAt = Date.now();
+    const i = hit(e.clientX, e.clientY);
+    touch = { x: e.clientX, y: e.clientY, index: i, long: false, timer: 0 };
+    if (i < 0) return;
+    touch.timer = setTimeout(() => {
+      if (!touch) return;
+      touch.long = true;
+      if (navigator.vibrate) navigator.vibrate(12);
+      const name = names[i];
+      anchor = i;
+      focus = i;
+      if (choosing && selection.has(name)) {
+        o.onContext({ clientX: touch.x, clientY: touch.y, preventDefault() {} }, i);
+        return;
+      }
+      choosing = true;
+      const next = new Set(selection);
+      next.add(name);
+      select(next);
+    }, LONG_PRESS);
+  }
+  function touchUp() {
+    const t = touch;
+    touch = null;
+    if (!t) return;
+    clearTimeout(t.timer);
+    if (t.long) return;
+    if (!selection.size) choosing = false;
+    if (t.index < 0) {
+      choosing = false;
+      select(new Set());
+      return;
+    }
+    const name = names[t.index];
+    if (choosing) {
+      const next = new Set(selection);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      anchor = t.index;
+      focus = t.index;
+      if (!next.size) choosing = false;
+      select(next);
+      return;
+    }
+    anchor = t.index;
+    focus = t.index;
+    select(new Set([name]));
+    o.onOpen(t.index);
+  }
+  root.addEventListener("pointermove", (e) => {
+    if (touch && e.pointerType === "touch" && (Math.abs(e.clientX - touch.x) > DRAG_START * 2 || Math.abs(e.clientY - touch.y) > DRAG_START * 2)) {
+      clearTimeout(touch.timer);
+      touch = null;
+    }
+  });
+
   root.addEventListener("pointerdown", (e) => {
+    if (e.pointerType === "touch" && !head.contains(e.target)) {
+      touchDown(e);
+      return;
+    }
     if (e.button !== 0 || head.contains(e.target)) return;
     root.focus({ preventScroll: true });
     const i = hit(e.clientX, e.clientY);
@@ -381,8 +450,13 @@ export function fileView(options) {
     }
     press = null;
   }
-  root.addEventListener("pointerup", endPress);
-  root.addEventListener("pointercancel", endPress);
+  root.addEventListener("pointerup", (e) => (e.pointerType === "touch" ? touchUp() : endPress(e)));
+  root.addEventListener("pointercancel", (e) => {
+    if (e.pointerType === "touch") {
+      if (touch) clearTimeout(touch.timer);
+      touch = null;
+    } else endPress(e);
+  });
 
   root.addEventListener("dblclick", (e) => {
     if (head.contains(e.target)) return;
@@ -397,6 +471,8 @@ export function fileView(options) {
       return;
     }
     e.preventDefault();
+    // the long press of a finger is handled above (the browser sends this event as well, after it)
+    if (Date.now() - lastTouchAt < 1500) return;
     const i = hit(e.clientX, e.clientY);
     if (i >= 0 && !selection.has(names[i])) {
       anchor = i;
