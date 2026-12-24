@@ -285,10 +285,14 @@ pub fn sevenzip() -> Option<String> {
 fn command(id: &Identity, program: &str, args: &[String]) -> Command {
     let mut c = match (id.uid, id.gid) {
         (Some(uid), Some(gid)) => {
-            let mut c = Command::new("setpriv");
-            c.arg(format!("--reuid={uid}"))
+            // as the account, with nothing more than any account has: no capabilities, nothing to gain, and no network
+            // (an archive is data: whatever it makes the tool do, it reaches nothing but the files of the account)
+            let mut c = Command::new("unshare");
+            c.args(["--net", "--ipc", "--uts", "--", "setpriv"])
+                .arg(format!("--reuid={uid}"))
                 .arg(format!("--regid={gid}"))
                 .arg("--init-groups")
+                .args(["--no-new-privs", "--inh-caps=-all", "--bounding-set=-all"])
                 .arg("--")
                 .arg(program);
             c
@@ -982,21 +986,28 @@ mod tests {
             gid: Some(1000),
         };
         let cmd = command(&id, "bsdtar", &x);
-        assert_eq!(cmd.get_program(), "setpriv");
+        assert_eq!(cmd.get_program(), "unshare");
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            &args[..5],
+            &args[..11],
             [
+                "--net",
+                "--ipc",
+                "--uts",
+                "--",
+                "setpriv",
                 "--reuid=1000",
                 "--regid=1000",
                 "--init-groups",
-                "--",
-                "bsdtar"
+                "--no-new-privs",
+                "--inh-caps=-all",
+                "--bounding-set=-all"
             ]
         );
+        assert_eq!(args[11..13], ["--", "bsdtar"]);
     }
 
     #[test]
