@@ -573,6 +573,7 @@ pub fn router(state: Shared) -> Router {
         .merge(signin::routes())
         .merge(recovery::routes())
         .merge(keys::routes())
+        .merge(terminal::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
         .layer(axum::middleware::from_fn_with_state(
@@ -964,6 +965,19 @@ impl FromRequestParts<Shared> for Authed {
                 state.sessions.revoke(&token);
                 Err(ApiError::unauthorized())
             }
+            // an account that was refused the interface is put out at its next request
+            Some(user)
+                if user != ADMIN
+                    && state
+                        .webusers
+                        .get(&user)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| r.web_disabled) =>
+            {
+                state.sessions.revoke(&token);
+                Err(ApiError::unauthorized())
+            }
             // asked for a one-time code and has none yet: only setting it up (and leaving) is possible
             Some(user)
                 if state.must_enroll(&user) && !signin::open_to_enrolling(parts.uri.path()) =>
@@ -1081,6 +1095,25 @@ async fn login(
             return Ok(Json(serde_json::json!({ "ok": false, "totp": true })).into_response());
         }
         signin::Step::Wrong => return Err(ApiError::unauthorized()),
+    }
+    // refused the interface (said once the password and the code are right, so that nothing is learned by guessing)
+    if username != ADMIN
+        && state
+            .webusers
+            .get(&username)
+            .ok()
+            .flatten()
+            .is_some_and(|r| r.web_disabled)
+    {
+        state.limiter.refund(ip);
+        state.journal.warn(
+            "login",
+            &format!("{username} was refused: the web interface is not allowed to this account"),
+        );
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "this account may not use the web interface",
+        ));
     }
     state.limiter.refund(ip);
     // the administrator opens the shares with the same password: its account is made the first time it comes in
@@ -2222,6 +2255,9 @@ struct RequirementsBody {
     /// What the account is asked about the one-time code: `null` what everybody is, `required` or `exempt`.
     #[serde(default)]
     totp: Option<crate::webusers::TotpRule>,
+    /// The account may use the web interface (the default).
+    #[serde(default = "yes")]
+    web: bool,
 }
 
 /// What an account is asked beside its permissions (the level of its password).
@@ -2235,10 +2271,19 @@ async fn user_requirements(
     who.outranks(&state, &name)?;
     let actor = who.user.clone();
     let done = format!("what is asked of {name} changed");
-    account_change(state, done, move |a| {
-        a.set_requirements(&actor, &name, body.password_level, body.totp)
+    let after = state.clone();
+    let user = name.clone();
+    let web = body.web;
+    let result = account_change(state, done, move |a| {
+        a.set_requirements(&actor, &name, body.password_level, body.totp, body.web)
     })
-    .await
+    .await;
+    if result.is_ok() && !web {
+        // whoever is in the interface with this account is put out
+        after.sessions.revoke_user(&user);
+        crate::terminal::close_all_of(&user);
+    }
+    result
 }
 
 async fn user_permissions(
@@ -2252,10 +2297,19 @@ async fn user_permissions(
     let actor = who.user.clone();
     let actor_permissions = who.permissions(&state);
     let done = format!("permissions of {name} changed");
-    account_change(state, done, move |a| {
+    let after = state.clone();
+    let user = name.clone();
+    let result = account_change(state, done, move |a| {
         a.set_permissions(&actor, &actor_permissions, &name, &body.permissions)
     })
-    .await
+    .await;
+    // an open terminal does not outlive the permission
+    if result.is_ok()
+        && !permissions::allows(&after.permissions_of(&user), "terminal.use")
+    {
+        crate::terminal::close_all_of(&user);
+    }
+    result
 }
 
 // ------------------------------------------------------------------------------------------------ storage
@@ -3793,6 +3847,7 @@ async fn user_password(
     if result.is_ok() && gone != actor {
         // somebody who had the old password, or a stolen session, must not keep the account
         sessions.sessions.revoke_user(&gone);
+        crate::terminal::close_all_of(&gone);
         crate::webdav::remembered().forget_all();
     }
     result
@@ -3825,6 +3880,7 @@ async fn other_revoke(
     let result = account_change(state, done, move |a| a.revoke_access(&name, q.confirm)).await;
     if result.is_ok() {
         sessions.sessions.revoke_user(&who_gone);
+        crate::terminal::close_all_of(&who_gone);
         let _ = crate::appkeys::AppKeys::in_dir(&sessions.state_dir).revoke_all(&who_gone);
         crate::webdav::remembered().forget_all();
     }
@@ -3845,6 +3901,7 @@ async fn user_remove(
     let result = account_change(state, done, move |a| a.remove_user(&name, q.confirm)).await;
     if result.is_ok() {
         sessions.sessions.revoke_user(&who_gone);
+        crate::terminal::close_all_of(&who_gone);
         crate::webdav::remembered().forget_all();
     }
     result
@@ -3914,6 +3971,7 @@ mod keys;
 mod recovery;
 pub use recovery::{check_base as check_link_base, url_of as link_url};
 mod signin;
+mod terminal;
 
 #[cfg(test)]
 mod tests;

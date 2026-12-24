@@ -1632,7 +1632,7 @@ impl Drop for Looking {
 }
 
 /// Who the work runs as: the account of the person (the administrator of Feroxd is no account: the service itself).
-fn identity_of(state: &Shared, user: &str) -> crate::archives::Identity {
+pub(super) fn identity_of(state: &Shared, user: &str) -> crate::archives::Identity {
     let passwd = std::fs::read_to_string(&state.account_files.0).unwrap_or_default();
     let (uid, gid) = (
         crate::files::uid_of(&passwd, user),

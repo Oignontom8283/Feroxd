@@ -149,6 +149,9 @@ pub enum UserAction {
         /// `required` (the one-time code is required of this account), `exempt` (not, though it is asked of everybody) or `none`
         #[arg(long, value_name = "RULE")]
         totp: Option<String>,
+        /// `allowed` (the default) or `denied`: whether the account may use the web interface (Samba, SFTP and WebDAV are not concerned)
+        #[arg(long, value_name = "WEB")]
+        web: Option<String>,
     },
     /// Forget the one-time code of an account (it sets one up again at its next login). For a lost authenticator
     TotpReset {
@@ -989,7 +992,14 @@ pub fn main() -> ExitCode {
                 name,
                 password_level,
                 totp,
-            } => user_require(&cli, name, password_level.as_deref(), totp.as_deref()),
+                web,
+            } => user_require(
+                &cli,
+                name,
+                password_level.as_deref(),
+                totp.as_deref(),
+                web.as_deref(),
+            ),
             UserAction::TotpReset { name } => user_totp_reset(&cli, name),
             UserAction::KeyList { name } => user_key(&cli, name, &KeyDo::List),
             UserAction::KeyAdd { name, label } => user_key(&cli, name, &KeyDo::Add(label)),
@@ -2642,6 +2652,7 @@ fn user_require(
     name: &str,
     password_level: Option<&str>,
     totp: Option<&str>,
+    web_access: Option<&str>,
 ) -> ExitCode {
     let web = web_of(cli);
     let Some(current) = web.get(name).ok().flatten() else {
@@ -2674,12 +2685,20 @@ fn user_require(
             );
         }
     };
+    let allowed = match web_access {
+        None => !current.web_disabled,
+        Some("allowed") => true,
+        Some("denied") => false,
+        Some(other) => {
+            return report_error(cli, &format!("{other:?} is not a choice: allowed or denied"));
+        }
+    };
     let global = load_config(&cli.config).is_ok_and(|c| c.require_totp);
     account_change_with(
         cli,
         &format!("what is asked of {name} changed"),
         global,
-        |a| a.set_requirements(ADMIN, name, level, totp),
+        |a| a.set_requirements(ADMIN, name, level, totp, allowed),
     )
 }
 
@@ -3657,6 +3676,7 @@ mod tests {
                 password_level: None,
                 totp: None,
                 totp_enabled: false,
+                web_allowed: true,
             },
             UserInfo {
                 name: "paul".to_owned(),
@@ -3668,6 +3688,7 @@ mod tests {
                 password_level: None,
                 totp: None,
                 totp_enabled: false,
+                web_allowed: true,
             },
             UserInfo {
                 name: "zoe".to_owned(),
@@ -3679,6 +3700,7 @@ mod tests {
                 password_level: None,
                 totp: None,
                 totp_enabled: false,
+                web_allowed: true,
             },
         ];
         let text = format_users(&users);

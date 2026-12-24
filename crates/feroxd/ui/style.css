@@ -757,3 +757,15 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
   .shell { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
   #toasts { bottom: max(10px, env(safe-area-inset-bottom)); }
 }
+
+/* ---- terminal: the page of the interface holds a frame; the frame page (terminal.html) is the terminal itself */
+.view:has(.terminal-page) { padding: 0; overflow: hidden; }
+.terminal-page { height: 100%; gap: 0; }
+.term-frame { flex: 1; width: 100%; min-height: 0; border: 0; background: #1b1d1f; }
+.term-body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; margin: 0; background: #1b1d1f; }
+.term-body > .toolbar { flex: none; border-width: 0 0 1px; }
+#term-screen { flex: 1; min-height: 0; padding: 4px; overflow: hidden; }
+#term-screen .xterm { height: 100%; }
+.term-keys { display: none; flex-wrap: wrap; gap: 4px; padding: 4px; background: var(--bar); border-top: 1px solid var(--line); }
+.term-keys .btn[aria-pressed="true"] { background: var(--accent); color: #fff; }
+@media (pointer: coarse) { .term-keys { display: flex; } }

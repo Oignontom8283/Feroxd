@@ -4036,3 +4036,99 @@ async fn keys_are_made_listed_and_taken_back_through_the_api_and_never_shown_aga
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_account_refused_the_web_interface_cannot_log_in_and_is_put_out() {
+    let (app, state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    // allowed by default
+    let (status, headers, _) = send(&app, login_as("anna", "anna password 1")).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = headers
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert_eq!(send(&app, get("/api/me", Some(&cookie))).await.0, StatusCode::OK);
+    let set = |web: bool| {
+        request(
+            "PUT",
+            "/api/users/anna/requirements",
+            Some(&admin),
+            Some(serde_json::json!({ "web": web })),
+        )
+    };
+    assert_eq!(send(&app, set(false)).await.0, StatusCode::OK);
+    // the session that was open is closed, and a new login is refused (only once the password is right)
+    assert_eq!(
+        send(&app, get("/api/me", Some(&cookie))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, _, body) = send(&app, login_as("anna", "anna password 1")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        send(&app, login_as("anna", "wrong password")).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(state.webusers.get("anna").unwrap().unwrap().web_disabled);
+    // allowed again
+    assert_eq!(send(&app, set(true)).await.0, StatusCode::OK);
+    assert_eq!(
+        send(&app, login_as("anna", "anna password 1")).await.0,
+        StatusCode::OK
+    );
+    // the administrator of the file cannot be refused
+    let on_admin = request(
+        "PUT",
+        "/api/users/admin/requirements",
+        Some(&admin),
+        Some(serde_json::json!({ "web": false })),
+    );
+    assert_ne!(send(&app, on_admin).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_terminal_needs_its_permission() {
+    let (app, _state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(
+        send(&app, post_json("/api/users", &admin, user)).await.0,
+        StatusCode::OK
+    );
+    let (_, headers, _) = send(&app, login_as("anna", "anna password 1")).await;
+    let cookie = headers
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let open = || {
+        post_json(
+            "/api/terminal",
+            &cookie,
+            serde_json::json!({ "cols": 80, "rows": 24 }),
+        )
+    };
+    assert_eq!(send(&app, open()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        send(&app, get("/api/terminal/abc?from=0", Some(&cookie))).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&app, get("/api/terminal/abc?from=0", None)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
