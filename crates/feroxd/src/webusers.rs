@@ -40,6 +40,8 @@ pub struct Record {
     pub totp_recovery: Vec<String>,
     /// The last step (30 seconds since 1970) of a code accepted: a code is never accepted twice.
     pub totp_last: u64,
+    /// The account may not use the web interface (Samba, SFTP and WebDAV are not concerned). Not a permission.
+    pub web_disabled: bool,
 }
 
 /// What an account is asked about the one-time code.
@@ -494,6 +496,25 @@ impl WebUsers {
                 None => {
                     user.remove("totp");
                 }
+            }
+            Ok(())
+        })
+    }
+
+    /// Allows or refuses the web interface to an account.
+    ///
+    /// # Errors
+    /// If the user has no login, or the file cannot be read or written.
+    pub fn set_web_disabled(&self, name: &str, disabled: bool) -> Result<(), String> {
+        self.edit(|users| {
+            let user = users
+                .get_mut(name)
+                .and_then(Item::as_table_mut)
+                .ok_or_else(|| format!("{name} has no login for the interface"))?;
+            if disabled {
+                user["web_disabled"] = value(true);
+            } else {
+                user.remove("web_disabled");
             }
             Ok(())
         })

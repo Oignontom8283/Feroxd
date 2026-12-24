@@ -89,15 +89,18 @@ function requirementsDialog(target, global, reload) {
     h("option", { value: "exempt", disabled: !global.totp }, t("req.totp_exempt")),
   );
   totp.value = target.totp || "";
+  // the web interface: allowed unless refused (Samba, SFTP and WebDAV are not concerned)
+  const web = h("select", { id: "req-web" }, h("option", { value: "allowed" }, t("req.web_allowed")), h("option", { value: "denied" }, t("req.web_denied")));
+  web.value = target.web_allowed === false ? "denied" : "allowed";
   openDialog({
     title: t("req.title", { name: target.name }),
-    body: h("div", {}, field("req-level", t("req.password_level"), level), field("req-totp", t("req.totp"), totp)),
+    body: h("div", {}, field("req-level", t("req.password_level"), level), field("req-totp", t("req.totp"), totp), field("req-web", t("req.web"), web)),
     actions: [
       {
         label: t("users.save"),
         kind: "primary",
         run: async () => {
-          await api.setUserRequirements(target.name, { password_level: level.value || null, totp: totp.value || null });
+          await api.setUserRequirements(target.name, { password_level: level.value || null, totp: totp.value || null, web: web.value === "allowed" });
           toast(t("req.saved", { name: target.name }));
           reload();
         },

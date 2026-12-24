@@ -72,6 +72,8 @@ pub struct UserInfo {
     pub totp: Option<crate::webusers::TotpRule>,
     /// The account has set up an authenticator.
     pub totp_enabled: bool,
+    /// The account may use the web interface (it does, unless it was refused).
+    pub web_allowed: bool,
 }
 
 /// A group created by Feroxd.
@@ -501,6 +503,7 @@ impl<'a> Accounts<'a> {
                 password_level: login_of(&u.name).and_then(|r| r.password_level),
                 totp: login_of(&u.name).and_then(|r| r.totp),
                 totp_enabled: login_of(&u.name).is_some_and(|r| r.has_totp()),
+                web_allowed: !login_of(&u.name).is_some_and(|r| r.web_disabled),
             })
             .collect();
         users.sort_by(|a, b| a.name.cmp(&b.name));
@@ -823,7 +826,20 @@ impl<'a> Accounts<'a> {
         target: &str,
         rule: Option<crate::auth::LevelRule>,
         totp: Option<crate::webusers::TotpRule>,
+        web_allowed: bool,
     ) -> Result<(), AccountError> {
+        if target == ADMIN && !web_allowed {
+            return Err(AccountError::new(
+                ErrorKind::Invalid,
+                "the administrator of the configuration file cannot be refused the web interface",
+            ));
+        }
+        if actor == target && !web_allowed {
+            return Err(AccountError::new(
+                ErrorKind::Forbidden,
+                "you cannot refuse the web interface to your own account",
+            ));
+        }
         if totp == Some(crate::webusers::TotpRule::Exempt) && !self.require_totp {
             return Err(AccountError::new(
                 ErrorKind::Invalid,
@@ -831,7 +847,8 @@ impl<'a> Accounts<'a> {
             ));
         }
         self.set_password_rule(actor, target, rule)?;
-        self.web.set_totp_rule(target, totp).map_err(from_web)
+        self.web.set_totp_rule(target, totp).map_err(from_web)?;
+        self.web.set_web_disabled(target, !web_allowed).map_err(from_web)
     }
 
     fn set_password_rule(
