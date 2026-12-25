@@ -1073,12 +1073,12 @@ export function explorerView(data, ctx) {
     // over another window: another explorer (a copy, a move with Shift), or a terminal (the paths are typed there)
     let away = null;
     const aimAway = (ev, el) => {
-      const frame = el.closest("iframe.term-frame");
+      const frame = el.closest('iframe.term-frame');
       if (frame && can("terminal.use") && shareInfo.path) {
         tip.replaceChildren(icon("terminal"), t("files.drag_insert"));
         return { drop: () => frame.dispatchEvent(new CustomEvent("feroxd:insert", { detail: `${paths.map((p) => shellQuote(`${shareInfo.path.replace(/\/$/, "")}/${p}`)).join(" ")} ` })) };
       }
-      const other = el.closest("div.explorer");
+      const other = el.closest('.explorer');
       const aim = other?.fx?.aim(ev, el);
       if (!aim) return null;
       const moving = ev.shiftKey && canChange;
