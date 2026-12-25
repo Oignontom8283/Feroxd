@@ -33,6 +33,7 @@ mod prompt;
 mod qr;
 mod quota;
 mod random;
+mod s3;
 mod samba;
 mod schedule;
 mod serve;

@@ -9,11 +9,16 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::extract::connect_info::Connected;
 use axum::serve::{IncomingStream, Listener};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use crate::limits::{Guarded, Limited};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -245,6 +250,126 @@ where
 
 impl Connected<IncomingStream<'_, TlsListener<crate::limits::Limited>>> for crate::limits::Peer {
     fn connect_info(stream: IncomingStream<'_, TlsListener<crate::limits::Limited>>) -> Self {
+        Self(stream.remote_addr().ip())
+    }
+}
+
+/// A connection in clear or encrypted.
+pub enum Either {
+    Plain(Guarded),
+    Tls(Box<tokio_rustls::server::TlsStream<Guarded>>),
+}
+
+impl AsyncRead for Either {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Either {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// HTTP and HTTPS on one port: the first byte of a connection tells them apart (a handshake begins with 22, which no
+/// HTTP request does). HTTPS is answered only while there is a certificate.
+pub struct EitherListener {
+    rx: tokio::sync::mpsc::Receiver<(Either, SocketAddr)>,
+    addr: SocketAddr,
+    accepting: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for EitherListener {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
+}
+
+impl EitherListener {
+    /// Serves both on the connections of `inner`, HTTPS with the certificate of `slot`.
+    ///
+    /// # Errors
+    /// If the address of the listener cannot be read, or the configuration of HTTPS is refused.
+    pub fn new(mut inner: Limited, slot: Arc<Slot>) -> io::Result<Self> {
+        let addr = inner.local_addr()?;
+        let config = server_config(slot.clone()).map_err(io::Error::other)?;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let accepting = tokio::spawn(async move {
+            loop {
+                let (io, peer) = inner.accept().await;
+                let (acceptor, slot, tx) = (acceptor.clone(), slot.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let open = async {
+                        Ok::<_, io::Error>(match io.first_byte().await? {
+                            22 if slot.is_set() => Either::Tls(Box::new(acceptor.accept(io).await?)),
+                            22 => return Err(io::ErrorKind::Unsupported.into()),
+                            _ => Either::Plain(io),
+                        })
+                    };
+                    if let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE, open).await {
+                        let _ = tx.send((stream, peer)).await;
+                    }
+                });
+            }
+        });
+        Ok(Self {
+            rx,
+            addr,
+            accepting,
+        })
+    }
+}
+
+impl Listener for EitherListener {
+    type Io = Either;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            if let Some(next) = self.rx.recv().await {
+                return next;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        Ok(self.addr)
+    }
+}
+
+impl Connected<IncomingStream<'_, EitherListener>> for crate::limits::Peer {
+    fn connect_info(stream: IncomingStream<'_, EitherListener>) -> Self {
         Self(stream.remote_addr().ip())
     }
 }

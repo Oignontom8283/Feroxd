@@ -187,6 +187,7 @@ pub fn run(config_path: &Path) -> ExitCode {
     let updating = state.clone();
     let reloading = state.clone();
     let web = config.web;
+    let s3 = config.s3_addr().ok().flatten();
     let result = runtime.block_on(async {
         // `feroxd reload` (or `systemctl reload feroxd`) sends SIGHUP: the files are read again
         #[cfg(unix)]
@@ -272,6 +273,7 @@ pub fn run(config_path: &Path) -> ExitCode {
                 let shared = sweeping.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     crate::api::files::sweep_uploads(&shared);
+                    crate::s3::sweep(&shared);
                     crate::api::files::purge_bins(&shared);
                     crate::api::files::sweep_thumbs(&shared);
                     crate::api::renew_certificates(&shared);
@@ -328,6 +330,9 @@ pub fn run(config_path: &Path) -> ExitCode {
         tokio::spawn(crate::ftp::run(state.clone(), config_path.to_owned()));
         // the devices of the local network
         tokio::spawn(crate::devices::run(state.clone(), config_path.to_owned()));
+        if let Some(at) = s3 {
+            tokio::spawn(serve_s3(state.clone(), at));
+        }
         if !web {
             journal.info(
                 "web",
@@ -349,7 +354,7 @@ pub fn run(config_path: &Path) -> ExitCode {
             state.clone(),
             addr.ip(),
             https.is_some(),
-            [Some(addr.port()), https.map(|a| a.port())]
+            [Some(addr.port()), https.map(|a| a.port()), s3.map(|a| a.port())]
                 .into_iter()
                 .flatten()
                 .collect(),
@@ -415,6 +420,35 @@ pub fn run(config_path: &Path) -> ExitCode {
             journal.error("web", &format!("the web server stopped: {e}"));
             fail(&format!("the web server stopped: {e}"))
         }
+    }
+}
+
+/// The S3 service, on its own address, for as long as Feroxd runs. If it cannot listen, the journal says so and the
+/// rest works.
+async fn serve_s3(state: api::Shared, at: std::net::SocketAddr) {
+    let journal = state.journal.clone();
+    let serving = async {
+        let limited = crate::limits::Limited::new(
+            tokio::net::TcpListener::bind(at).await?,
+            crate::limits::MAX_CONNECTIONS,
+            crate::limits::MAX_PER_ADDRESS,
+            crate::limits::IDLE_TIMEOUT,
+        );
+        let listener = crate::tls::EitherListener::new(limited, crate::tls::slot())?;
+        let https = crate::tls::slot().is_set();
+        journal.info(
+            "s3",
+            &format!("listening on http://{at}{}", if https { " (and https)" } else { "" }),
+        );
+        axum::serve(
+            listener,
+            crate::s3::router(state).into_make_service_with_connect_info::<crate::limits::Peer>(),
+        )
+        .await
+    };
+    if let Err(e) = serving.await {
+        journal.error("s3", &format!("S3 cannot be served on {at}: {e}"));
+        eprintln!("feroxd: S3 cannot be served on {at}: {e}");
     }
 }
 

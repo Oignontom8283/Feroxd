@@ -199,6 +199,18 @@ impl Guarded {
         }
     }
 
+    /// The first byte the client sends, left to be read.
+    ///
+    /// # Errors
+    /// If the connection ends before.
+    pub async fn first_byte(&self) -> io::Result<u8> {
+        let mut byte = [0_u8; 1];
+        match self.stream.peek(&mut byte).await? {
+            0 => Err(io::ErrorKind::UnexpectedEof.into()),
+            _ => Ok(byte[0]),
+        }
+    }
+
     fn active(&mut self) {
         self.timer.as_mut().reset(Instant::now() + self.idle_for);
     }
