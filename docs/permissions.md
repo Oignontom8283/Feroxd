@@ -12,7 +12,7 @@ A user can log in, see their account and change their password. Everything else 
 
 An account can be refused the web interface altogether (Users, **Requirements**, **Web interface**, or
 `feroxd user require NAME --web denied`): it cannot log in, and a session it has open is closed at its next request.
-Samba, SFTP and WebDAV are not concerned. By default every account may use the interface. The administrator of the
+Samba, SFTP, WebDAV and FTP are not concerned. By default every account may use the interface. The administrator of the
 configuration file cannot be refused it, and nobody can refuse it to their own account.
 
 ## Permissions
@@ -75,7 +75,7 @@ Who can open a **share** is set on the share, and is separate from what somebody
 
 - **Nobody** (the default for a new share): the share is not served until a user, a group or everyone is chosen.
 - **All accounts** (`*`): every user who has a password for the shares. Visitors without a password are another setting of the share (see [shares.md](shares.md)).
-- **The administrator and the users with the permission `*`** open every share that is served, with the right to write, whatever its list says, through every service (SMB, SFTP, WebDAV, the explorer). `admin` gets for this an account of the machine that cannot log in and a password for the shares, the same as the one of the interface (made at its first login, and updated when the password changes).
+- **The administrator and the users with the permission `*`** open every share that is served, with the right to write, whatever its list says, through every service (SMB, SFTP, WebDAV, FTP, the explorer). `admin` gets for this an account of the machine that cannot log in and a password for the shares, the same as the one of the interface (made at its first login, and updated when the password changes).
 - **These users and groups**: only the ones ticked.
 
 A person who can open a share can read, write and delete in it (unless the share is read-only), without any

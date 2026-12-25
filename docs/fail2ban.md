@@ -11,7 +11,7 @@ addresses are not affected: nobody can lock the others out. An IPv6 address coun
 Passwords are checked two at a time. When many are waiting, the answer is "busy, try again in a moment" instead of
 slowing the whole interface down.
 
-This applies to the login screen, to WebDAV, to the form that changes a password and to the one-time links. The
+This applies to the login screen, to WebDAV and FTP, to the form that changes a password and to the one-time links. The
 address is the one of the connection: a header written by the client (such as `X-Forwarded-For`) is never believed.
 
 Every wrong password is written in the [journal](configuration.md) with the address it came from:
@@ -50,7 +50,7 @@ bantime  = 1h
 ```
 
 Change `port` if you changed `bind`, and `logpath` if you changed `log_dir` in the [configuration](configuration.md).
-Then:
+To ban from FTP too, give both ports: `port = 8080,21`. Then:
 
 ```
 fail2ban-client reload

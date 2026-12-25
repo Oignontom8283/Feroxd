@@ -1,6 +1,6 @@
 # Certificates and HTTPS
 
-The **Certificates** page holds the certificates the NAS serves HTTPS with (the interface and WebDAV) and the
+The **Certificates** page holds the certificates the NAS serves HTTPS with (the interface, WebDAV and [FTP](ftp.md)) and the
 certificate authorities that sign them. Everything is done by Feroxd itself, in Rust: nothing to install.
 
 ## On a home network: an authority of the NAS

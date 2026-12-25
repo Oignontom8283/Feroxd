@@ -55,8 +55,11 @@ does not start on a file it only half understands.
 | `mdns` | `true` | Answer multicast DNS: the NAS is reached as `NAME.local`, and its shares appear in the Finder and in the file managers of Linux. See [discovery.md](discovery.md). |
 | `notify_url` | empty | Where messages about problems (a backup that failed) are sent: an [ntfy](https://ntfy.sh) topic or a web hook, `http://` or `https://`. Needs `curl`. A change applies at the next start. |
 | `notify_format` | `ntfy` | `ntfy`: the text is the body and the title a header. `json`: `{"title", "text", "message"}`. |
-| `random_beacons` | `true` | Mix the latest values of public random beacons (drand, NIST) into the random numbers of WebDAV keys and generated passwords, on top of the random generator of the system. They only add to it, and need `curl` and internet. A change applies at the next start. |
+| `random_beacons` | `true` | Mix the latest values of public random beacons (drand, NIST) into the random numbers of WebDAV and FTP keys and generated passwords, on top of the random generator of the system. They only add to it, and need `curl` and internet. A change applies at the next start. |
 | `wsd` | `true` | Answer WS-Discovery: the NAS appears in the **Network** of Windows Explorer. See [discovery.md](discovery.md). |
+| `ftp_bind` | `"0.0.0.0:21"` | Address and port of FTP, while a share uses it. See [ftp.md](ftp.md). A change applies at once. |
+| `ftp_passive_ports` | `"30000-30099"` | The ports of the transfers of FTP: the first and the last, from 1024 up. A change applies at once. |
+| `ftp_plain` | `false` | `true`: FTP clients that do not encrypt are let in too; their passwords and files go in clear. A change applies at once. |
 | `state_dir` | `"/var/lib/feroxd"` | Where Feroxd keeps what it must remember (the record of the last update). |
 
 ### Updates
