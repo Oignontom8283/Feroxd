@@ -4,7 +4,8 @@
 import { h } from "./dom.js";
 import { t } from "./i18n.js";
 import { api } from "./api.js";
-import { button, checkbox, field, openDialog, openFloating, toast } from "./components.js";
+import { checkbox, field, openDialog } from "./components.js";
+import { openTerminalWindow } from "./term-window.js";
 import { whoAmI } from "./perm.js";
 
 const KEPT = "feroxd.ssh";
@@ -33,47 +34,8 @@ function keep(id, settings) {
 const title = (s) => `${s.user}@${s.host}${s.port === 22 ? "" : `:${s.port}`}`;
 
 /** Opens the window of a connection. */
-export async function openSsh(settings) {
-  const open = async () => (await api.openTerminal({ cols: 100, rows: 30, ssh: settings })).id;
-  let id = await open();
-  const frame = () => {
-    const f = h("iframe", { class: "term-frame", src: `/terminal.html?session=${id}`, title: title(settings), allow: "clipboard-read; clipboard-write" });
-    f.addEventListener("feroxd:ended", () => {
-      id = null;
-      again.disabled = false;
-    });
-    return f;
-  };
-  const again = button(t("devices.ssh.again"), {
-    iconName: "refresh",
-    disabled: true,
-    onClick: async () => {
-      again.disabled = true;
-      try {
-        id = await open();
-        win.body.replaceChildren(frame());
-      } catch (e) {
-        again.disabled = false;
-        toast(e.message, "error");
-      }
-    },
-  });
-  // the page is closed with the window open: the connection ends too
-  const leave = () => id && fetch(`/api/terminal/${id}`, { method: "DELETE", credentials: "same-origin", keepalive: true });
-  window.addEventListener("pagehide", leave);
-  const win = openFloating({
-    title: title(settings),
-    body: frame(),
-    tools: again,
-    width: 820,
-    height: 520,
-    onClose: () => {
-      window.removeEventListener("pagehide", leave);
-      if (id) api.closeTerminal(id).catch(() => {});
-      id = null;
-    },
-  });
-  win.win.classList.add("term-win");
+export function openSsh(settings) {
+  return openTerminalWindow({ title: title(settings), open: async () => (await api.openTerminal({ cols: 100, rows: 30, ssh: settings })).id });
 }
 
 /** Asks for the settings of the connection to a device, then opens it. */

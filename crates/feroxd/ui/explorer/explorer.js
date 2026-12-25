@@ -22,6 +22,7 @@ import { upload, download as downloadInBlocks, onFinished, track } from "./trans
 import { BLOCK } from "../transfer/blocks.js";
 import { pickSink } from "../transfer/sinks.js";
 import * as history from "./undo.js";
+import { shellQuote } from "../shell.js";
 import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, previewPane, IMAGE } from "./viewers.js";
 import { hasVersions, openVersions } from "./versions.js";
 import { focusShare } from "../pages/shares.js";
@@ -807,6 +808,7 @@ export function explorerView(data, ctx) {
 
   function driveMenu(d) {
     const items = [{ label: t("files.open"), iconName: "folder", onClick: () => go(d.name) }];
+    if (!pick) items.push({ label: t("files.open_window"), iconName: "maximize", onClick: () => openExplorerWindow(d.name) });
     if (!pick) items.push({ label: t("files.open_tab"), iconName: "external", onClick: () => window.open(routeOf(d.name), "_blank", "noopener") });
     items.push({ separator: true });
     if (hostOf(d.name)) items.push({ label: t("files.copy_network_path"), iconName: "network", onClick: actions.copyNetworkPath });
@@ -848,6 +850,7 @@ export function explorerView(data, ctx) {
     items.push({ separator: true });
     items.push({ label: t("files.cut"), iconName: "cut", disabled: !canChange, reason: readOnly, onClick: actions.cut });
     items.push({ label: t("files.copy"), iconName: "copy", onClick: actions.copy });
+    if (!pick && n === 1 && e.kind === "dir") items.push({ label: t("files.open_window"), iconName: "maximize", onClick: () => openExplorerWindow(share, pathOf(e)) });
     if (n === 1 && e.kind === "dir" && clip) items.push({ label: t("files.paste_into"), iconName: "paste", disabled: !canChange, reason: readOnly, onClick: () => actions.paste(pathOf(e)) });
     if (!pick && n === 1 && can("links.use") && ["file", "dir"].includes(e.kind)) items.push({ label: t("links.share_by_link"), iconName: "network", onClick: () => openLinkDialog({ share, path: pathOf(e), kind: e.kind }) });
     if (shareInfo.host) items.push({ label: t("files.copy_network_path"), iconName: "network", onClick: actions.copyNetworkPath });
@@ -899,6 +902,7 @@ export function explorerView(data, ctx) {
       { label: t("files.select_all"), iconName: "selectall", onClick: actions.selectAll },
       ...(shareInfo.host ? [{ label: t("files.copy_network_path"), iconName: "network", onClick: actions.copyNetworkPath }] : []),
       ...versionsItem(),
+      ...(pick ? [] : [{ label: t("files.open_window"), iconName: "maximize", onClick: () => openExplorerWindow(share, path) }]),
       { label: t("act.properties"), iconName: "info", onClick: actions.properties },
     ];
   }
@@ -1066,10 +1070,45 @@ export function explorerView(data, ctx) {
     let target = null;
     let copy = false;
     let crumbEl = null;
+    // over another window: another explorer (a copy, a move with Shift), or a terminal (the paths are typed there)
+    let away = null;
+    const aimAway = (ev, el) => {
+      const frame = el.closest("iframe.term-frame");
+      if (frame && can("terminal.use") && shareInfo.path) {
+        tip.replaceChildren(icon("terminal"), t("files.drag_insert"));
+        return { drop: () => frame.dispatchEvent(new CustomEvent("feroxd:insert", { detail: `${paths.map((p) => shellQuote(`${shareInfo.path.replace(/\/$/, "")}/${p}`)).join(" ")} ` })) };
+      }
+      const other = el.closest("div.explorer");
+      const aim = other?.fx?.aim(ev, el);
+      if (!aim) return null;
+      const moving = ev.shiftKey && canChange;
+      const same = aim.share === share;
+      const ok = aim.ok && !(same && paths.some((p) => aim.path === p || aim.path.startsWith(`${p}/`))) && !(same && moving && aim.path === path);
+      if (!ok) {
+        tip.replaceChildren(icon("block"), t("files.drag_no"));
+        aim.leave();
+        return { refused: true };
+      }
+      tip.replaceChildren(icon(moving ? "move" : "plus"), t(moving ? "files.drag_move_to" : "files.drag_copy_to", { name: aim.path.split("/").pop() || aim.share }));
+      return { leave: aim.leave, drop: () => aim.drop(share, paths, moving).then(() => moving && root.isConnected && refresh()) };
+    };
     const where = (ev) => {
       copy = ev.ctrlKey || ev.metaKey;
       badge.style.transform = `translate(${ev.clientX - 24}px, ${ev.clientY - 20}px)`;
       const el = document.elementFromPoint(ev.clientX, ev.clientY);
+      away?.leave?.();
+      away = null;
+      if (el && !root.contains(el)) {
+        away = aimAway(ev, el);
+        if (away) {
+          view.setDropTarget(-1);
+          if (crumbEl) crumbEl.classList.remove("drop");
+          crumbEl = null;
+          target = null;
+          badge.classList.toggle("no", Boolean(away.refused));
+          return false;
+        }
+      }
       const crumb = el && el.closest("[data-crumb]");
       if (crumbEl && crumbEl !== crumb) crumbEl.classList.remove("drop");
       crumbEl = null;
@@ -1104,7 +1143,15 @@ export function explorerView(data, ctx) {
       badge.remove();
       view.setDropTarget(-1);
       if (crumbEl) crumbEl.classList.remove("drop");
-      if (!cancel && ev && where(ev)) transfer(paths, share, target, !copy);
+      if (!cancel && ev) {
+        const here = where(ev);
+        view.setDropTarget(-1);
+        crumbEl?.classList.remove("drop");
+        if (here) transfer(paths, share, target, !copy);
+        else away?.drop?.();
+      }
+      away?.leave?.();
+      badge.remove();
     };
     const up = (ev) => end(ev, false);
     const key = (ev) => {
@@ -1325,6 +1372,7 @@ export function explorerView(data, ctx) {
       { label: t("files.select_all"), iconName: "selectall", onClick: actions.selectAll },
       { label: t("files.invert"), iconName: "selectall", onClick: actions.invert },
       ...(n > 1 ? [] : versionsItem(selected()[0])),
+      ...(pick || atRoot ? [] : [{ label: t("files.open_window"), iconName: "maximize", onClick: () => openExplorerWindow(share, path) }]),
       { label: t("act.properties"), iconName: "info", onClick: actions.properties },
     ], { label: t("files.more") });
     cmdbar.replaceChildren(
@@ -1406,7 +1454,72 @@ export function explorerView(data, ctx) {
   drawCommands();
   const root = h("div", { class: `page explorer${pick ? " picking" : ""}` }, addressBar, cmdbar, main, pick ? pickFooter() : status);
   if (pick) pickChanged([]);
+  /** What a drag that comes from another window finds here. */
+  if (!pick && !atRoot && !inBin) {
+    root.fx = {
+      aim(ev, el) {
+        const crumb = el.closest("[data-crumb]");
+        let into = crumb ? crumb.dataset.crumb.slice(1) : path;
+        let row = -1;
+        if (!crumb && view.el.contains(el) && !results) {
+          row = view.indexAt(ev.clientX, ev.clientY);
+          const e = view.entries[row];
+          if (e && e.kind === "dir") into = joinPath(path, e.name);
+          else row = -1;
+        }
+        view.setDropTarget(row);
+        view.el.classList.toggle("dropping", row < 0 && !crumb);
+        crumb?.classList.add("drop");
+        const leave = () => {
+          view.setDropTarget(-1);
+          view.el.classList.remove("dropping");
+          crumb?.classList.remove("drop");
+        };
+        return { share, path: into, ok: canChange, leave, drop: (from, list, cut) => transfer(list, from, into, cut) };
+      },
+    };
+  }
   return root;
+}
+
+/** The explorer in a floating window, with a place and a history of its own. */
+export async function openExplorerWindow(share = null, path = "") {
+  const visited = [{ share, path }];
+  let at = 0;
+  let win = null;
+  let turn = 0;
+  const show = async () => {
+    const mine = ++turn;
+    const where = visited[at];
+    const data = await loadPlace(where);
+    if (mine !== turn || (win && !win.win.isConnected)) return;
+    const root = explorerView(data, {
+      go(s, p = "") {
+        if (s === where.share && p === where.path) return;
+        visited.splice(at + 1, visited.length, { share: s, path: p });
+        at += 1;
+        show();
+      },
+      back: () => at > 0 && ((at -= 1), show()),
+      forward: () => at < visited.length - 1 && ((at += 1), show()),
+      reload: () => show(),
+    });
+    const title = where.share ? displayPath(where.share, where.path) : t("nav.files");
+    if (!win) {
+      win = openFloating({ title, body: root, width: 860, height: 540 });
+      win.win.classList.add("fx-win");
+      // Escape belongs to the explorer (the selection, a drag): it does not close the window
+      win.body.addEventListener("keydown", (e) => e.key === "Escape" && e.preventDefault());
+    } else {
+      win.setTitle(title);
+      win.body.replaceChildren(root);
+    }
+  };
+  try {
+    await show();
+  } catch (e) {
+    toast(e.message, "error");
+  }
 }
 
 /** The place a typed address names, with the share found whatever the case of its letters; null if none. */
