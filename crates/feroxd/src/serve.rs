@@ -237,6 +237,15 @@ pub fn run(config_path: &Path) -> ExitCode {
                 .await;
             }
         });
+        // every minute: is a scheduled task due?
+        let scheduling = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let shared = scheduling.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::schedule::tick(&shared)).await;
+            }
+        });
         // every six hours: does a disk report a problem? It is told once, to the notification address
         let watching = state.clone();
         tokio::spawn(async move {

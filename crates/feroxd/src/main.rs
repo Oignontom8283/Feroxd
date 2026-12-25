@@ -32,6 +32,7 @@ mod qr;
 mod quota;
 mod random;
 mod samba;
+mod schedule;
 mod serve;
 mod smart;
 mod services;

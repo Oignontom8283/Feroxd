@@ -323,6 +323,31 @@ impl Store {
         Ok(())
     }
 
+    /// Removes the links that ended before `before`: those whose date passed by then, and those made before it that have
+    /// no download left. A link turned off by hand stays. Gives how many went.
+    ///
+    /// # Errors
+    /// If the list cannot be written.
+    pub fn remove_ended(&self, before: i64) -> Result<usize, String> {
+        let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let all = self.list();
+        let mut stats = self.read_stats();
+        let ended = |l: &Link| {
+            let downloads: u64 = stats.get(&l.token).map_or(0, |c| c.per.iter().map(|(_, n)| n).sum());
+            (l.expires != 0 && l.expires < before)
+                || (l.max_downloads != 0 && downloads >= l.max_downloads && l.created < before)
+        };
+        let (gone, kept): (Vec<Link>, Vec<Link>) = all.into_iter().partition(ended);
+        if !gone.is_empty() {
+            self.write(&kept)?;
+            for l in &gone {
+                stats.remove(&l.token);
+            }
+            self.write_stats(&stats);
+        }
+        Ok(gone.len())
+    }
+
     /// Removes the links of an account (it was removed, or lost its rights).
     pub fn remove_of(&self, owner: &str) {
         let _lock = LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -477,6 +502,24 @@ mod tests {
         assert_eq!((stats.downloads, stats.addresses), (3, 2));
         store.remove(&made.token).unwrap();
         assert_eq!(store.stats(&made.token), Stats::default());
+    }
+
+    #[test]
+    fn links_that_ended_long_ago_are_removed_and_the_others_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::in_dir(dir.path());
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        store.create(&Link { label: "old".into(), expires: 100, ..link() }).unwrap();
+        store.create(&Link { label: "recent".into(), expires: 900, ..link() }).unwrap();
+        store.create(&Link { label: "forever".into(), ..link() }).unwrap();
+        store.create(&Link { label: "off".into(), enabled: false, ..link() }).unwrap();
+        let used = store.create(&Link { label: "used".into(), max_downloads: 1, ..link() }).unwrap();
+        assert!(store.take_download(&used.token, ip, 20).is_ok());
+        assert_eq!(store.remove_ended(500).unwrap(), 2);
+        let left: Vec<String> = store.list().into_iter().map(|l| l.label).collect();
+        assert_eq!(left.len(), 3);
+        assert!(["recent", "forever", "off"].iter().all(|l| left.iter().any(|x| x == l)), "{left:?}");
+        assert_eq!(store.remove_ended(500).unwrap(), 0);
     }
 
     #[test]
