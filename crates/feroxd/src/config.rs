@@ -196,6 +196,12 @@ pub struct Config {
     pub notify_format: String,
     /// Answer WS-Discovery: the machine in the "Network" of Windows Explorer.
     pub wsd: bool,
+    /// Where FTP listens, while a share is served by it.
+    pub ftp_bind: String,
+    /// The ports the transfers of FTP use: `FIRST-LAST`.
+    pub ftp_passive_ports: String,
+    /// Let FTP clients in without encryption too (passwords and files go in clear).
+    pub ftp_plain: bool,
 }
 
 impl Default for Config {
@@ -234,6 +240,9 @@ impl Default for Config {
             notify_url: String::new(),
             notify_format: "ntfy".to_owned(),
             wsd: true,
+            ftp_bind: "0.0.0.0:21".to_owned(),
+            ftp_passive_ports: "30000-30099".to_owned(),
+            ftp_plain: false,
         }
     }
 }
@@ -350,6 +359,40 @@ impl Config {
         })
     }
 
+    /// The address of FTP.
+    ///
+    /// # Errors
+    /// If `ftp_bind` is not an address and a port.
+    pub fn ftp_addr(&self) -> Result<SocketAddr, ConfigError> {
+        self.ftp_bind
+            .parse()
+            .ok()
+            .filter(|a: &SocketAddr| a.port() != 0)
+            .ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "ftp_bind = {:?} is not an address:port such as \"0.0.0.0:21\"",
+                    self.ftp_bind
+                ))
+            })
+    }
+
+    /// The first and the last port of the transfers of FTP.
+    ///
+    /// # Errors
+    /// If `ftp_passive_ports` is not two ports from 1024 up, the first not above the last.
+    pub fn ftp_ports(&self) -> Result<(u16, u16), ConfigError> {
+        self.ftp_passive_ports
+            .split_once('-')
+            .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+            .filter(|(first, last): &(u16, u16)| *first >= 1024 && first <= last)
+            .ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "ftp_passive_ports = {:?} is not a range of ports from 1024 up such as \"30000-30099\"",
+                    self.ftp_passive_ports
+                ))
+            })
+    }
+
     /// The reverse proxies trusted to tell the address of the client.
     #[must_use]
     pub fn proxies(&self) -> Vec<std::net::IpAddr> {
@@ -424,6 +467,8 @@ impl Config {
             crate::certs::check_name(name).map_err(|e| invalid(&format!("certificate: {e}")))?;
         }
         self.https_addr()?;
+        self.ftp_addr()?;
+        self.ftp_ports()?;
         if self.wants_https() && self.https_addr().ok() == self.bind_addr().ok() {
             return Err(invalid("https_bind and bind must be different addresses"));
         }
@@ -546,6 +591,12 @@ pub struct Settings {
     pub notify_format: String,
     /// WS-Discovery is answered.
     pub wsd: bool,
+    /// Where FTP listens.
+    pub ftp_bind: String,
+    /// The ports of its transfers.
+    pub ftp_passive_ports: String,
+    /// FTP without encryption is let in.
+    pub ftp_plain: bool,
     /// Certificate for HTTPS, if one is set.
     pub cert: Option<String>,
     /// Key of the certificate.
@@ -588,6 +639,9 @@ impl Config {
             notify_url: self.notify_url.clone(),
             notify_format: self.notify_format.clone(),
             wsd: self.wsd,
+            ftp_bind: self.ftp_bind.clone(),
+            ftp_passive_ports: self.ftp_passive_ports.clone(),
+            ftp_plain: self.ftp_plain,
             cert: self.cert.as_ref().map(|p| p.display().to_string()),
             cert_key: self.cert_key.as_ref().map(|p| p.display().to_string()),
             certificate: self.certificate.clone(),
@@ -679,6 +733,13 @@ password = \"{password}\"
 # mdns = true
 # wsd = true
 
+# FTP, for the shares that use it (services = [\"ftp\"]): encrypted with the certificate of HTTPS. The transfers use
+# the ports of ftp_passive_ports. ftp_plain = true also lets in clients that do not encrypt: passwords and files then
+# go in clear on the network.
+# ftp_bind = \"0.0.0.0:21\"
+# ftp_passive_ports = \"30000-30099\"
+# ftp_plain = false
+
 # Keys and generated passwords come from the random generator of the system. With this, the latest values of public
 # random beacons (drand, NIST) are mixed in: they only add to it, and need `curl` and internet.
 # random_beacons = true
@@ -750,6 +811,9 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("notify_url", false),
     ("notify_format", false),
     ("wsd", true),
+    ("ftp_bind", true),
+    ("ftp_passive_ports", true),
+    ("ftp_plain", true),
     // the certificate is replaced at once while HTTPS runs; starting or stopping HTTPS needs a restart
     ("certificate", true),
     ("https_bind", false),
@@ -1089,6 +1153,28 @@ password = \"much too long\"
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_settings_of_ftp_are_encrypted_by_default_and_checked() {
+        let c = Config::from_toml("").unwrap();
+        assert!(!c.ftp_plain);
+        assert_eq!(c.ftp_addr().unwrap().port(), 21);
+        assert_eq!(c.ftp_ports().unwrap(), (30000, 30099));
+        let c = Config::from_toml("ftp_passive_ports = \"40000 - 40000\"\n").unwrap();
+        assert_eq!(c.ftp_ports().unwrap(), (40000, 40000));
+        for bad in [
+            "ftp_bind = \"21\"",
+            "ftp_bind = \"0.0.0.0:0\"",
+            "ftp_passive_ports = \"\"",
+            "ftp_passive_ports = \"30000\"",
+            "ftp_passive_ports = \"80-90\"",
+            "ftp_passive_ports = \"30010-30000\"",
+            "ftp_passive_ports = \"30000-70000\"",
+            "ftp_plain = \"yes\"",
+        ] {
+            assert!(Config::from_toml(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
