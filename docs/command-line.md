@@ -36,6 +36,7 @@ feroxd [--config FILE] [--json] COMMAND
 | `samba enable` | Prepares Samba once: `smb.conf` includes the file of the shares Feroxd manages. |
 | `samba set --signing` / `--no-signing` | Every exchange of Samba signed, or only when the client wants it (SMB 3 is always asked). |
 | `sftp status`, `sftp set`, `sftp keys NAME` | SFTP, see [sftp.md](sftp.md). |
+| `rsync status`, `rsync set`, `rsync key NAME` | The rsync daemon: who may connect, and the keys of the accounts, see [rsync.md](rsync.md). |
 | `cert list`, `cert authority`, `cert create`, `cert import`, `cert renew`, `cert remove`, `cert use` | Certificates and HTTPS, see [certificates.md](certificates.md). |
 | `share list` | The shares of `shares.toml`, and the ones written in `smb.conf` by hand. |
 | `share add NAME PATH` | Shares a folder. |
