@@ -138,6 +138,8 @@ impl AppState {
                     ));
                 }
                 self.reload_credentials(&config, &mut said);
+                // an account may have changed from the command line
+                crate::webdav::remembered().forget_all();
                 self.sessions
                     .configure(config.session, config.session_hours);
             }
@@ -726,11 +728,18 @@ pub(crate) async fn service_login(
     password: &str,
 ) -> ServiceLogin {
     let remembered = crate::webdav::remembered();
-    if remembered.knows(name, password) {
+    // remembered with what the login rests on: a password that opens nothing any more (it changed, a one-time code was
+    // set up) is not one of those found right
+    let stamp: String = login_stamp(state, name)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let seen = format!("{stamp}{password}");
+    if remembered.knows(name, &seen) {
         return ServiceLogin::Right { fresh: false };
     }
     if crate::appkeys::AppKeys::in_dir(&state.state_dir).accepts(name, password) {
-        remembered.keep(name, password);
+        remembered.keep(name, &seen);
         return ServiceLogin::Right { fresh: true };
     }
     if state.limiter.check(ip).is_err() {
@@ -752,7 +761,7 @@ pub(crate) async fn service_login(
         return ServiceLogin::Wrong;
     }
     state.limiter.refund(ip);
-    remembered.keep(name, password);
+    remembered.keep(name, &seen);
     ServiceLogin::Right { fresh: true }
 }
 
@@ -775,6 +784,19 @@ fn service_hash(state: &AppState, name: &str) -> Option<String> {
             .map(|r| r.hashed_password)
             .filter(|h| !h.is_empty())
     }
+}
+
+/// What the logins of an account to the services of the shares rest on now: its password and its keys. It changes when
+/// one of them does, or when the account goes; a session that lasts (FTP) compares it and ends then.
+pub(crate) fn login_stamp(state: &AppState, name: &str) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(service_hash(state, name).unwrap_or_default());
+    for key in crate::appkeys::AppKeys::in_dir(&state.state_dir).list(name) {
+        h.update([0]);
+        h.update(key.id);
+    }
+    h.finalize().into()
 }
 
 /// Refuses what changes something when a browser says it comes from another site: a page elsewhere, or a page of a
@@ -3171,6 +3193,22 @@ struct SambaOverview {
     quota_used: std::collections::BTreeMap<String, u64>,
     /// The ports of WebDAV shares speak HTTPS (a certificate is served), whatever way the interface was opened.
     webdav_tls: bool,
+    /// Where FTP is served, and why it is not when something is missing.
+    ftp: FtpView,
+}
+
+#[derive(Serialize)]
+struct FtpView {
+    port: u16,
+    problem: Option<&'static str>,
+}
+
+fn ftp_view(state: &AppState) -> FtpView {
+    let config = crate::config::Config::load(&state.config_path).unwrap_or_default();
+    FtpView {
+        port: config.ftp_addr().map_or(21, |a| a.port()),
+        problem: crate::ftp::problem(&config, crate::tls::slot().is_set()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3271,6 +3309,7 @@ async fn samba_overview(
             file: state.shares.path().display().to_string(),
             prepared,
             webdav_tls: crate::tls::slot().is_set(),
+            ftp: ftp_view(&state),
         }))
     })
     .await
@@ -3385,13 +3424,19 @@ fn change_shares(
     let samba = samba_of(state);
     let check = folder_check(state);
     let manager = crate::shares::Manager::new(&state.shares, &samba, &check);
-    let outcome = manager.change(confirmed, change).map_err(|e| {
+    let mut outcome = manager.change(confirmed, change).map_err(|e| {
         state
             .journal
             .warn("shares", &format!("{what}: not done: {e}"));
         samba_error(e)
     })?;
     state.journal.info("shares", what);
+    let by_ftp = |list: Vec<crate::shares::ShareDef>| list.iter().any(|s| s.served_by("ftp"));
+    if state.shares.all().is_ok_and(by_ftp) {
+        outcome
+            .warnings
+            .extend(ftp_view(state).problem.map(str::to_owned));
+    }
     for w in &outcome.warnings {
         state.journal.warn("shares", w);
     }
@@ -4141,7 +4186,7 @@ mod signin;
 mod terminal;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 // -------------------------------------------------------------------------------------------------- certificates
 

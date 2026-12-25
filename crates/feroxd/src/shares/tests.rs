@@ -71,8 +71,8 @@ fn what_is_wrong_in_the_file_is_said() {
         ("[share.Photos]\n", "path"),
         ("[share.Photos]\npath = \"srv\"\n", "absolute"),
         (
-            "[share.Photos]\npath = \"/srv\"\nservices = [\"ftp\"]\n",
-            "ftp",
+            "[share.Photos]\npath = \"/srv\"\nservices = [\"gopher\"]\n",
+            "gopher",
         ),
         (
             "[share.Photos]\npath = \"/srv\"\n[share.Photos.access]\nanna = \"x\"\n",

@@ -320,6 +320,8 @@ pub fn run(config_path: &Path) -> ExitCode {
                 https: web.then(|| https.map(|a| a.port())).flatten(),
             },
         ));
+        // FTP, while a share uses it: with or without the web interface
+        tokio::spawn(crate::ftp::run(state.clone(), config_path.to_owned()));
         if !web {
             journal.info(
                 "web",

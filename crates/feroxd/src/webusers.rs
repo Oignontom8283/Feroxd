@@ -40,7 +40,7 @@ pub struct Record {
     pub totp_recovery: Vec<String>,
     /// The last step (30 seconds since 1970) of a code accepted: a code is never accepted twice.
     pub totp_last: u64,
-    /// The account may not use the web interface (Samba, SFTP and WebDAV are not concerned). Not a permission.
+    /// The account may not use the web interface (Samba, SFTP, WebDAV and FTP are not concerned). Not a permission.
     pub web_disabled: bool,
 }
 

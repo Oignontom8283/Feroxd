@@ -178,6 +178,12 @@ pub struct Guarded {
 }
 
 impl Guarded {
+    /// The connection itself, to ask or set what the system knows of it.
+    #[must_use]
+    pub fn tcp(&self) -> &TcpStream {
+        &self.stream
+    }
+
     fn new(
         stream: TcpStream,
         place: OwnedSemaphorePermit,

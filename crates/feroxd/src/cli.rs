@@ -173,7 +173,7 @@ pub enum UserAction {
         /// `required` (the one-time code is required of this account), `exempt` (not, though it is asked of everybody) or `none`
         #[arg(long, value_name = "RULE")]
         totp: Option<String>,
-        /// `allowed` (the default) or `denied`: whether the account may use the web interface (Samba, SFTP and WebDAV are not concerned)
+        /// `allowed` (the default) or `denied`: whether the account may use the web interface (Samba, SFTP, WebDAV and FTP are not concerned)
         #[arg(long, value_name = "WEB")]
         web: Option<String>,
     },
@@ -182,12 +182,12 @@ pub enum UserAction {
         /// The user, or `admin`
         name: String,
     },
-    /// List the WebDAV keys of an account
+    /// List the WebDAV and FTP keys of an account
     KeyList {
         /// The user, or `admin`
         name: String,
     },
-    /// Make a WebDAV key for an account: a long secret for a program that cannot ask for a one-time code. It is shown
+    /// Make a WebDAV and FTP key for an account: a long secret for a program that cannot ask for a one-time code. It is shown
     /// once
     KeyAdd {
         /// The user, or `admin`
@@ -195,7 +195,7 @@ pub enum UserAction {
         /// What it is for ("office computer")
         label: String,
     },
-    /// Take back a WebDAV key
+    /// Take back a WebDAV and FTP key
     KeyRemove {
         /// The user, or `admin`
         name: String,
@@ -1826,8 +1826,19 @@ fn change_shares(
     let journal = serve::open_journal(&config);
     let manager = crate::shares::Manager::new(&file, &samba, &check);
     match manager.change(confirm, change) {
-        Ok(outcome) => {
+        Ok(mut outcome) => {
             journal.info("shares", done);
+            let by_ftp = |list: Vec<crate::shares::ShareDef>| {
+                list.iter().any(|s| s.served_by("ftp"))
+            };
+            if file.all().is_ok_and(by_ftp) {
+                let certificate = config
+                    .cert_files(&cli.config)
+                    .is_some_and(|(c, k)| crate::tls::load_into_slot(&c, &k).is_ok());
+                outcome
+                    .warnings
+                    .extend(crate::ftp::problem(&config, certificate).map(str::to_owned));
+            }
             let warning = (!outcome.warnings.is_empty()).then(|| outcome.warnings.join(" "));
             tell_service(cli, &config);
             print_applied(cli, done, warning.as_ref(), serde_json::json!({}));
@@ -3066,7 +3077,7 @@ fn user_key(cli: &Cli, name: &str, what: &KeyDo) -> ExitCode {
                     print_json(&serde_json::json!({"id": key.id, "label": key.label, "secret": secret}));
                 } else {
                     println!("{secret}");
-                    eprintln!("Shown this once: use it as the password of {name} in the WebDAV client.");
+                    eprintln!("Shown this once: use it as the password of {name} in the WebDAV or FTP client.");
                 }
                 ExitCode::SUCCESS
             }
@@ -3503,6 +3514,9 @@ fn config_show(cli: &Cli) -> ExitCode {
             "log_retention_days": config.log_retention_days,
             "log_max_megabytes": config.log_max_megabytes,
             "state_dir": config.state_dir.display().to_string(),
+            "ftp_bind": config.ftp_bind,
+            "ftp_passive_ports": config.ftp_passive_ports,
+            "ftp_plain": config.ftp_plain,
             "updates": {
                 "enabled": config.updates.enabled,
                 "interval_days": config.updates.interval_days,
@@ -3541,6 +3555,9 @@ fn config_show(cli: &Cli) -> ExitCode {
         println!("log_retention_days = {}", config.log_retention_days);
         println!("log_max_megabytes = {}", config.log_max_megabytes);
         println!("state_dir = {}", config.state_dir.display());
+        println!("ftp_bind = {}", config.ftp_bind);
+        println!("ftp_passive_ports = {}", config.ftp_passive_ports);
+        println!("ftp_plain = {}", config.ftp_plain);
         println!(
             "
 [updates]"
