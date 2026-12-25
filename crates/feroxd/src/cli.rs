@@ -137,6 +137,11 @@ pub enum Command {
         #[command(subcommand)]
         action: BackupAction,
     },
+    /// The messages about what happens on the machine (web address, e-mail)
+    Notify {
+        #[command(subcommand)]
+        action: NotifyAction,
+    },
     /// The automatic updates of the packages
     Update {
         #[command(subcommand)]
@@ -508,6 +513,13 @@ pub enum BackupAction {
     Run { name: String },
     /// The snapshots of a backup, oldest first
     Snapshots { name: String },
+}
+
+/// What to do with the notifications.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum NotifyAction {
+    /// Send a test message everywhere the configuration says
+    Test,
 }
 
 /// What to do with the automatic updates.
@@ -1076,6 +1088,7 @@ pub fn main() -> ExitCode {
         },
         Command::Backup { action } => backup_command(&cli, action),
         Command::Link { action } => link_command(&cli, action),
+        Command::Notify { action: NotifyAction::Test } => notify_test(&cli),
         Command::Update { action } => match action {
             UpdateAction::Status => update_status(&cli),
             UpdateAction::Run => update_run(&cli),
@@ -2871,8 +2884,9 @@ fn backup_command(cli: &Cli, action: &BackupAction) -> ExitCode {
             };
             let registry = feroxd_core::tasks::TaskRegistry::new(journal);
             let run = crate::backup::run_recorded(&store, &job, registry.start(&format!("Backup {name}")), feroxd_core::time::now());
-            if !run.ok && !config.notify_url.is_empty() {
-                let _ = crate::notify::send(&RealRunner::new(), &config.notify_url, &config.notify_format, &format!("Backup {name} failed"), &run.summary);
+            let (event, title, text) = crate::backup::news(&job, &run);
+            for problem in crate::notify::tell(&RealRunner::new(), &config.notify(), event, &title, text) {
+                eprintln!("feroxd: warning: {problem}");
             }
             if cli.json {
                 print_json(&run);
@@ -2895,6 +2909,20 @@ fn backup_command(cli: &Cli, action: &BackupAction) -> ExitCode {
             }
             Err(e) => report_error(cli, &e),
         },
+    }
+}
+
+fn notify_test(cli: &Cli) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    match crate::notify::test(&RealRunner::new(), &config.notify()) {
+        Ok(()) => {
+            print_applied(cli, "test message sent", None, serde_json::json!({}));
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
     }
 }
 
@@ -2922,6 +2950,11 @@ fn update_run(cli: &Cli) -> ExitCode {
         Ok(run) => run,
         Err(message) => return report_error(cli, &message),
     };
+    if !run.ok {
+        for problem in crate::notify::tell(&runner, &config.notify(), crate::notify::Event::UpdateFailed, "Package update failed", &run.summary) {
+            eprintln!("feroxd: warning: {problem}");
+        }
+    }
     if cli.json {
         print_json(&run);
     } else {
@@ -3503,6 +3536,14 @@ fn config_show(cli: &Cli) -> ExitCode {
             "log_retention_days": config.log_retention_days,
             "log_max_megabytes": config.log_max_megabytes,
             "state_dir": config.state_dir.display().to_string(),
+            "notify_url": config.notify_url,
+            "notify_format": config.notify_format,
+            "notify_events": config.notify_events,
+            "notify_mail_server": config.notify_mail_server,
+            "notify_mail_from": config.notify_mail_from,
+            "notify_mail_to": config.notify_mail_to,
+            "notify_mail_username": config.notify_mail_username,
+            "notify_mail_password_set": config.notify_mail_password.is_some(),
             "updates": {
                 "enabled": config.updates.enabled,
                 "interval_days": config.updates.interval_days,
@@ -3541,6 +3582,17 @@ fn config_show(cli: &Cli) -> ExitCode {
         println!("log_retention_days = {}", config.log_retention_days);
         println!("log_max_megabytes = {}", config.log_max_megabytes);
         println!("state_dir = {}", config.state_dir.display());
+        println!("notify_url = {}", config.notify_url);
+        println!("notify_format = {}", config.notify_format);
+        println!("notify_events = {}", config.notify_events.join(" "));
+        println!("notify_mail_server = {}", config.notify_mail_server);
+        println!("notify_mail_from = {}", config.notify_mail_from);
+        println!("notify_mail_to = {}", config.notify_mail_to.join(" "));
+        println!("notify_mail_username = {}", config.notify_mail_username);
+        println!(
+            "notify_mail_password = {}",
+            if config.notify_mail_password.is_some() { "set" } else { "not set" }
+        );
         println!(
             "
 [updates]"

@@ -2458,7 +2458,7 @@ async fn whoever_manages_the_accounts_cannot_reach_an_account_that_can_do_more()
 #[tokio::test(flavor = "current_thread")]
 async fn the_settings_that_run_commands_as_root_are_not_changed_from_the_interface() {
     let (app, _dir, admin, _anna) = app_with_anna().await;
-    for key in ["updates.command", "state_dir", "log_dir"] {
+    for key in ["updates.command", "state_dir", "log_dir", "notify_mail_password"] {
         let body = serde_json::json!({ key: if key == "updates.command" { serde_json::json!(["/bin/sh"]) } else { serde_json::json!("/tmp/x") } });
         let (status, _, answer) = send(
             &app,
@@ -4337,4 +4337,38 @@ async fn a_link_that_shows_the_explorer_reaches_its_folder_and_nothing_else() {
     let off = request("PUT", &format!("/api/share-links/{}", both["token"].as_str().unwrap()), Some(&admin), Some(serde_json::json!({ "enabled": false })));
     send(&app, off).await;
     assert_ne!(send(&app, get(&format!("/api/files/{name}"), Some(&visitor))).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn notifications_are_tested_and_the_server_of_the_password_is_not_changed_from_the_interface() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    std::fs::write(&file, "auth = \"none\"\n").unwrap();
+    let runner = Arc::new(feroxd_sys::exec::fake::FakeRunner::new().on("curl", 0, "", ""));
+    let mut state = state_with(reference_nas(), password());
+    {
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.runner = runner.clone();
+        inner.config_path = file.clone();
+        inner.state_dir = dir.path().join("state");
+    }
+    let app = router(state.clone());
+    let admin = logged_in(&app).await;
+    let test = || post_json("/api/notify/test", &admin, serde_json::json!({}));
+    assert_eq!(send(&app, test()).await.0, StatusCode::CONFLICT, "nothing is set");
+    let set = |url: &str| {
+        crate::notify::Settings { url: url.to_owned(), format: "ntfy".to_owned(), ..crate::notify::Settings::default() }
+    };
+    state.set_notify(set("https://ntfy.sh/t"));
+    assert_eq!(send(&app, test()).await.0, StatusCode::OK);
+    assert!(runner.calls().iter().any(|c| c.contains("https://ntfy.sh/t")));
+
+    std::fs::write(&file, "auth = \"none\"\nnotify_mail_server = \"smtps://good\"\nnotify_mail_password = \"secret\"\n").unwrap();
+    let admin = logged_in(&app).await;
+    let change = serde_json::json!({ "notify_mail_server": "smtps://elsewhere" });
+    let (status, _, _) = send(&app, request("PUT", "/api/settings", Some(&admin), Some(change))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, _, view) = send(&app, get("/api/settings", Some(&admin))).await;
+    assert_eq!(view["settings"]["notify_mail_password_set"], true);
+    assert!(!view.to_string().contains("secret"), "{view}");
 }

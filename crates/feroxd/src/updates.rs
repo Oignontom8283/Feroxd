@@ -224,36 +224,52 @@ impl<'a> Updater<'a> {
         Ok(out)
     }
 
-    /// Runs an update now (the one apt does, or the command of the administrator) and records how it went. Only
-    /// one runs at a time: a second request while one is running is refused.
+    /// Runs an update now, records how it went and ends the task (see [`Updater::perform`]).
     ///
     /// # Errors
     /// If one is already running. A failed update is not an error here: it is recorded and reported in the task.
     pub fn run(&self, cfg: &UpdatesConfig, task: TaskHandle, now: i64) -> Result<LastRun, String> {
+        match self.perform(cfg, &task, now) {
+            Ok(run) => {
+                if run.ok {
+                    task.succeed();
+                } else {
+                    task.fail(&run.summary);
+                }
+                Ok(run)
+            }
+            Err(busy) => {
+                task.stop(&busy);
+                Err(busy)
+            }
+        }
+    }
+
+    /// Runs an update now (the one apt does, or the command of the administrator) and records how it went. Only
+    /// one runs at a time: a second request while one is running is refused.
+    ///
+    /// # Errors
+    /// If one is already running. A failed update is not an error here: it is recorded.
+    pub fn perform(&self, cfg: &UpdatesConfig, task: &TaskHandle, now: i64) -> Result<LastRun, String> {
         let Ok(_lock) = RUNNING.try_lock() else {
-            task.stop("an update is already running");
             return Err("an update is already running".to_owned());
         };
         let custom = !cfg.command.is_empty();
         let result = if custom {
-            self.run_command(&task, &cfg.command)
+            self.run_command(task, &cfg.command)
         } else {
-            self.run_apt(&task)
+            self.run_apt(task)
         };
         let run = LastRun {
             time: now,
             ok: result.is_ok(),
             method: if custom { "command" } else { "apt" }.to_owned(),
-            summary: match &result {
-                Ok(summary) | Err(summary) => summary.clone(),
+            summary: match result {
+                Ok(summary) | Err(summary) => summary,
             },
         };
         if let Err(e) = self.record(&run) {
             task.log(&format!("the result could not be written: {e}"));
-        }
-        match result {
-            Ok(_) => task.succeed(),
-            Err(message) => task.fail(&message),
         }
         Ok(run)
     }
@@ -339,6 +355,16 @@ impl<'a> Updater<'a> {
         } else {
             Err(format!("apt-get install failed: {}", upgrade.explanation()))
         }
+    }
+}
+
+/// Runs an update in the service and tells its failure.
+pub fn run_and_tell(state: &crate::api::AppState, task: TaskHandle) {
+    let updater = Updater::new(state.runner.as_ref(), &state.state_dir);
+    if let Ok(run) = updater.run(&state.updates, task, now())
+        && !run.ok
+    {
+        crate::notify::event(state, crate::notify::Event::UpdateFailed, "Package update failed", &run.summary);
     }
 }
 

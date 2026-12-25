@@ -66,8 +66,8 @@ pub struct AppState {
     pub metrics: crate::metrics::Metrics,
     /// The automatic updates: what the configuration says, and where the record is kept.
     pub updates: crate::config::UpdatesConfig,
-    /// Where messages about problems are sent (`notify_url`, `notify_format`).
-    pub notify: (String, String),
+    /// Where messages are sent, and which (it can change on reload).
+    notify: RwLock<crate::notify::Settings>,
     pub state_dir: PathBuf,
     /// The list of file systems to mount, and the folder where the volumes of Feroxd are mounted.
     pub fstab: PathBuf,
@@ -129,6 +129,7 @@ impl AppState {
         match crate::config::Config::load(&self.config_path) {
             Ok(config) => {
                 crate::limits::set_proxies(config.proxies());
+                self.set_notify(config.notify());
                 // a certificate changed or renewed: served from the next connection (starting HTTPS needs a restart)
                 if let Some((cert, key)) = config.cert_files(&self.config_path)
                     && let Err(e) = crate::tls::load_into_slot(&cert, &key)
@@ -203,6 +204,23 @@ impl AppState {
             .policy
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = policy;
+    }
+
+    /// Where messages are sent, and which.
+    #[must_use]
+    pub fn notify(&self) -> crate::notify::Settings {
+        self.notify
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Sets where messages are sent, and which.
+    pub fn set_notify(&self, settings: crate::notify::Settings) {
+        *self
+            .notify
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = settings;
     }
 
     /// Can the account `admin` of the configuration file log in?
@@ -322,7 +340,7 @@ impl AppState {
             shares: crate::shares::ShareFile::new(crate::shares::ShareFile::beside(&config_path)),
             metrics: crate::metrics::Metrics::new(),
             updates: crate::config::UpdatesConfig::default(),
-            notify: (String::new(), "ntfy".to_owned()),
+            notify: RwLock::new(crate::notify::Settings::default()),
             state_dir: PathBuf::from("/var/lib/feroxd"),
             fstab: PathBuf::from(crate::storage::FSTAB),
             volumes_dir: PathBuf::from(crate::storage::VOLUMES_DIR),
@@ -474,6 +492,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/devices/{name}/unmount", post(device_unmount))
         .route("/api/updates", get(updates_status))
         .route("/api/updates/run", post(updates_run))
+        .route("/api/notify/test", post(notify_test))
         .route("/api/power", get(power_abilities).post(power_do))
         .route("/api/restart", post(restart_service))
         .route("/api/services", get(services_list))
@@ -1190,6 +1209,19 @@ async fn login(
     state
         .journal
         .info("login", &format!("{username} logged in"));
+    if state.notify().wants(crate::notify::Event::LoginNewAddress) {
+        let (state, user) = (state.clone(), username.clone());
+        std::thread::spawn(move || {
+            if crate::notify::is_new_login_address(&state.state_dir, &user, ip) {
+                crate::notify::event(
+                    &state,
+                    crate::notify::Event::LoginNewAddress,
+                    &format!("New login of {user}"),
+                    &format!("{user} logged in to the interface from an address never seen before: {ip}"),
+                );
+            }
+        });
+    }
     let cookie = session_cookie(&state.sessions, &token, secure);
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
@@ -1859,9 +1891,22 @@ async fn updates_run(State(state): State<Shared>, who: Authed) -> Result<Json<Ch
         let user = who.user.clone();
         std::thread::spawn(move || {
             let task = shared.tasks.start_for("Package update", &user);
-            let updater = crate::updates::Updater::new(shared.runner.as_ref(), &shared.state_dir);
-            let _ = updater.run(&shared.updates, task, crate::updates::now());
+            crate::updates::run_and_tell(&shared, task);
         });
+        Ok(Json(Changed {
+            ok: true,
+            warning: None,
+        }))
+    })
+    .await
+}
+
+/// Sends a message everywhere the settings say, to check them.
+async fn notify_test(State(state): State<Shared>, who: Authed) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "settings.manage")?;
+    blocking(move || {
+        crate::notify::test(state.runner.as_ref(), &state.notify())
+            .map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
         Ok(Json(Changed {
             ok: true,
             warning: None,
@@ -2182,6 +2227,16 @@ async fn settings_change(
         ));
     }
     blocking(move || {
+        // whoever chooses the server receives the password: once one is in the file, the server is changed there too
+        if body.contains_key("notify_mail_server")
+            && crate::config::Config::load(&state.config_path)
+                .is_ok_and(|c| c.notify_mail_password.is_some())
+        {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "notify_mail_server is changed in the configuration file while notify_mail_password is set",
+            ));
+        }
         crate::config::store_settings(&state.config_path, &body)
             .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
         let keys: Vec<&str> = body.keys().map(String::as_str).collect();

@@ -139,6 +139,7 @@ export const api = {
   restartFeroxd: () => request("POST", "/api/restart"),
   diskSmart: (name) => request("GET", `/api/disks/${encodeURIComponent(name)}/smart`),
   diskSmartTest: (name, kind) => request("POST", `/api/disks/${encodeURIComponent(name)}/smart/test`, { kind }),
+  testNotify: () => request("POST", "/api/notify/test"),
   backups: () => request("GET", "/api/backups"),
   saveBackup: (job) => request("POST", "/api/backups", job),
   removeBackup: (name) => request("DELETE", `/api/backups/${encodeURIComponent(name)}`),

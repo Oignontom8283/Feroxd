@@ -53,11 +53,44 @@ does not start on a file it only half understands.
 | `transfer_block_mib` | `25` | Size in MiB of the blocks the web interface sends and receives files in, from 1 to 64. A proxy that limits a request (Cloudflare: 100 MB) needs blocks under its limit. A change applies to the next transfer. See [files.md](files.md). |
 | `verify_uploads` | `true` | A file sent through the web interface is read again from the disk and checked before it takes its name. `false` is quicker on a small machine; each block is still checked as it arrives. A change applies to the next transfer. |
 | `mdns` | `true` | Answer multicast DNS: the NAS is reached as `NAME.local`, and its shares appear in the Finder and in the file managers of Linux. See [discovery.md](discovery.md). |
-| `notify_url` | empty | Where messages about problems (a backup that failed) are sent: an [ntfy](https://ntfy.sh) topic or a web hook, `http://` or `https://`. Needs `curl`. A change applies at the next start. |
+| `notify_url` | empty | Where [messages](#notifications) are sent: an [ntfy](https://ntfy.sh) topic or a web hook, `http://` or `https://`. Needs `curl`. |
 | `notify_format` | `ntfy` | `ntfy`: the text is the body and the title a header. `json`: `{"title", "text", "message"}`. |
+| `notify_mail_server` | empty | The server that sends the messages by e-mail: `smtps://HOST[:PORT]` (TLS) or `smtp://HOST[:PORT]` (turns to TLS). Needs `curl`. |
+| `notify_mail_from` | empty | The address the e-mails are from. |
+| `notify_mail_to` | `[]` | The addresses they go to. |
+| `notify_mail_username` | empty | The login of the server, if it asks for one. |
+| `notify_mail_password` | none | Its password. It is only read from this file: the interface neither shows nor changes it. |
+| `notify_events` | `["backup-failed", "smart-warning", "task-failed", "update-failed"]` | Which events are sent, see [Notifications](#notifications). |
 | `random_beacons` | `true` | Mix the latest values of public random beacons (drand, NIST) into the random numbers of WebDAV keys and generated passwords, on top of the random generator of the system. They only add to it, and need `curl` and internet. A change applies at the next start. |
 | `wsd` | `true` | Answer WS-Discovery: the NAS appears in the **Network** of Windows Explorer. See [discovery.md](discovery.md). |
 | `state_dir` | `"/var/lib/feroxd"` | Where Feroxd keeps what it must remember (the record of the last update). |
+
+### Notifications
+
+Messages go to `notify_url`, to the e-mail addresses, or both. `notify_events` says which ones:
+
+| Event | When |
+|---|---|
+| `backup-failed` | A [backup](backups.md) failed. |
+| `backup-ok` | A backup ended well. |
+| `smart-warning` | A disk reports a problem it did not report before. |
+| `task-failed` | A scheduled task failed. |
+| `update-failed` | An [update of the packages](updates.md) failed. |
+| `login-new-address` | An account logged in to the interface from an address it never used (its first one is not told). While this event is on, the addresses of the logins are kept in `state_dir`. |
+
+```toml
+notify_mail_server = "smtps://mail.example.org:465"
+notify_mail_from = "nas@example.org"
+notify_mail_to = ["me@example.org"]
+notify_mail_username = "nas@example.org"
+notify_mail_password = "..."
+```
+
+With a login, nothing is sent unless the connection is encrypted. Once `notify_mail_password` is set,
+`notify_mail_server` is only changed in this file.
+
+**Settings**, **Send a test message** or `feroxd notify test` sends a message to check them. A change in the interface
+applies at once; after a change in the file, run `feroxd reload`.
 
 ### Updates
 

@@ -419,26 +419,43 @@ fn run_in(root: &Path, job: &Job, task: &TaskHandle, now: i64) -> Result<String,
     Ok(summary)
 }
 
-/// Runs a job and records how it went.
+/// Runs a job, records how it went and ends the task.
 pub fn run_recorded(store: &Store, job: &Job, task: TaskHandle, now: i64) -> Run {
-    let result = run(job, &task, now);
+    let run = perform(store, job, &task, now);
+    if run.ok {
+        task.succeed();
+    } else {
+        task.fail(&run.summary);
+    }
+    run
+}
+
+/// Runs a job and records how it went.
+pub fn perform(store: &Store, job: &Job, task: &TaskHandle, now: i64) -> Run {
+    let result = run(job, task, now);
     let run = Run {
         time: now,
         ok: result.is_ok(),
-        summary: match &result {
-            Ok(s) | Err(s) => s.clone(),
+        summary: match result {
+            Ok(s) | Err(s) => s,
         },
     };
     if let Err(e) = store.record(&job.name, &run) {
         task.log(&format!("the result could not be written: {e}"));
     }
-    match result {
-        Ok(_) => task.succeed(),
-        Err(e) => task.fail(&e),
-    }
     run
 }
 
+/// What is told of a run: the event, its title and its text.
+#[must_use]
+pub fn news<'a>(job: &Job, run: &'a Run) -> (crate::notify::Event, String, &'a str) {
+    use crate::notify::Event;
+    if run.ok {
+        (Event::BackupOk, format!("Backup {} done", job.name), &run.summary)
+    } else {
+        (Event::BackupFailed, format!("Backup {} failed", job.name), &run.summary)
+    }
+}
 
 static RUNNING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -448,19 +465,35 @@ pub fn is_running(name: &str) -> bool {
     RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|n| n == name)
 }
 
+/// A job that is running, until this is dropped.
+pub struct Claim(String);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|n| *n != self.0);
+    }
+}
+
+/// Marks a job as running.
+///
+/// # Errors
+/// If it already is.
+pub fn claim(name: &str) -> Result<Claim, String> {
+    let mut running = RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if running.iter().any(|n| n == name) {
+        return Err(format!("{name} is already running"));
+    }
+    running.push(name.to_owned());
+    Ok(Claim(name.to_owned()))
+}
+
 /// Starts a job in a thread of its own: the interface never waits for it. A job that is already running is not
-/// started twice. A failure is sent to the notification address.
+/// started twice. How it went is told, if the settings ask for it.
 ///
 /// # Errors
 /// If that job is already running.
 pub fn launch(state: &crate::api::Shared, job: Job, owner: Option<&str>) -> Result<(), String> {
-    {
-        let mut running = RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if running.contains(&job.name) {
-            return Err(format!("{} is already running", job.name));
-        }
-        running.push(job.name.clone());
-    }
+    let claim = claim(&job.name)?;
     let title = format!("Backup {}", job.name);
     let task = match owner {
         Some(user) => state.tasks.start_for(&title, user),
@@ -470,19 +503,14 @@ pub fn launch(state: &crate::api::Shared, job: Job, owner: Option<&str>) -> Resu
     std::thread::spawn(move || {
         let store = Store::in_dir(&shared.state_dir);
         let run = run_recorded(&store, &job, task, feroxd_core::time::now());
-        RUNNING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|n| *n != job.name);
+        drop(claim);
         if run.ok {
             shared.journal.info("backups", &format!("{}: {}", job.name, run.summary));
         } else {
             shared.journal.error("backups", &format!("{}: {}", job.name, run.summary));
-            let (url, format) = &shared.notify;
-            if let Err(e) = crate::notify::send(shared.runner.as_ref(), url, format, &format!("Backup {} failed", job.name), &run.summary) {
-                shared.journal.warn("backups", &e);
-            }
         }
+        let (event, title, text) = news(&job, &run);
+        crate::notify::event(&shared, event, &title, text);
     });
     Ok(())
 }
