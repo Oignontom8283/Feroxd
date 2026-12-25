@@ -309,7 +309,7 @@ fn module(share: &ShareDef, prepared: bool, settings: &RsyncSettings, secrets: &
         ("max connections", "8".to_owned()),
         ("lock file", "/run/rsyncd.feroxd.lock".to_owned()),
         ("timeout", "3600".to_owned()),
-        ("exclude", format!("/{}/ /rsyncd-munged/", crate::shares::RECYCLE_DIR)),
+        ("exclude", format!("/{}/ /{}/ /rsyncd-munged/", crate::shares::RECYCLE_DIR, crate::s3::WORK)),
         (
             "incoming chmod",
             if prepared { "Fug-s,Dg+s,ug+rwX" } else { "Fug-s" }.to_owned(),
@@ -499,7 +499,7 @@ mod tests {
             "auth users = bob:rw @family:rw anna:ro *:ro",
             "secrets file = /etc/feroxd/rsync.secrets",
             "hosts deny = *",
-            "exclude = /.recycle/ /rsyncd-munged/",
+            "exclude = /.recycle/ /.feroxd-s3/ /rsyncd-munged/",
         ] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }

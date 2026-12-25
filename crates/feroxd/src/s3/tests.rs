@@ -260,7 +260,7 @@ async fn a_wrong_content_leaves_nothing() {
     let r = anna.send("PUT", "/backups/f?surprise=1", &[], b"x").await;
     assert_eq!(r.status, 501);
     assert!(!share.join("f").exists());
-    assert_eq!(std::fs::read_dir(share.join(objects::WORK)).unwrap().count(), 0);
+    assert!(!share.join(objects::WORK).exists(), "nothing is left behind");
 
     // a file is not written over a folder, nor under a file
     assert_eq!(anna.send("PUT", "/backups/d/f", &[], b"1").await.status, 200);

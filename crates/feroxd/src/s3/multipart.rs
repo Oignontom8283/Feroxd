@@ -149,7 +149,9 @@ pub fn parts(share: &Share, id: &str) -> Result<Vec<(u32, Stat)>, S3Error> {
 /// # Errors
 /// If its files cannot be deleted.
 pub fn abort(share: &Share, id: &str) -> Result<(), S3Error> {
-    Ok(share.delete(&folder(id)?)?)
+    share.delete(&folder(id)?)?;
+    let _ = share.remove_empty_dir(WORK);
+    Ok(())
 }
 
 /// The parts a client asks to put together, from the document it sends: their numbers and ETags.
@@ -235,6 +237,7 @@ pub fn complete(
         put_in_place(share, &whole, &upload.key, owner, &upload.about, replace)
     })();
     let _ = share.delete(&mine);
+    let _ = share.remove_empty_dir(WORK);
     result
 }
 
@@ -287,7 +290,7 @@ mod tests {
         assert_eq!(stat.size, 4);
         assert_eq!(std::fs::read_to_string(dir.path().join("x/big")).unwrap(), "accc");
         assert!(find(&share, &id, "anna", "x/big").is_err());
-        assert_eq!(share.list(WORK).unwrap().len(), 0, "nothing is left behind");
+        assert!(share.list(WORK).is_err(), "nothing is left behind");
     }
 
     #[test]

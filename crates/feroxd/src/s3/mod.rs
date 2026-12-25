@@ -25,6 +25,7 @@ use axum::response::{IntoResponse, Response};
 use body::{Intake, Out};
 use bytes::Bytes;
 use feroxd_core::time::UtcTime;
+pub use objects::WORK;
 use objects::{About, Item, List, etag};
 use sigv4::{Caller, Refusal, uri_decode, uri_encode};
 use std::io::{Read, Seek, SeekFrom};
@@ -421,6 +422,8 @@ impl Drop for Work {
     fn drop(&mut self) {
         if let Ok(s) = Share::open(&self.root) {
             let _ = s.delete(&self.path);
+            // the other services show the share as it is: nothing of ours stays in it
+            let _ = s.remove_empty_dir(objects::WORK);
         }
     }
 }
