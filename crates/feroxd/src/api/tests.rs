@@ -4242,6 +4242,32 @@ async fn backups_are_saved_listed_and_removed_through_the_api() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn the_iscsi_targets_need_the_right_and_a_bad_one_is_refused() {
+    let (app, _state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    assert_eq!(send(&app, get("/api/iscsi", None)).await.0, StatusCode::UNAUTHORIZED);
+    let (status, _, seen) = send(&app, get("/api/iscsi", Some(&admin))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seen["targets"], serde_json::json!([]));
+    assert_eq!(seen["address"], "0.0.0.0:3260");
+    let body = |initiators: Value| {
+        serde_json::json!({ "name": "vm", "volume": "data", "size": 1_073_741_824_u64, "initiators": initiators })
+    };
+    // nobody in the list, and nothing that says it is meant
+    let (status, _, e) = send(&app, post_json("/api/iscsi", &admin, body(serde_json::json!([])))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{e}");
+    let (status, _, _) = send(&app, post_json("/api/iscsi", &admin, body(serde_json::json!(["pc"])))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (method, uri) in [("DELETE", "/api/iscsi/vm?delete_image=true"), ("POST", "/api/iscsi/vm/secret")] {
+        let (status, _, _) = send(&app, request(method, uri, Some(&admin), None)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+    }
+    let (status, _, _) =
+        send(&app, post_json("/api/iscsi/vm", &admin, serde_json::json!({ "enabled": false }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_link_gives_a_file_or_a_folder_to_whoever_has_the_address_within_its_limits() {
     let (app, state, dir) = accounts_app();
     let folder = dir.path().join("photos");

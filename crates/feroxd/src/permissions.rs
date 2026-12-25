@@ -145,6 +145,16 @@ pub const CATALOG: &[Permission] = &[
         includes: &["time.view"],
     },
     Permission {
+        id: "iscsi.view",
+        group: "iscsi",
+        includes: &[],
+    },
+    Permission {
+        id: "iscsi.manage",
+        group: "iscsi",
+        includes: &["iscsi.view"],
+    },
+    Permission {
         id: "settings.view",
         group: "settings",
         includes: &[],
