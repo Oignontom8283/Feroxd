@@ -55,5 +55,14 @@ mod zipdir;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // `feroxd disks | head`: the reader left, which is not a fault of the program
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let text = info.to_string();
+        if text.contains("Broken pipe") {
+            std::process::exit(0);
+        }
+        default(info);
+    }));
     cli::main()
 }
