@@ -673,49 +673,11 @@ async fn webdav(state: Shared, request: axum::extract::Request, only: Option<&st
     ) else {
         return webdav_challenge();
     };
-    let remembered = crate::webdav::remembered();
-    if remembered.knows(&name, &password) {
-        // already checked
-    } else if crate::appkeys::AppKeys::in_dir(&state.state_dir).accepts(&name, &password) {
-        remembered.keep(&name, &password);
-    } else {
-        if state.limiter.check(ip).is_err() {
-            return StatusCode::TOO_MANY_REQUESTS.into_response();
-        }
-        // an account with a one-time code cannot give it here: it uses a key (see `appkeys`) instead of its password
-        let hash: Option<String> = if state.totp_enabled_for(&name) {
-            None
-        } else if name == ADMIN {
-            match state.credentials() {
-                Credentials::Password(hash) if state.admin_enabled() => Some(hash),
-                _ => None,
-            }
-        } else {
-            state
-                .webusers
-                .get(&name)
-                .ok()
-                .flatten()
-                .map(|r| r.hashed_password)
-                .filter(|h| !h.is_empty())
-        };
-        let ok = match hash {
-            Some(h) => match auth::verify_gated(h, password.clone()).await {
-                Some(ok) => ok,
-                None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-            },
-            None => {
-                let _ = auth::verify_gated(dummy_hash(), password.clone()).await;
-                false
-            }
-        };
-        if !ok {
-            log_failed_login(&state, ip, &name);
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            return webdav_challenge();
-        }
-        state.limiter.refund(ip);
-        remembered.keep(&name, &password);
+    match service_login(&state, ip, &name, &password).await {
+        ServiceLogin::Right { .. } => {}
+        ServiceLogin::Wrong => return webdav_challenge(),
+        ServiceLogin::Paused => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+        ServiceLogin::Busy => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
     let places: Vec<crate::webdav::Place> = shares_of_user(&state, &name)
         .into_iter()
@@ -740,6 +702,79 @@ async fn webdav(state: Shared, request: axum::extract::Request, only: Option<&st
             .build_handler()
     };
     handler.handle(request).await.map(axum::body::Body::new)
+}
+
+/// What became of a name and a password given to a service of the shares that Feroxd serves itself (WebDAV, FTP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServiceLogin {
+    /// They are right. `fresh`: they were not among those checked in the last minutes.
+    Right { fresh: bool },
+    /// They are not (the journal has it).
+    Wrong,
+    /// This address tried too often: nothing was examined.
+    Paused,
+    /// Too many passwords are being checked.
+    Busy,
+}
+
+/// Checks a name and a password for WebDAV or FTP: a key of the account, or its password when it has no one-time code.
+/// A wrong one counts for its address and goes to the journal.
+pub(crate) async fn service_login(
+    state: &AppState,
+    ip: IpAddr,
+    name: &str,
+    password: &str,
+) -> ServiceLogin {
+    let remembered = crate::webdav::remembered();
+    if remembered.knows(name, password) {
+        return ServiceLogin::Right { fresh: false };
+    }
+    if crate::appkeys::AppKeys::in_dir(&state.state_dir).accepts(name, password) {
+        remembered.keep(name, password);
+        return ServiceLogin::Right { fresh: true };
+    }
+    if state.limiter.check(ip).is_err() {
+        return ServiceLogin::Paused;
+    }
+    let ok = match service_hash(state, name) {
+        Some(h) => match auth::verify_gated(h, password.to_owned()).await {
+            Some(ok) => ok,
+            None => return ServiceLogin::Busy,
+        },
+        None => {
+            let _ = auth::verify_gated(dummy_hash(), password.to_owned()).await;
+            false
+        }
+    };
+    if !ok {
+        log_failed_login(state, ip, name);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        return ServiceLogin::Wrong;
+    }
+    state.limiter.refund(ip);
+    remembered.keep(name, password);
+    ServiceLogin::Right { fresh: true }
+}
+
+/// The hash of the password that opens WebDAV and FTP for an account. None for an account with a one-time code, which
+/// cannot be given there: it uses a key (see `appkeys`) instead of its password.
+fn service_hash(state: &AppState, name: &str) -> Option<String> {
+    if state.totp_enabled_for(name) {
+        None
+    } else if name == ADMIN {
+        match state.credentials() {
+            Credentials::Password(hash) if state.admin_enabled() => Some(hash),
+            _ => None,
+        }
+    } else {
+        state
+            .webusers
+            .get(name)
+            .ok()
+            .flatten()
+            .map(|r| r.hashed_password)
+            .filter(|h| !h.is_empty())
+    }
 }
 
 /// Refuses what changes something when a browser says it comes from another site: a page elsewhere, or a page of a
