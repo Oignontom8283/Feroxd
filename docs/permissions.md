@@ -50,6 +50,9 @@ them and nothing of the machine. The window of the permissions marks them and ha
 | `devices.ssh` | Connect to a device with SSH from the Devices page (also needs `terminal.use`). Not ticked by default. |
 | `firewall.view`, `firewall.manage` | See, or change, the [firewall](firewall.md). |
 | `vpn.view`, `vpn.manage` | See, or manage, the [VPN](vpn.md) and its clients. |
+| `ups.view`, `ups.manage` | See, or configure, the [UPS](ups.md). |
+| `snmp.manage` | Manage [SNMP](snmp.md). |
+| `time.view`, `time.manage` | See, or change, the [time](time.md) settings. |
 | `files.browse` | Open the shares open to oneself in the [file explorer](files.md) of the interface, with the right `shares.toml` gives. Ticked by default. |
 | `system.power` | Turn the machine off, restart it, or put it to sleep (the power menu of the top bar). |
 
