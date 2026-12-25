@@ -162,7 +162,7 @@ export function render(data, { reload }) {
   };
   const turn = (p) => run(() => api.enableVpnPeer(p.name, !p.enabled), reload);
   const remove = (p) => askDialog(t("app.remove"), t("vpn.remove_text", { name: p.name }), t("app.remove"), () => api.removeVpnPeer(p.name), reload);
-  root.append(
+  root.append(...[
     pageBar(
       t("vpn.title"),
       data.enabled
@@ -217,6 +217,6 @@ export function render(data, { reload }) {
         ],
       },
     ),
-  );
+  ].filter(Boolean));
   return root;
 }

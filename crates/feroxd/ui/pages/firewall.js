@@ -191,7 +191,7 @@ export function render(data, { reload }) {
   const turn = (r) => run(() => api.saveFirewallRule({ ...r, enabled: !r.enabled }), reload);
   if (data.pending && manage) setTimeout(() => waitingDialog(data.pending, reload), 0);
   const state = data.pending ? t("firewall.waiting") : data.on ? t("firewall.on") : t("firewall.off");
-  root.append(
+  root.append(...[
     pageBar(
       t("firewall.title"),
       data.on
@@ -251,7 +251,7 @@ export function render(data, { reload }) {
         ],
       },
     ),
-  );
+  ].filter(Boolean));
   if (data.banned.length) {
     root.append(
       grid(
