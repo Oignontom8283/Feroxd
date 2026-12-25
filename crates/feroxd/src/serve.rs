@@ -126,7 +126,7 @@ pub fn run(config_path: &Path) -> ExitCode {
     let mut state = state;
     if let Some(inner) = Arc::get_mut(&mut state) {
         inner.updates = config.updates.clone();
-        inner.notify = (config.notify_url.clone(), config.notify_format.clone());
+        inner.set_notify(config.notify());
         inner.sessions = crate::auth::Sessions::from_settings(config.session, config.session_hours)
             .with_store(config.state_dir.join("sessions"));
         inner.state_dir = config.state_dir.clone();
@@ -214,9 +214,7 @@ pub fn run(config_path: &Path) -> ExitCode {
                     std::thread::spawn(move || {
                         let task = shared.tasks.start("Package update");
                         shared.journal.info("updates", "the weekly update starts");
-                        let u =
-                            crate::updates::Updater::new(shared.runner.as_ref(), &shared.state_dir);
-                        let _ = u.run(&shared.updates, task, crate::updates::now());
+                        crate::updates::run_and_tell(&shared, task);
                     });
                 }
             }
@@ -239,6 +237,15 @@ pub fn run(config_path: &Path) -> ExitCode {
                 .await;
             }
         });
+        // every minute: is a scheduled task due?
+        let scheduling = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let shared = scheduling.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::schedule::tick(&shared)).await;
+            }
+        });
         // every six hours: does a disk report a problem? It is told once, to the notification address
         let watching = state.clone();
         tokio::spawn(async move {
@@ -248,10 +255,7 @@ pub fn run(config_path: &Path) -> ExitCode {
                 let _ = tokio::task::spawn_blocking(move || {
                     let mut send = |title: &str, text: &str| {
                         shared.journal.warn("disks", &format!("{title}: {text}"));
-                        let (url, format) = &shared.notify;
-                        if let Err(e) = crate::notify::send(shared.runner.as_ref(), url, format, title, text) {
-                            shared.journal.warn("disks", &e);
-                        }
+                        crate::notify::event(&shared, crate::notify::Event::SmartWarning, title, text);
                     };
                     crate::smart::check_and_tell(shared.runner.as_ref(), &shared.state_dir, &crate::smart::disks_present(), &mut send);
                 })

@@ -46,6 +46,11 @@ const FIELDS = [
   ["ftp_plain", "bool", "settings.ftp_plain", "settings.h.ftp_plain"],
   ["notify_url", "text", "settings.notify_url", "settings.h.notify_url"],
   ["notify_format", "choice:ntfy,json", "settings.notify_format", ""],
+  ["notify_mail_server", "text", "settings.notify_mail_server", "settings.h.notify_mail_server"],
+  ["notify_mail_from", "text", "settings.notify_mail_from", ""],
+  ["notify_mail_to", "list", "settings.notify_mail_to", ""],
+  ["notify_mail_username", "text", "settings.notify_mail_username", "settings.h.notify_mail_username"],
+  ["notify_events", "set:backup-failed,backup-ok,smart-warning,task-failed,update-failed,login-new-address", "settings.notify_events", ""],
   ["updates.enabled", "bool", "updates.enabled", ""],
   ["updates.interval_days", "number", "settings.upd_days", ""],
   ["updates.hour", "number", "settings.upd_hour", "settings.h.hour"],
@@ -66,7 +71,15 @@ function configPanel(info, reload) {
     const id = `set-${key.replaceAll(".", "-")}`;
     const now = valueOf(s, key);
     let input;
-    if (kind === "bool") {
+    if (kind.startsWith("set:")) {
+      const boxes = kind.slice(4).split(",").map((v) => {
+        const box = h("input", { id: `${id}-${v}`, type: "checkbox", value: v, disabled: !editable });
+        box.checked = (now || []).includes(v);
+        return box;
+      });
+      input = h("div", { id, class: "check-set", role: "group", "aria-label": t(label) }, boxes.map((b) => h("div", {}, b, h("label", { for: b.id }, t(`settings.${key}.${b.value}`)))));
+      inputs.set(key, { input, kind, now, boxes });
+    } else if (kind === "bool") {
       input = h("input", { id, type: "checkbox" });
       input.checked = Boolean(now);
     } else if (kind.startsWith("choice:")) {
@@ -76,8 +89,10 @@ function configPanel(info, reload) {
       input = h("input", { id, type: kind === "number" ? "number" : "text", autocomplete: "off", spellcheck: "false" });
       input.value = kind === "list" ? (now || []).join(" ") : now ?? "";
     }
-    input.disabled = !editable;
-    inputs.set(key, { input, kind, now });
+    if (!inputs.has(key)) {
+      input.disabled = !editable;
+      inputs.set(key, { input, kind, now });
+    }
     const restart = (info.restart_needed || []).includes(key);
     return field(id, t(label), h("span", {}, input, restart ? h("span", { class: "state warn small" }, " ", t("settings.after_restart")) : null), help ? t(help) : "");
   });
@@ -86,13 +101,14 @@ function configPanel(info, reload) {
     disabled: !editable,
     onClick: async () => {
       const changes = {};
-      for (const [key, { input, kind, now }] of inputs) {
+      for (const [key, { input, kind, now, boxes }] of inputs) {
         let value;
         if (kind === "bool") value = input.checked;
         else if (kind === "number") value = Number(input.value);
+        else if (boxes) value = boxes.filter((b) => b.checked).map((b) => b.value);
         else if (kind === "list") value = input.value.trim() ? input.value.trim().split(/\s+/) : [];
         else value = input.value.trim();
-        const same = kind === "list" ? JSON.stringify(value) === JSON.stringify(now || []) : value === now;
+        const same = boxes ? JSON.stringify([...value].sort()) === JSON.stringify([...(now || [])].sort()) : kind === "list" ? JSON.stringify(value) === JSON.stringify(now || []) : value === now;
         if (!same) changes[key] = value;
       }
       if (!Object.keys(changes).length) return toast(t("settings.nothing"));
@@ -120,6 +136,19 @@ function configPanel(info, reload) {
       return undefined;
     },
   });
+  const test = button(t("settings.notify_test"), {
+    disabled: !(s.notify_url || s.notify_mail_server),
+    onClick: async () => {
+      test.disabled = true;
+      try {
+        await api.testNotify();
+        toast(t("settings.notify_tested"));
+      } catch (e) {
+        toast(e.message, "error");
+      }
+      test.disabled = false;
+    },
+  });
   return panel(
     t("settings.feroxd"),
     properties([
@@ -129,7 +158,7 @@ function configPanel(info, reload) {
       [t("settings.https"), s.certificate || s.cert ? h("code", {}, s.certificate || s.cert) : t("settings.https_off")],
     ]),
     h("form", { class: "settings-form", onsubmit: (e) => e.preventDefault() }, ...rows),
-    editable ? h("p", { class: "btnrow" }, save, restartButton(reload)) : null,
+    editable ? h("p", { class: "btnrow" }, save, test, restartButton(reload)) : null,
     editable ? null : h("p", { class: "muted small" }, t("settings.edit_hint")),
   );
 }

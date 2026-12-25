@@ -19,6 +19,7 @@ import * as settings from "./pages/settings.js";
 import * as account from "./pages/account.js";
 import * as terminal from "./pages/terminal.js";
 import * as backups from "./pages/backups.js";
+import * as schedule from "./pages/schedule.js";
 import * as links from "./pages/links.js";
 import * as files from "./pages/files.js";
 import { transfersButton } from "./explorer/transfers.js";
@@ -38,6 +39,7 @@ const ROUTES = {
   "/users": { label: "nav.users", icon: "users", need: ["users.view"], load: users.load, render: users.render, refresh: 0 },
   "/links": { label: "nav.links", icon: "network", need: ["links.use"], load: links.load, render: links.render, refresh: 0 },
   "/backups": { label: "nav.backups", icon: "disk", need: ["backups.view"], load: backups.load, render: backups.render, refresh: 0 },
+  "/schedule": { label: "nav.schedule", icon: "clock", need: ["schedule.view"], load: schedule.load, render: schedule.render, refresh: 0 },
   "/certs": { label: "nav.certs", icon: "lock", need: ["settings.view"], load: certs.load, render: certs.render, refresh: 0 },
   "/logs": { label: "nav.journal", icon: "list", need: ["logs.view"], load: journal.load, render: journal.render, refresh: 0 },
   "/settings": { label: "nav.settings", icon: "gear", need: ["settings.view"], load: settings.load, render: settings.render, refresh: 0 },

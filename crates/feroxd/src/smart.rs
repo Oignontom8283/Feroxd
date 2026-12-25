@@ -240,6 +240,9 @@ pub fn check_and_tell(
     disks: &[String],
     send: &mut dyn FnMut(&str, &str),
 ) -> Vec<String> {
+    // two checks at once would tell the same thing twice
+    static CHECKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = CHECKING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let file = state_dir.join("smart-alerts");
     let mut known: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&file)
         .unwrap_or_default()

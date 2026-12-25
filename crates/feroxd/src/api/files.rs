@@ -2425,9 +2425,19 @@ pub fn purge_bins(state: &super::AppState) {
     if days == 0 {
         return;
     }
+    let _ = purge_bins_older(&state.shares, &state.journal, days);
+}
+
+/// Deletes what has been in the recycle bins of the shares for longer than `days`. Gives the files and the bytes that
+/// went, and what could not be done.
+pub fn purge_bins_older(
+    shares: &crate::shares::ShareFile,
+    journal: &feroxd_core::journal::Journal,
+    days: u32,
+) -> (u64, u64, Vec<String>) {
+    let (mut files_gone, mut bytes_gone, mut problems) = (0, 0, Vec::new());
     let before = now() - i64::from(days) * 86_400;
-    for def in state
-        .shares
+    for def in shares
         .all()
         .unwrap_or_default()
         .into_iter()
@@ -2438,13 +2448,22 @@ pub fn purge_bins(state: &super::AppState) {
         };
         match share.purge_bins(before) {
             Ok((0, _)) => {}
-            Ok((files, bytes)) => state.journal.info(
-                "files",
-                &format!("recycle bin of {}: {files} file(s) older than {days} day(s) deleted ({bytes} bytes)", def.name),
-            ),
-            Err(e) => state.journal.warn("files", &format!("recycle bin of {}: {e}", def.name)),
+            Ok((files, bytes)) => {
+                files_gone += files;
+                bytes_gone += bytes;
+                journal.info(
+                    "files",
+                    &format!("recycle bin of {}: {files} file(s) older than {days} day(s) deleted ({bytes} bytes)", def.name),
+                );
+            }
+            Err(e) => {
+                let problem = format!("recycle bin of {}: {e}", def.name);
+                journal.warn("files", &problem);
+                problems.push(problem);
+            }
         }
     }
+    (files_gone, bytes_gone, problems)
 }
 
 #[derive(Deserialize)]

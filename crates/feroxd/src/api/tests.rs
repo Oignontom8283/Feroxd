@@ -2458,7 +2458,7 @@ async fn whoever_manages_the_accounts_cannot_reach_an_account_that_can_do_more()
 #[tokio::test(flavor = "current_thread")]
 async fn the_settings_that_run_commands_as_root_are_not_changed_from_the_interface() {
     let (app, _dir, admin, _anna) = app_with_anna().await;
-    for key in ["updates.command", "state_dir", "log_dir"] {
+    for key in ["updates.command", "state_dir", "log_dir", "notify_mail_password"] {
         let body = serde_json::json!({ key: if key == "updates.command" { serde_json::json!(["/bin/sh"]) } else { serde_json::json!("/tmp/x") } });
         let (status, _, answer) = send(
             &app,
@@ -4386,4 +4386,97 @@ async fn a_link_that_shows_the_explorer_reaches_its_folder_and_nothing_else() {
     let off = request("PUT", &format!("/api/share-links/{}", both["token"].as_str().unwrap()), Some(&admin), Some(serde_json::json!({ "enabled": false })));
     send(&app, off).await;
     assert_ne!(send(&app, get(&format!("/api/files/{name}"), Some(&visitor))).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn notifications_are_tested_and_the_server_of_the_password_is_not_changed_from_the_interface() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.toml");
+    std::fs::write(&file, "auth = \"none\"\n").unwrap();
+    let runner = Arc::new(feroxd_sys::exec::fake::FakeRunner::new().on("curl", 0, "", ""));
+    let mut state = state_with(reference_nas(), password());
+    {
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.runner = runner.clone();
+        inner.config_path = file.clone();
+        inner.state_dir = dir.path().join("state");
+    }
+    let app = router(state.clone());
+    let admin = logged_in(&app).await;
+    let test = || post_json("/api/notify/test", &admin, serde_json::json!({}));
+    assert_eq!(send(&app, test()).await.0, StatusCode::CONFLICT, "nothing is set");
+    let set = |url: &str| {
+        crate::notify::Settings { url: url.to_owned(), format: "ntfy".to_owned(), ..crate::notify::Settings::default() }
+    };
+    state.set_notify(set("https://ntfy.sh/t"));
+    assert_eq!(send(&app, test()).await.0, StatusCode::OK);
+    assert!(runner.calls().iter().any(|c| c.contains("https://ntfy.sh/t")));
+
+    std::fs::write(&file, "auth = \"none\"\nnotify_mail_server = \"smtps://good\"\nnotify_mail_password = \"secret\"\n").unwrap();
+    let admin = logged_in(&app).await;
+    let change = serde_json::json!({ "notify_mail_server": "smtps://elsewhere" });
+    let (status, _, _) = send(&app, request("PUT", "/api/settings", Some(&admin), Some(change))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, _, view) = send(&app, get("/api/settings", Some(&admin))).await;
+    assert_eq!(view["settings"]["notify_mail_password_set"], true);
+    assert!(!view.to_string().contains("secret"), "{view}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tasks_are_scheduled_run_and_removed_with_the_permission_of_what_they_do() {
+    let (app, state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let task = |name: &str, action: &str| {
+        serde_json::json!({ "name": name, "action": action, "older_than": 30, "every": "mon,thu", "at": "03:30" })
+    };
+    let (status, _, body) = send(&app, post_json("/api/schedule", &admin, task("links", "cleanup-links"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for bad in [
+        task("links", "reboot"),
+        task("Bad name", "update"),
+        task("raid", "scrub-raid"),
+        serde_json::json!({ "name": "x", "action": "update", "every": "* * * * *" }),
+        serde_json::json!({ "name": "x", "action": "update", "every": "1d", "command": "sh" }),
+    ] {
+        let (status, _, _) = send(&app, post_json("/api/schedule", &admin, bad.clone())).await;
+        assert!(status.is_client_error(), "{bad}");
+    }
+    let (_, _, listed) = send(&app, get("/api/schedule", Some(&admin))).await;
+    assert_eq!(listed["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["tasks"][0]["every"], "mon,thu");
+    assert_eq!(listed["tasks"][0]["at"], "03:30");
+    assert!(listed["tasks"][0]["next"].as_i64().unwrap() > feroxd_core::time::now());
+    assert_eq!(listed["tasks"][0]["last"], Value::Null);
+    assert_eq!(listed["disks"], serde_json::json!(["sda", "sdb", "sdc"]));
+    assert_eq!(send(&app, get("/api/schedule", None)).await.0, StatusCode::UNAUTHORIZED);
+
+    // somebody who may schedule, but not touch the links of the others
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(send(&app, post_json("/api/users", &admin, user)).await.0, StatusCode::OK);
+    assert_eq!(give(&app, &admin, "anna", &["schedule.manage", "updates.manage"]).await, StatusCode::OK);
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    let (_, _, seen) = send(&app, get("/api/schedule", Some(&anna))).await;
+    assert_eq!(seen["disks"], serde_json::json!([]));
+    assert_eq!(send(&app, post_json("/api/schedule", &anna, task("up", "update"))).await.0, StatusCode::OK);
+    for request in [
+        post_json("/api/schedule", &anna, task("mine", "cleanup-links")),
+        post_json("/api/schedule", &anna, task("links", "update")),
+        post_json("/api/schedule/links/run", &anna, serde_json::json!({})),
+        request("DELETE", "/api/schedule/links", Some(&anna), None),
+    ] {
+        assert_eq!(send(&app, request).await.0, StatusCode::FORBIDDEN);
+    }
+
+    let (status, _, _) = send(&app, post_json("/api/schedule/links/run", &admin, serde_json::json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let store = crate::schedule::Store::in_dir(&state.state_dir);
+    for _ in 0..200 {
+        if store.last("links").time != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(store.last("links").ok, "{}", store.last("links").summary);
+    assert_eq!(send(&app, request("DELETE", "/api/schedule/links", Some(&admin), None)).await.0, StatusCode::OK);
+    assert_eq!(send(&app, request("DELETE", "/api/schedule/links", Some(&admin), None)).await.0, StatusCode::NOT_FOUND);
 }

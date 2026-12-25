@@ -90,6 +90,16 @@ pub const CATALOG: &[Permission] = &[
         includes: &["backups.view"],
     },
     Permission {
+        id: "schedule.view",
+        group: "schedule",
+        includes: &[],
+    },
+    Permission {
+        id: "schedule.manage",
+        group: "schedule",
+        includes: &["schedule.view"],
+    },
+    Permission {
         id: "settings.view",
         group: "settings",
         includes: &[],

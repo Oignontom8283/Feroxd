@@ -194,6 +194,18 @@ pub struct Config {
     pub notify_url: String,
     /// How they are sent: `ntfy` (the text as the body, the title in a header) or `json` (`{title, text, message}`).
     pub notify_format: String,
+    /// Which events are sent (see `notify::Event`).
+    pub notify_events: Vec<String>,
+    /// The server the e-mails go through: `smtp://HOST[:PORT]` or `smtps://HOST[:PORT]`. Empty: no e-mail.
+    pub notify_mail_server: String,
+    /// Who the e-mails are from.
+    pub notify_mail_from: String,
+    /// Who the e-mails go to.
+    pub notify_mail_to: Vec<String>,
+    /// The login of the server, if it asks for one.
+    pub notify_mail_username: String,
+    /// Its password. Only this file has it.
+    pub notify_mail_password: Option<Secret>,
     /// Answer WS-Discovery: the machine in the "Network" of Windows Explorer.
     pub wsd: bool,
     /// Where FTP listens, while a share is served by it.
@@ -239,6 +251,12 @@ impl Default for Config {
             random_beacons: true,
             notify_url: String::new(),
             notify_format: "ntfy".to_owned(),
+            notify_events: crate::notify::default_events(),
+            notify_mail_server: String::new(),
+            notify_mail_from: String::new(),
+            notify_mail_to: Vec::new(),
+            notify_mail_username: String::new(),
+            notify_mail_password: None,
             wsd: true,
             ftp_bind: "0.0.0.0:21".to_owned(),
             ftp_passive_ports: "30000-30099".to_owned(),
@@ -455,6 +473,8 @@ impl Config {
             return Err(invalid("updates.command must start with a program name"));
         }
         crate::notify::check(&self.notify_url, &self.notify_format).map_err(|e| invalid(&e))?;
+        crate::notify::check_events(&self.notify_events).map_err(|e| invalid(&e))?;
+        crate::notify::check_mail(&self.notify().mail).map_err(|e| invalid(&e))?;
         if self.cert.is_some() != self.cert_key.is_some() {
             return Err(invalid("cert and cert_key must be given together"));
         }
@@ -500,6 +520,23 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Where messages are sent, and which.
+    #[must_use]
+    pub fn notify(&self) -> crate::notify::Settings {
+        crate::notify::Settings {
+            url: self.notify_url.clone(),
+            format: self.notify_format.clone(),
+            events: self.notify_events.clone(),
+            mail: crate::notify::Mail {
+                server: self.notify_mail_server.clone(),
+                from: self.notify_mail_from.clone(),
+                to: self.notify_mail_to.clone(),
+                username: self.notify_mail_username.clone(),
+                password: self.notify_mail_password.as_ref().map(|p| p.expose().to_owned()).unwrap_or_default(),
+            },
+        }
     }
 
     /// How long a password must be.
@@ -589,6 +626,15 @@ pub struct Settings {
     pub notify_url: String,
     /// How they are sent.
     pub notify_format: String,
+    /// Which events are sent.
+    pub notify_events: Vec<String>,
+    /// The server of the e-mails, who they are from and to, and its login.
+    pub notify_mail_server: String,
+    pub notify_mail_from: String,
+    pub notify_mail_to: Vec<String>,
+    pub notify_mail_username: String,
+    /// Whether the password of the server is in the file (never the password itself).
+    pub notify_mail_password_set: bool,
     /// WS-Discovery is answered.
     pub wsd: bool,
     /// Where FTP listens.
@@ -638,6 +684,12 @@ impl Config {
             random_beacons: self.random_beacons,
             notify_url: self.notify_url.clone(),
             notify_format: self.notify_format.clone(),
+            notify_events: self.notify_events.clone(),
+            notify_mail_server: self.notify_mail_server.clone(),
+            notify_mail_from: self.notify_mail_from.clone(),
+            notify_mail_to: self.notify_mail_to.clone(),
+            notify_mail_username: self.notify_mail_username.clone(),
+            notify_mail_password_set: self.notify_mail_password.is_some(),
             wsd: self.wsd,
             ftp_bind: self.ftp_bind.clone(),
             ftp_passive_ports: self.ftp_passive_ports.clone(),
@@ -748,6 +800,14 @@ password = \"{password}\"
 # ntfy topic (https://ntfy.sh/MY-SECRET-TOPIC) or any web hook. Needs `curl`. Empty: nowhere.
 # notify_url = \"\"
 # notify_format = \"ntfy\"   # or \"json\"
+# And by e-mail (smtps://, or smtp:// that turns to TLS). The password is only read from this file.
+# notify_mail_server = \"smtps://mail.example.org:465\"
+# notify_mail_from = \"nas@example.org\"
+# notify_mail_to = [\"me@example.org\"]
+# notify_mail_username = \"nas@example.org\"
+# notify_mail_password = \"...\"
+# Which events are sent: backup-failed, backup-ok, smart-warning, task-failed, update-failed, login-new-address.
+# notify_events = [\"backup-failed\", \"smart-warning\", \"task-failed\", \"update-failed\"]
 "
     )
 }
@@ -808,8 +868,13 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("verify_uploads", true),
     ("mdns", true),
     ("random_beacons", false),
-    ("notify_url", false),
-    ("notify_format", false),
+    ("notify_url", true),
+    ("notify_format", true),
+    ("notify_events", true),
+    ("notify_mail_server", true),
+    ("notify_mail_from", true),
+    ("notify_mail_to", true),
+    ("notify_mail_username", true),
     ("wsd", true),
     ("ftp_bind", true),
     ("ftp_passive_ports", true),
@@ -828,8 +893,9 @@ pub const EDITABLE: &[(&str, bool)] = &[
 
 /// Settings that the interface never changes, even for somebody who may change the others: they decide what the
 /// service runs as root (the command of the updates) or where it keeps and writes its files. They are changed in the
-/// configuration file, by somebody who is on the machine.
-pub const FILE_ONLY: &[&str] = &["updates.command", "state_dir", "log_dir"];
+/// configuration file, by somebody who is on the machine. The password of the e-mails is a secret the interface neither
+/// shows nor takes.
+pub const FILE_ONLY: &[&str] = &["updates.command", "state_dir", "log_dir", "notify_mail_password"];
 
 /// Writes settings into the file, keeping everything else (comments included). The result must be an acceptable
 /// configuration, or nothing is written. `changes` maps a name of [`EDITABLE`] to its new value (JSON: a text, a
@@ -1209,8 +1275,12 @@ password = \"much too long\"
 
     #[test]
     fn a_password_is_never_printed() {
-        let c = Config::from_toml("password = \"a long password\"\n").unwrap();
+        let c = Config::from_toml("password = \"a long password\"\nnotify_mail_password = \"mail secret\"\n").unwrap();
         assert!(!format!("{c:?}").contains("a long password"));
+        assert!(!format!("{c:?}").contains("mail secret"));
+        let shown = serde_json::to_string(&c.settings(Path::new("/c"))).unwrap();
+        assert!(!shown.contains("mail secret") && shown.contains("\"notify_mail_password_set\":true"), "{shown}");
+        assert_eq!(c.notify().mail.password, "mail secret");
     }
 
     #[test]

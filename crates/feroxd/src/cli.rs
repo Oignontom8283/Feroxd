@@ -142,6 +142,16 @@ pub enum Command {
         #[command(subcommand)]
         action: BackupAction,
     },
+    /// Scheduled tasks: self-tests of the disks, checks of the arrays, backups, cleaning...
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleAction,
+    },
+    /// The messages about what happens on the machine (web address, e-mail)
+    Notify {
+        #[command(subcommand)]
+        action: NotifyAction,
+    },
     /// The automatic updates of the packages
     Update {
         #[command(subcommand)]
@@ -513,6 +523,54 @@ pub enum BackupAction {
     Run { name: String },
     /// The snapshots of a backup, oldest first
     Snapshots { name: String },
+}
+
+/// What to do with the scheduled tasks.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ScheduleAction {
+    /// The tasks, when they run next and how they last went
+    List,
+    /// Make or change a task
+    Add {
+        /// Its name (a-z, 0-9, -)
+        name: String,
+        /// What it does
+        #[arg(value_parser = ["smart-test", "smart-check", "backup", "scrub-raid", "empty-recycle", "cleanup-links", "update", "notify-test"])]
+        action: String,
+        /// The disk (smart-test, all by default), the backup or the array (md0) it is about
+        #[arg(long, default_value = "")]
+        target: String,
+        /// The self-test of smart-test: short or long
+        #[arg(long, default_value = "short", value_parser = ["short", "long"])]
+        test: String,
+        /// What is older than this many days goes (empty-recycle, cleanup-links)
+        #[arg(long, value_name = "DAYS", default_value_t = 30)]
+        older_than: u32,
+        /// 30m, 6h, 2d, or days of the week (mon,thu)
+        #[arg(long)]
+        every: String,
+        /// The time of the day (UTC), for days and days of the week
+        #[arg(long, value_name = "HH:MM", default_value = "03:00")]
+        at: String,
+        /// Turned off: it only runs when asked
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Turn a task on
+    Enable { name: String },
+    /// Turn a task off (it still runs when asked)
+    Disable { name: String },
+    /// Forget a task
+    Remove { name: String },
+    /// Run a task now, and wait for its end
+    Run { name: String },
+}
+
+/// What to do with the notifications.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum NotifyAction {
+    /// Send a test message everywhere the configuration says
+    Test,
 }
 
 /// What to do with the automatic updates.
@@ -1113,6 +1171,8 @@ pub fn main() -> ExitCode {
         },
         Command::Backup { action } => backup_command(&cli, action),
         Command::Link { action } => link_command(&cli, action),
+        Command::Schedule { action } => schedule_command(&cli, action),
+        Command::Notify { action: NotifyAction::Test } => notify_test(&cli),
         Command::Update { action } => match action {
             UpdateAction::Status => update_status(&cli),
             UpdateAction::Run => update_run(&cli),
@@ -3027,8 +3087,9 @@ fn backup_command(cli: &Cli, action: &BackupAction) -> ExitCode {
             };
             let registry = feroxd_core::tasks::TaskRegistry::new(journal);
             let run = crate::backup::run_recorded(&store, &job, registry.start(&format!("Backup {name}")), feroxd_core::time::now());
-            if !run.ok && !config.notify_url.is_empty() {
-                let _ = crate::notify::send(&RealRunner::new(), &config.notify_url, &config.notify_format, &format!("Backup {name} failed"), &run.summary);
+            let (event, title, text) = crate::backup::news(&job, &run);
+            for problem in crate::notify::tell(&RealRunner::new(), &config.notify(), event, &title, text) {
+                eprintln!("feroxd: warning: {problem}");
             }
             if cli.json {
                 print_json(&run);
@@ -3051,6 +3112,137 @@ fn backup_command(cli: &Cli, action: &BackupAction) -> ExitCode {
             }
             Err(e) => report_error(cli, &e),
         },
+    }
+}
+
+fn schedule_command(cli: &Cli, action: &ScheduleAction) -> ExitCode {
+    use crate::schedule::{Action, Entry, Every, Store, at_text, parse_at};
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let store = Store::in_dir(&config.state_dir);
+    let journal = serve::open_journal(&config);
+    let now = feroxd_core::time::now();
+    let known = |name: &str| store.get(name).ok_or_else(|| format!("no scheduled task called {name}"));
+    let applied = |result: Result<(), String>, name: &str, done: &str| match result {
+        Ok(()) => {
+            journal.info("schedule", &format!("the task {name} was {done} (command line)"));
+            print_applied(cli, &format!("task {name} {done}"), None, serde_json::json!({}));
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
+    };
+    let date = |t: i64| feroxd_core::time::UtcTime::from_unix(u64::try_from(t).unwrap_or(0)).to_rfc3339();
+    match action {
+        ScheduleAction::List => {
+            let entries = store.list();
+            if cli.json {
+                let all: Vec<_> = entries
+                    .iter()
+                    .map(|e| {
+                        let last = store.last(&e.name);
+                        serde_json::json!({ "task": e, "next": e.next(last.fired, now), "last": (last.time != 0).then_some(last) })
+                    })
+                    .collect();
+                print_json(&all);
+                return ExitCode::SUCCESS;
+            }
+            if entries.is_empty() {
+                println!("no scheduled task");
+            }
+            for e in &entries {
+                let last = store.last(&e.name);
+                let what: Vec<String> = [e.target.clone(), e.test.clone()]
+                    .into_iter()
+                    .filter(|t| !t.is_empty())
+                    .chain((e.older_than > 0).then(|| format!("older than {} days", e.older_than)))
+                    .collect();
+                println!(
+                    "{}: {}{}{}, every {}{}; {}; {}",
+                    e.name,
+                    e.action.word(),
+                    if what.is_empty() { "" } else { " " },
+                    what.join(" "),
+                    e.every.text(),
+                    if e.every.has_time() { format!(" at {} UTC", at_text(e.at)) } else { String::new() },
+                    e.next(last.fired, now).map_or_else(|| "off".to_owned(), |t| format!("next {}", date(t))),
+                    if last.time == 0 {
+                        "never run".to_owned()
+                    } else {
+                        format!("last {} {}: {}", date(last.time), if last.ok { "ok" } else { "FAILED" }, last.summary)
+                    },
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        ScheduleAction::Add { name, action, target, test, older_than, every, at, disabled } => {
+            let made = Action::from_word(action)
+                .ok_or_else(|| format!("{action} is not an action"))
+                .and_then(|action| {
+                    let entry = Entry {
+                        name: name.clone(),
+                        action,
+                        target: target.clone(),
+                        test: test.clone(),
+                        older_than: *older_than,
+                        every: Every::parse(every)?,
+                        at: parse_at(at)?,
+                        enabled: !*disabled,
+                        since: now,
+                    };
+                    store.save(entry, now)
+                });
+            applied(made, name, "saved")
+        }
+        ScheduleAction::Enable { name } | ScheduleAction::Disable { name } => {
+            let enabled = matches!(action, ScheduleAction::Enable { .. });
+            let result = known(name).and_then(|e| store.save(Entry { enabled, ..e }, now));
+            applied(result, name, if enabled { "turned on" } else { "turned off" })
+        }
+        ScheduleAction::Remove { name } => applied(store.remove(name), name, "removed"),
+        ScheduleAction::Run { name } => {
+            let entry = match known(name) {
+                Ok(e) => e,
+                Err(e) => return report_error(cli, &e),
+            };
+            let (runner, source, shares) = (RealRunner::new(), RealFs::new(), share_file(cli));
+            let registry = feroxd_core::tasks::TaskRegistry::new(journal.clone());
+            let machine = crate::schedule::Machine {
+                runner: &runner,
+                source: &source,
+                journal: &journal,
+                shares: &shares,
+                updates: &config.updates,
+                notify: config.notify(),
+                state_dir: &config.state_dir,
+                poll: Duration::from_secs(10),
+            };
+            let run = machine.run(&entry, registry.start(&crate::schedule::title(&entry)), now);
+            if cli.json {
+                print_json(&run);
+            } else {
+                for line in registry.list().iter().flat_map(|t| &t.lines) {
+                    println!("  {line}");
+                }
+                println!("{}: {}", if run.ok { "task done" } else { "task FAILED" }, run.summary);
+            }
+            if run.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        }
+    }
+}
+
+fn notify_test(cli: &Cli) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    match crate::notify::test(&RealRunner::new(), &config.notify()) {
+        Ok(()) => {
+            print_applied(cli, "test message sent", None, serde_json::json!({}));
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
     }
 }
 
@@ -3078,6 +3270,11 @@ fn update_run(cli: &Cli) -> ExitCode {
         Ok(run) => run,
         Err(message) => return report_error(cli, &message),
     };
+    if !run.ok {
+        for problem in crate::notify::tell(&runner, &config.notify(), crate::notify::Event::UpdateFailed, "Package update failed", &run.summary) {
+            eprintln!("feroxd: warning: {problem}");
+        }
+    }
     if cli.json {
         print_json(&run);
     } else {
@@ -3662,6 +3859,14 @@ fn config_show(cli: &Cli) -> ExitCode {
             "ftp_bind": config.ftp_bind,
             "ftp_passive_ports": config.ftp_passive_ports,
             "ftp_plain": config.ftp_plain,
+            "notify_url": config.notify_url,
+            "notify_format": config.notify_format,
+            "notify_events": config.notify_events,
+            "notify_mail_server": config.notify_mail_server,
+            "notify_mail_from": config.notify_mail_from,
+            "notify_mail_to": config.notify_mail_to,
+            "notify_mail_username": config.notify_mail_username,
+            "notify_mail_password_set": config.notify_mail_password.is_some(),
             "updates": {
                 "enabled": config.updates.enabled,
                 "interval_days": config.updates.interval_days,
@@ -3703,6 +3908,17 @@ fn config_show(cli: &Cli) -> ExitCode {
         println!("ftp_bind = {}", config.ftp_bind);
         println!("ftp_passive_ports = {}", config.ftp_passive_ports);
         println!("ftp_plain = {}", config.ftp_plain);
+        println!("notify_url = {}", config.notify_url);
+        println!("notify_format = {}", config.notify_format);
+        println!("notify_events = {}", config.notify_events.join(" "));
+        println!("notify_mail_server = {}", config.notify_mail_server);
+        println!("notify_mail_from = {}", config.notify_mail_from);
+        println!("notify_mail_to = {}", config.notify_mail_to.join(" "));
+        println!("notify_mail_username = {}", config.notify_mail_username);
+        println!(
+            "notify_mail_password = {}",
+            if config.notify_mail_password.is_some() { "set" } else { "not set" }
+        );
         println!(
             "
 [updates]"
@@ -3790,6 +4006,20 @@ mod tests {
         let mut args = vec!["feroxd"];
         args.extend_from_slice(list);
         Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn a_scheduled_task_takes_only_the_actions_that_exist() {
+        let add = |action: &str| parse(&["schedule", "add", "x", action, "--every", "mon,thu", "--at", "02:15"]);
+        for a in crate::schedule::Action::ALL {
+            assert!(add(a.word()).is_ok(), "{}", a.word());
+        }
+        assert!(add("reboot").is_err());
+        assert!(parse(&["schedule", "add", "x", "update"]).is_err(), "when is needed");
+        assert!(matches!(
+            parse(&["notify", "test"]).unwrap().command,
+            Command::Notify { action: NotifyAction::Test }
+        ));
     }
 
     #[test]

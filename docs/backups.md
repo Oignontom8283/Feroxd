@@ -23,8 +23,8 @@ Put the snapshots on another volume (another disk) to survive the loss of a disk
 Folders, files, links, owners, modes and dates. Sockets, pipes and devices are left out. A file is compared to the
 previous snapshot by size, date, owner and mode.
 
-If some files cannot be read the snapshot is kept, the run is marked failed and a message is sent if `notify_url` is set
-(see [configuration.md](configuration.md)). **Run now** and `feroxd backup run NAME` start one at once; a run can be
+If some files cannot be read the snapshot is kept, the run is marked failed and a message is sent if the
+[notifications](configuration.md#notifications) are set. **Run now** and `feroxd backup run NAME` start one at once; a run can be
 stopped from the operations panel. Removing a backup does not delete its snapshots.
 
 ## Commands
