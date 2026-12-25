@@ -60,12 +60,16 @@ does not start on a file it only half understands.
 | `notify_mail_to` | `[]` | The addresses they go to. |
 | `notify_mail_username` | empty | The login of the server, if it asks for one. |
 | `notify_mail_password` | none | Its password. It is only read from this file: the interface neither shows nor changes it. |
-| `notify_events` | `["backup-failed", "smart-warning", "task-failed", "update-failed"]` | Which events are sent, see [Notifications](#notifications). |
+| `notify_events` | `["backup-failed", "smart-warning", "task-failed", "update-failed", "new-device"]` | Which events are sent, see [Notifications](#notifications). |
 | `random_beacons` | `true` | Mix the latest values of public random beacons (drand, NIST) into the random numbers of WebDAV and FTP keys and generated passwords, on top of the random generator of the system. They only add to it, and need `curl` and internet. A change applies at the next start. |
 | `wsd` | `true` | Answer WS-Discovery: the NAS appears in the **Network** of Windows Explorer. See [discovery.md](discovery.md). |
 | `ftp_bind` | `"0.0.0.0:21"` | Address and port of FTP, while a share uses it. See [ftp.md](ftp.md). A change applies at once. |
 | `ftp_passive_ports` | `"30000-30099"` | The ports of the transfers of FTP: the first and the last, from 1024 up. A change applies at once. |
 | `ftp_plain` | `false` | `true`: FTP clients that do not encrypt are let in too; their passwords and files go in clear. A change applies at once. |
+| `devices_scan` | `true` | Look at the local network by itself to list its [devices](devices.md). A change applies at once. |
+| `devices_scan_minutes` | `5` | Minutes between two looks. |
+| `devices_ports` | `22,53,80,139,443,445,554,631,1883,3389,5900,8006,8080,8123,8443,32400` | The ports tried on each device (64 at most). |
+| `devices_alert_new` | `true` | Tell about a device never seen before. |
 | `state_dir` | `"/var/lib/feroxd"` | Where Feroxd keeps what it must remember (the record of the last update). |
 
 ### Notifications
@@ -80,6 +84,7 @@ Messages go to `notify_url`, to the e-mail addresses, or both. `notify_events` s
 | `task-failed` | A [scheduled task](schedule.md) failed. |
 | `update-failed` | An [update of the packages](updates.md) failed. |
 | `login-new-address` | An account logged in to the interface from an address it never used (its first one is not told). While this event is on, the addresses of the logins are kept in `state_dir`. |
+| `new-device` | A [device](devices.md) never seen before is on the local network. |
 
 ```toml
 notify_mail_server = "smtps://mail.example.org:465"

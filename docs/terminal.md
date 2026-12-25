@@ -24,5 +24,7 @@ on the machine and may use it.
 - Opening and closing a terminal is written in the journal. What is typed is not.
 - A terminal is closed when its account is removed, loses `terminal.use`, or is refused the web interface.
 
+The [Devices](devices.md) page also opens terminals: an SSH connection to a device, in a floating window.
+
 It works over plain HTTP requests (no WebSocket), so it goes through the proxies that serve the rest of the interface.
 Use HTTPS: what is typed, passwords included, goes in the requests.
