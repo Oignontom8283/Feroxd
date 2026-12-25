@@ -56,7 +56,7 @@ const FIELDS = [
   ["notify_mail_from", "text", "settings.notify_mail_from", ""],
   ["notify_mail_to", "list", "settings.notify_mail_to", ""],
   ["notify_mail_username", "text", "settings.notify_mail_username", "settings.h.notify_mail_username"],
-  ["notify_events", "set:backup-failed,backup-ok,smart-warning,task-failed,update-failed,login-new-address,new-device", "settings.notify_events", ""],
+  ["notify_events", "set:backup-failed,backup-ok,smart-warning,task-failed,update-failed,login-new-address,new-device,power", "settings.notify_events", ""],
   ["updates.enabled", "bool", "updates.enabled", ""],
   ["updates.interval_days", "number", "settings.upd_days", ""],
   ["updates.hour", "number", "settings.upd_hour", "settings.h.hour"],
