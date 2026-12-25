@@ -60,7 +60,7 @@ does not start on a file it only half understands.
 | `notify_mail_to` | `[]` | The addresses they go to. |
 | `notify_mail_username` | empty | The login of the server, if it asks for one. |
 | `notify_mail_password` | none | Its password. It is only read from this file: the interface neither shows nor changes it. |
-| `notify_events` | `["backup-failed", "smart-warning", "task-failed", "update-failed", "new-device"]` | Which events are sent, see [Notifications](#notifications). |
+| `notify_events` | `["backup-failed", "smart-warning", "task-failed", "update-failed", "new-device", "power"]` | Which events are sent, see [Notifications](#notifications). |
 | `random_beacons` | `true` | Mix the latest values of public random beacons (drand, NIST) into the random numbers of WebDAV and FTP keys and generated passwords, on top of the random generator of the system. They only add to it, and need `curl` and internet. A change applies at the next start. |
 | `wsd` | `true` | Answer WS-Discovery: the NAS appears in the **Network** of Windows Explorer. See [discovery.md](discovery.md). |
 | `ftp_bind` | `"0.0.0.0:21"` | Address and port of FTP, while a share uses it. See [ftp.md](ftp.md). A change applies at once. |
@@ -87,6 +87,7 @@ Messages go to `notify_url`, to the e-mail addresses, or both. `notify_events` s
 | `update-failed` | An [update of the packages](updates.md) failed. |
 | `login-new-address` | An account logged in to the interface from an address it never used (its first one is not told). While this event is on, the addresses of the logins are kept in `state_dir`. |
 | `new-device` | A [device](devices.md) never seen before is on the local network. |
+| `power` | The power failed or came back, or the [UPS](ups.md) needs attention. |
 
 ```toml
 notify_mail_server = "smtps://mail.example.org:465"

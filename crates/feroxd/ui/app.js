@@ -23,6 +23,8 @@ import * as schedule from "./pages/schedule.js";
 import * as devices from "./pages/devices.js";
 import * as firewall from "./pages/firewall.js";
 import * as vpn from "./pages/vpn.js";
+import * as ups from "./pages/ups.js";
+import * as clock from "./pages/time.js";
 import * as links from "./pages/links.js";
 import * as files from "./pages/files.js";
 import { transfersButton } from "./explorer/transfers.js";
@@ -46,6 +48,8 @@ const ROUTES = {
   "/schedule": { label: "nav.schedule", icon: "clock", need: ["schedule.view"], load: schedule.load, render: schedule.render, refresh: 0 },
   "/firewall": { label: "nav.firewall", icon: "block", need: ["firewall.view"], load: firewall.load, render: firewall.render, refresh: 0 },
   "/vpn": { label: "nav.vpn", icon: "network", need: ["vpn.view"], load: vpn.load, render: vpn.render, refresh: 10000 },
+  "/ups": { label: "nav.ups", icon: "power", need: ["ups.view"], load: ups.load, render: ups.render, refresh: 15000 },
+  "/time": { label: "nav.time", icon: "clock", need: ["time.view", "snmp.manage"], load: clock.load, render: clock.render, refresh: 0 },
   "/certs": { label: "nav.certs", icon: "lock", need: ["settings.view"], load: certs.load, render: certs.render, refresh: 0 },
   "/logs": { label: "nav.journal", icon: "list", need: ["logs.view"], load: journal.load, render: journal.render, refresh: 0 },
   "/settings": { label: "nav.settings", icon: "gear", need: ["settings.view"], load: settings.load, render: settings.render, refresh: 0 },

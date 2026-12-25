@@ -890,8 +890,8 @@ password = \"{password}\"
 # notify_mail_to = [\"me@example.org\"]
 # notify_mail_username = \"nas@example.org\"
 # notify_mail_password = \"...\"
-# Which events are sent: backup-failed, backup-ok, smart-warning, task-failed, update-failed, login-new-address, new-device.
-# notify_events = [\"backup-failed\", \"smart-warning\", \"task-failed\", \"update-failed\", \"new-device\"]
+# Which events are sent: backup-failed, backup-ok, smart-warning, task-failed, update-failed, login-new-address, new-device, power.
+# notify_events = [\"backup-failed\", \"smart-warning\", \"task-failed\", \"update-failed\", \"new-device\", \"power\"]
 
 # The Devices page: the local network is looked at every few minutes, a few ports are tried on each device, and a
 # device never seen before is told (journal, notifications).

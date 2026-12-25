@@ -47,6 +47,38 @@ pub fn write_private(path: &Path, content: &str) -> io::Result<()> {
     write_atomic(path, content, 0o600)
 }
 
+/// Replaces a file of another program in one step, as [`write_atomic`] does, and gives the new one the owner and the
+/// group the old one had (those of its folder when there was none): a service that reads its configuration as its own
+/// account goes on reading it. Nobody else can read the file before it has its owner.
+///
+/// # Errors
+/// If the file cannot be written or given to its owner.
+pub fn write_keeping_owner(path: &Path, content: &str, mode: u32) -> io::Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".feroxd-new");
+    let new = path.with_file_name(name);
+    let result = (|| {
+        write_private(&new, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+            let like = fs::metadata(path).or_else(|_| fs::metadata(path.parent().unwrap_or(Path::new("/"))))?;
+            let mine = fs::metadata(&new)?;
+            if (like.uid(), like.gid()) != (mine.uid(), mine.gid()) {
+                chown(&new, Some(like.uid()), Some(like.gid()))?;
+            }
+            fs::set_permissions(&new, fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        fs::rename(&new, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    result
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
