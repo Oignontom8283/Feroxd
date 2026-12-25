@@ -13,6 +13,7 @@ mod config;
 mod dlna;
 mod control;
 mod daemon;
+mod devices;
 mod discovery;
 mod fans;
 mod files;
