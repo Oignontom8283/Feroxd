@@ -69,6 +69,8 @@ pub struct AppState {
     /// Where messages are sent, and which (it can change on reload).
     notify: RwLock<crate::notify::Settings>,
     pub state_dir: PathBuf,
+    /// The devices of the local network.
+    pub devices: crate::devices::Registry,
     /// The list of file systems to mount, and the folder where the volumes of Feroxd are mounted.
     pub fstab: PathBuf,
     pub volumes_dir: PathBuf,
@@ -344,6 +346,7 @@ impl AppState {
             updates: crate::config::UpdatesConfig::default(),
             notify: RwLock::new(crate::notify::Settings::default()),
             state_dir: PathBuf::from("/var/lib/feroxd"),
+            devices: crate::devices::Registry::default(),
             fstab: PathBuf::from(crate::storage::FSTAB),
             volumes_dir: PathBuf::from(crate::storage::VOLUMES_DIR),
             storage_settle: Duration::from_secs(10),
@@ -606,6 +609,7 @@ pub fn router(state: Shared) -> Router {
         .merge(schedule::routes())
         .merge(linkshare::routes())
         .merge(terminal::routes())
+        .merge(devices::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
         .layer(axum::middleware::from_fn_with_state(
@@ -2506,6 +2510,10 @@ async fn user_permissions(
         && !permissions::allows(&after.permissions_of(&user), "terminal.use")
     {
         crate::terminal::close_all_of(&user);
+    } else if result.is_ok()
+        && !permissions::allows(&after.permissions_of(&user), "devices.ssh")
+    {
+        crate::terminal::close_ssh_of(&user);
     }
     result
 }
@@ -4289,6 +4297,7 @@ mod keys;
 mod linkshare;
 mod backups;
 mod schedule;
+mod devices;
 mod recovery;
 pub use recovery::{check_base as check_link_base, url_of as link_url};
 mod signin;

@@ -25,6 +25,8 @@ pub enum Request {
         #[serde(default)]
         all: bool,
     },
+    /// The devices of the network.
+    Devices { action: crate::devices::Action },
 }
 
 fn folder(state_dir: &Path) -> PathBuf {
@@ -57,6 +59,10 @@ fn answer(state: &crate::api::AppState, request: Request) -> serde_json::Value {
                 "the command line"
             ))
         }
+        Request::Devices { action } => state
+            .devices
+            .act(&state.state_dir, &action)
+            .unwrap_or_else(|e| serde_json::json!({ "error": e })),
     }
 }
 
@@ -106,6 +112,20 @@ pub fn serve(_state: Shared, _state_dir: &Path) -> std::io::Result<()> {
 /// Removes the socket when the service stops.
 pub fn forget(state_dir: &Path) {
     let _ = std::fs::remove_file(socket(state_dir));
+}
+
+/// Does the service run (and can it be asked)?
+#[must_use]
+pub fn is_running(state_dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(socket(state_dir)).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state_dir;
+        false
+    }
 }
 
 /// Asks the running service something.

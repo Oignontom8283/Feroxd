@@ -139,6 +139,21 @@ pub const CATALOG: &[Permission] = &[
         group: "terminal",
         includes: &[],
     },
+    Permission {
+        id: "devices.view",
+        group: "devices",
+        includes: &[],
+    },
+    Permission {
+        id: "devices.manage",
+        group: "devices",
+        includes: &["devices.view"],
+    },
+    Permission {
+        id: "devices.ssh",
+        group: "devices",
+        includes: &["devices.view"],
+    },
 ];
 
 /// What a new user may do: see how full the shares they may open are, and open them in the file explorer of the
