@@ -17,8 +17,17 @@ memory, the tasks and their lines, the logins.
 
 ## As a service
 
-If Feroxd stops, the service manager must start it again. With systemd, a unit like this does it, and also puts a
-ceiling on the memory so that a fault could never take the machine down with it:
+If Feroxd stops, the service manager must start it again. With systemd, the unit of the `contrib/systemd` folder of the
+repository does it, and also puts a ceiling on the memory so that a fault could never take the machine down with it:
+
+```
+cp contrib/systemd/feroxd.service /etc/systemd/system/
+cp contrib/systemd/feroxd-modules.conf /etc/modules-load.d/feroxd.conf
+systemctl daemon-reload
+systemctl enable --now feroxd
+```
+
+It contains:
 
 ```ini
 [Unit]
@@ -46,7 +55,8 @@ WantedBy=multi-user.target
 `systemctl reload feroxd` (like `feroxd reload`) makes the service read its files again.
 
 The terminal of the web interface inherits these limits: it cannot load kernel modules or change the clock. Do that over
-SSH.
+SSH. For the same reason the modules Feroxd needs (iSCSI, disk temperatures) are loaded at boot, by
+`feroxd-modules.conf`.
 
 Feroxd must run as root: it creates users, mounts volumes and drives the disks. The interface should only be reachable
 from your own network.

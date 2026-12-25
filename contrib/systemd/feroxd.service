@@ -1,0 +1,20 @@
+[Unit]
+Description=Feroxd NAS interface
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/feroxd --config /etc/feroxd/config.toml run
+Restart=on-failure
+ExecReload=/bin/kill -HUP $MAINPID
+RestartSec=5
+MemoryMax=64M
+# nothing the service starts can gain more rights than it has
+NoNewPrivileges=yes
+LockPersonality=yes
+ProtectControlGroups=yes
+# what a flaw in the service (or the terminal of the administrator) could never do: load kernel modules, set the clock,
+# restart the kernel, load BPF programs, change the security policy
+CapabilityBoundingSet=~CAP_SYS_MODULE CAP_SYS_TIME CAP_SYS_BOOT CAP_BPF CAP_PERFMON CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_AUDIT_CONTROL CAP_SYS_TTY_CONFIG CAP_SYS_PACCT CAP_WAKE_ALARM CAP_BLOCK_SUSPEND
+
+[Install]
+WantedBy=multi-user.target

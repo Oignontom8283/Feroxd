@@ -26,7 +26,8 @@ A share is what you want to open the same files from several machines. An iSCSI 
 
 Install it: **Settings**, services, **iSCSI (LIO, targetcli)** (or `apt install targetcli-fb`). The kernel must have the
 modules `target_core_mod`, `target_core_file` and `iscsi_target_mod`; those of Debian do. If they are missing, Feroxd
-says so when a target is made.
+says so when a target is made. The service cannot load modules itself: have them loaded at boot, as
+[service.md](service.md#as-a-service) shows.
 
 Stopping the service stops every iSCSI target of the machine, including any made by hand with `targetcli`.
 
