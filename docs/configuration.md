@@ -25,6 +25,16 @@ the address, the folders, the limits of logins and `web` take a restart. `feroxd
 tells whether it is acceptable. A setting that Feroxd does not know, or a value it cannot use, is an error: Feroxd
 does not start on a file it only half understands.
 
+## A copy of the configuration
+
+**Settings → Download a copy** (administrator only), or `feroxd config export FILE`, saves in one file the settings, the
+shares, the accounts of the interface, the keys, the certificates and the lists of Feroxd (backups, scheduled tasks,
+devices, VPN, iSCSI, firewall rules, share links). **Keep it as carefully as a password file: it holds the secrets.**
+
+**Restore**, or `feroxd config import FILE`, puts the files back; each one replaced is kept beside it as
+`NAME.before-restore`. Restart the service afterwards. Not in the copy: your files and disks, the accounts of the system
+(create the users first on a new machine), and whether the firewall is on (apply it again).
+
 ## Settings
 
 | Setting | Default | Meaning |

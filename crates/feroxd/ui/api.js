@@ -195,6 +195,7 @@ export const api = {
   disableSnmp: () => request("DELETE", "/api/snmp"),
   addSnmpUser: (name) => request("POST", "/api/snmp/users", { name }),
   removeSnmpUser: (name) => request("DELETE", `/api/snmp/users/${encodeURIComponent(name)}`),
+  restoreConfiguration: (copy) => request("POST", "/api/settings/restore", copy),
   firewall: () => request("GET", "/api/firewall"),
   firewallText: () => request("GET", "/api/firewall/text"),
   setFirewall: (settings) => request("PUT", "/api/firewall/settings", settings),

@@ -549,6 +549,8 @@ pub fn router(state: Shared) -> Router {
                 .put(settings_change)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route("/api/settings/backup", get(configuration_copy))
+        .route("/api/settings/restore", post(configuration_restore).layer(DefaultBodyLimit::max(crate::configbackup::MAX_SIZE)))
         .route("/api/samba", get(samba_overview))
         .route("/api/samba/enable", post(samba_enable))
         .route("/api/samba/settings", put(samba_settings))
@@ -1180,6 +1182,42 @@ async fn health(State(state): State<Shared>) -> Json<Health> {
         version: env!("CARGO_PKG_VERSION"),
         auth: state.credentials().method(),
     })
+}
+
+/// The copy of the configuration holds every secret of the machine: it is for the administrator alone.
+fn administrator(who: &Authed) -> Result<(), ApiError> {
+    who.deny_visitor()?;
+    if who.user != ADMIN {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "only the administrator may do this"));
+    }
+    Ok(())
+}
+
+async fn configuration_copy(State(state): State<Shared>, who: Authed) -> Result<Response, ApiError> {
+    administrator(&who)?;
+    blocking(move || {
+        let places = crate::configbackup::Places { config: &state.config_path, state_dir: &state.state_dir };
+        let text = crate::configbackup::export(&places).map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        state.journal.warn("settings", &format!("{} downloaded a copy of the configuration", who.user));
+        let headers = [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CONTENT_DISPOSITION, "attachment; filename=\"feroxd-configuration.json\""),
+            (header::CACHE_CONTROL, "no-store"),
+        ];
+        Ok((headers, text).into_response())
+    })
+    .await
+}
+
+async fn configuration_restore(State(state): State<Shared>, who: Authed, body: String) -> Result<Json<Changed>, ApiError> {
+    administrator(&who)?;
+    blocking(move || {
+        let places = crate::configbackup::Places { config: &state.config_path, state_dir: &state.state_dir };
+        let files = crate::configbackup::restore(&places, &body).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        state.journal.warn("settings", &format!("{} restored a copy of the configuration ({} files)", who.user, files.len()));
+        Ok(Json(Changed { ok: true, warning: None }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]

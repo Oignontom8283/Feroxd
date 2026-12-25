@@ -4706,3 +4706,22 @@ async fn the_vpn_gives_the_file_of_a_client_once_and_never_the_key_of_the_server
     assert_eq!(send(&app, request("DELETE", "/api/vpn/peers/phone", Some(&admin), None)).await.0, StatusCode::OK);
     assert_eq!(send(&app, get("/api/vpn/peers/phone/config", Some(&admin))).await.0, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_copy_of_the_configuration_is_for_the_administrator_alone() {
+    let (app, state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(send(&app, post_json("/api/users", &admin, user)).await.0, StatusCode::OK);
+    assert_eq!(give(&app, &admin, "anna", &["settings.view", "settings.manage"]).await, StatusCode::OK);
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    assert_eq!(body_text(&app, get("/api/settings/backup", Some(&anna))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(body_text(&app, get("/api/settings/backup", None)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, post_json("/api/settings/restore", &anna, serde_json::json!({}))).await.0, StatusCode::FORBIDDEN);
+    let (status, headers, copy) = body_text(&app, get("/api/settings/backup", Some(&admin))).await;
+    assert_eq!((status, headers[header::CACHE_CONTROL].to_str().unwrap()), (StatusCode::OK, "no-store"));
+    assert!(String::from_utf8(copy).unwrap().contains("feroxd_configuration"));
+    let (status, _, _) = send(&app, post_json("/api/settings/restore", &admin, serde_json::json!({ "files": {} }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    drop(state);
+}

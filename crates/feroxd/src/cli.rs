@@ -1218,6 +1218,52 @@ pub enum ConfigAction {
     Check,
     /// Create the file with a random administrator password if it does not exist
     Init,
+    /// Save all the settings, shares, accounts, keys and certificates in one file (it holds secrets)
+    Export {
+        /// The file to write (`-`: print it)
+        file: std::path::PathBuf,
+    },
+    /// Put back the files of such a copy; what is replaced is kept as NAME.before-restore
+    Import {
+        file: std::path::PathBuf,
+    },
+}
+
+fn config_export(cli: &Cli, file: &std::path::Path) -> ExitCode {
+    let done = load_config_quietly(&cli.config).and_then(|config| {
+        let places = crate::configbackup::Places { config: &cli.config, state_dir: &config.state_dir };
+        let text = crate::configbackup::export(&places)?;
+        if file.as_os_str() == "-" {
+            println!("{text}");
+            return Ok(());
+        }
+        crate::fsutil::write_private(file, &text).map_err(|e| format!("{}: {e}", file.display()))
+    });
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => fail(&e),
+    }
+}
+
+fn config_import(cli: &Cli, file: &std::path::Path) -> ExitCode {
+    let done = std::fs::read_to_string(file)
+        .map_err(|e| format!("{}: {e}", file.display()))
+        .and_then(|text| {
+            // the state folder of the machine as it is now; a broken configuration can be repaired this way too
+            let state_dir = load_config_quietly(&cli.config).unwrap_or_default().state_dir;
+            crate::configbackup::restore(&crate::configbackup::Places { config: &cli.config, state_dir: &state_dir }, &text)
+        });
+    match done {
+        Ok(files) => {
+            println!("{} files put back. Restart the service (systemctl restart feroxd) for them to apply.", files.len());
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(&e),
+    }
+}
+
+fn load_config_quietly(path: &std::path::Path) -> Result<crate::config::Config, String> {
+    crate::config::Config::load(path).map_err(|e| e.to_string())
 }
 
 /// Prints an error and returns the failure exit code.
@@ -1282,6 +1328,8 @@ pub fn main() -> ExitCode {
             ConfigAction::Show => config_show(&cli),
             ConfigAction::Check => config_check(&cli),
             ConfigAction::Init => config_init(&cli),
+            ConfigAction::Export { file } => config_export(&cli, file),
+            ConfigAction::Import { file } => config_import(&cli, file),
         },
         Command::Samba { action } => match action {
             SambaAction::Status => samba_status(&cli),

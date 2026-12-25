@@ -39,6 +39,7 @@ feroxd [--config FILE] [--json] COMMAND
 | `config show` | Prints the settings in force. Passwords are never printed. |
 | `config check` | Checks that the file is acceptable. Exit code `1` when it is not. |
 | `config init` | Creates the file with a random administrator password if it does not exist. An existing file is left alone. |
+| `config export FILE`, `config import FILE` | Saves all the settings, shares, accounts, keys and certificates in one file, and puts them back. |
 | `samba status` | The version of Samba found, what Feroxd allows with it, and whether Samba is prepared for Feroxd. |
 | `samba enable` | Prepares Samba once: `smb.conf` includes the file of the shares Feroxd manages. |
 | `samba set --signing` / `--no-signing` | Every exchange of Samba signed, or only when the client wants it (SMB 3 is always asked). |

@@ -5,7 +5,7 @@ import { h } from "../dom.js";
 import { t } from "../i18n.js";
 import { api } from "../api.js";
 import { panel, properties, notice, pageBar, button, toast, field, openDialog, checkbox } from "../components.js";
-import { can } from "../perm.js";
+import { can, whoAmI } from "../perm.js";
 
 export async function load() {
   const [settings, samba, updates, services, sftp, rsync] = await Promise.all([
@@ -375,8 +375,43 @@ function updatesPanel(updates, reload) {
   );
 }
 
+/** A copy of the whole configuration: taken away as a file, and put back from one. */
+function copyButtons() {
+  const file = h("input", { type: "file", accept: ".json,application/json", class: "offscreen", "aria-label": t("settings.copy_restore") });
+  file.addEventListener("change", () => {
+    const chosen = file.files[0];
+    file.value = "";
+    if (!chosen) return;
+    openDialog({
+      title: t("settings.copy_restore"),
+      body: h("p", {}, t("settings.copy_restore_text", { name: chosen.name })),
+      actions: [
+        {
+          label: t("settings.copy_restore"),
+          kind: "danger",
+          run: async () => {
+            let copy;
+            try {
+              copy = JSON.parse(await chosen.text());
+            } catch {
+              throw new Error(t("settings.copy_bad"));
+            }
+            await api.restoreConfiguration(copy);
+            toast(t("settings.copy_restored"));
+          },
+        },
+      ],
+    });
+  });
+  return [
+    button(t("settings.copy_download"), { iconName: "download", onClick: () => location.assign("/api/settings/backup") }),
+    button(t("settings.copy_restore"), { iconName: "upload", onClick: () => file.click() }),
+    file,
+  ];
+}
+
 export function render(data, { reload }) {
-  const root = h("div", { class: "page" }, pageBar(t("settings.title")));
+  const root = h("div", { class: "page" }, pageBar(t("settings.title"), ...(whoAmI().admin ? copyButtons() : [])));
   if (data.samba.status.support === "refused" || data.samba.status.support === "unknown") {
     root.append(notice("warn", "", data.samba.status.explanation));
   }

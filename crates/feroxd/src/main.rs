@@ -11,6 +11,7 @@ mod certs;
 mod cli;
 mod confblock;
 mod config;
+mod configbackup;
 mod dlna;
 mod control;
 mod daemon;
