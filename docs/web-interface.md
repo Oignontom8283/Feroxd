@@ -55,6 +55,8 @@ press on a chosen item opens its menu.
 | Backups | The scheduled backups and their snapshots. See [backups.md](backups.md). |
 | Scheduled tasks | Self-tests and checks of the disks and the arrays, backups, cleaning and updates that run by themselves. See [schedule.md](schedule.md). |
 | Devices | What is on the local network, with actions on each device (SSH, wake, ping, ports). See [devices.md](devices.md). |
+| Firewall | Which services are reached, and from where, with a way back if a change shuts you out. See [firewall.md](firewall.md). |
+| VPN | The WireGuard server and its clients. See [vpn.md](vpn.md). |
 | Terminal | A shell of the machine in the page (xterm.js), for who holds `terminal.use`. See [terminal.md](terminal.md). |
 | My account | Who you are, what you may do, and the form to change your password (for the administrator: the password of the configuration). It also holds the keys for programs: WebDAV and FTP, rsync, and [S3](s3.md). |
 
