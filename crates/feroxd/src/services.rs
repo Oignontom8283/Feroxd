@@ -87,6 +87,34 @@ pub const SERVICES: &[Service] = &[
         removable: true,
     },
     Service {
+        id: "nut",
+        tool: false,
+        label: "UPS (Network UPS Tools)",
+        programs: &["upsd", "/sbin/upsd"],
+        packages: &["nut-server", "nut-client"],
+        units: &["nut-server", "nut-monitor"],
+        removable: true,
+    },
+    Service {
+        id: "snmp",
+        tool: false,
+        label: "SNMP (net-snmp)",
+        programs: &["snmpd", "/usr/sbin/snmpd"],
+        packages: &["snmpd"],
+        units: &["snmpd"],
+        removable: true,
+    },
+    Service {
+        id: "ntp",
+        // installed only: whether the clock follows the network is a setting of the clock
+        tool: true,
+        label: "NTP (chrony)",
+        programs: &["chronyd", "/usr/sbin/chronyd"],
+        packages: &["chrony"],
+        units: &[],
+        removable: false,
+    },
+    Service {
         id: "archives",
         tool: true,
         label: "Archives (libarchive: zip, tar, 7z, rar)",
@@ -155,6 +183,84 @@ pub fn find(id: &str) -> Option<&'static Service> {
 
 fn ok(runner: &dyn Runner, program: &str, args: &[&str]) -> bool {
     runner.run(program, args, SHORT).is_ok_and(|o| o.success())
+}
+
+/// What can be asked of the service manager about one unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    /// Start it, now and with the machine.
+    Enable,
+    /// Stop it, now and with the machine.
+    Disable,
+    /// Stop it for a moment.
+    Stop,
+    /// Start it again with its new configuration.
+    Restart,
+    /// The same, but only if it runs.
+    RestartIfRunning,
+}
+
+/// The name the BSDs give to a service that systemd calls `unit`.
+fn rc_name(unit: &str) -> &str {
+    match unit {
+        "nut-server" => "nut",
+        "nut-monitor" => "nut_upsmon",
+        "chrony" => "chronyd",
+        other => other,
+    }
+}
+
+/// Asks the service manager for something: systemd where it is, the `service` command elsewhere (BSD, other Linux).
+///
+/// # Errors
+/// If there is no service manager, or it refuses.
+pub fn control(runner: &dyn Runner, verb: Verb, unit: &str) -> Result<(), String> {
+    let run = |program: &str, args: &[&str]| -> Result<bool, String> {
+        match runner.run(program, args, Duration::from_secs(120)) {
+            Ok(o) if o.success() => Ok(true),
+            Ok(o) => Err(format!("{program} {}: {}", args.join(" "), o.explanation())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("{program}: {e}")),
+        }
+    };
+    let words: &[&str] = match verb {
+        Verb::Enable => &["enable", "--now", unit],
+        Verb::Disable => &["disable", "--now", unit],
+        Verb::Stop => &["stop", unit],
+        Verb::Restart => &["restart", unit],
+        Verb::RestartIfRunning => &["try-restart", unit],
+    };
+    if run("systemctl", words)? {
+        return Ok(());
+    }
+    let name = rc_name(unit);
+    let steps: &[&str] = match verb {
+        Verb::Enable => &["enable", "start"],
+        Verb::Disable => &["stop", "disable"],
+        Verb::Stop => &["stop"],
+        Verb::Restart => &["restart"],
+        Verb::RestartIfRunning if ok(runner, "service", &[name, "status"]) => &["restart"],
+        Verb::RestartIfRunning => &[],
+    };
+    for step in steps {
+        if !run("service", &[name, step])? {
+            return Err(format!("this machine has no known service manager: {step} {name} by hand"));
+        }
+    }
+    Ok(())
+}
+
+/// Does the service run?
+pub fn is_active(runner: &dyn Runner, unit: &str) -> bool {
+    match runner.run("systemctl", &["is-active", "--quiet", unit], SHORT) {
+        Ok(o) => o.success(),
+        Err(_) => ok(runner, "service", &[rc_name(unit), "status"]),
+    }
+}
+
+/// Is one of the programs of this service there?
+pub fn is_installed(runner: &dyn Runner, id: &str) -> bool {
+    find(id).is_some_and(|s| s.programs.iter().any(|p| has_program(runner, p)))
 }
 
 /// Is this program installed?
@@ -412,6 +518,20 @@ mod tests {
                 .contains(&"apt-get remove -y samba samba-vfs-modules".to_owned()),
             "not purge: the configuration stays"
         );
+    }
+
+    #[test]
+    fn the_service_manager_is_systemd_or_the_service_command() {
+        let systemd = FakeRunner::new().on("systemctl", 0, "", "");
+        control(&systemd, Verb::RestartIfRunning, "chrony").unwrap();
+        assert_eq!(systemd.calls(), ["systemctl try-restart chrony"]);
+        let bsd = FakeRunner::new().on("service", 0, "", "");
+        control(&bsd, Verb::Enable, "nut-monitor").unwrap();
+        assert_eq!(bsd.calls()[1..], ["service nut_upsmon enable", "service nut_upsmon start"]);
+        assert!(is_active(&bsd, "snmpd"));
+        let refused = FakeRunner::new().on("systemctl", 1, "", "Unit x not found.");
+        assert!(control(&refused, Verb::Restart, "x").unwrap_err().contains("not found"));
+        assert!(control(&FakeRunner::new(), Verb::Stop, "x").is_err());
     }
 
     #[test]

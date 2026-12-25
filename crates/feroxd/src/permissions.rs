@@ -120,6 +120,31 @@ pub const CATALOG: &[Permission] = &[
         includes: &["vpn.view"],
     },
     Permission {
+        id: "ups.view",
+        group: "ups",
+        includes: &[],
+    },
+    Permission {
+        id: "ups.manage",
+        group: "ups",
+        includes: &["ups.view"],
+    },
+    Permission {
+        id: "snmp.manage",
+        group: "snmp",
+        includes: &[],
+    },
+    Permission {
+        id: "time.view",
+        group: "time",
+        includes: &[],
+    },
+    Permission {
+        id: "time.manage",
+        group: "time",
+        includes: &["time.view"],
+    },
+    Permission {
         id: "settings.view",
         group: "settings",
         includes: &[],

@@ -84,6 +84,12 @@ pub struct AppState {
     pub samba_files: (PathBuf, PathBuf),
     /// The Linux lists of users and groups.
     pub account_files: (PathBuf, PathBuf),
+    /// The folder of the configuration of Network UPS Tools, and the last state of the UPS.
+    pub nut_dir: PathBuf,
+    pub ups: crate::ups::Monitor,
+    /// The files of the SNMP agent, and those of the clock.
+    pub snmp_files: crate::snmp::Files,
+    pub time_files: crate::timesync::Files,
     /// When the daemon started.
     pub started: Instant,
     /// The places that must never be altered: the running system and Feroxd's own files.
@@ -377,6 +383,10 @@ impl AppState {
                 PathBuf::from(crate::accounts::DEFAULT_PASSWD),
                 PathBuf::from(crate::accounts::DEFAULT_GROUP),
             ),
+            nut_dir: crate::ups::standard_dir(),
+            ups: crate::ups::Monitor::default(),
+            snmp_files: crate::snmp::Files::standard(),
+            time_files: crate::timesync::Files::standard(),
             started: Instant::now(),
             anchors,
             last_warnings: Mutex::new(Vec::new()),
@@ -625,6 +635,9 @@ pub fn router(state: Shared) -> Router {
         .merge(schedule::routes())
         .merge(firewall::routes())
         .merge(wireguard::routes())
+        .merge(ups::routes())
+        .merge(snmp::routes())
+        .merge(time::routes())
         .merge(linkshare::routes())
         .merge(terminal::routes())
         .merge(devices::routes())
@@ -4348,6 +4361,9 @@ mod backups;
 mod schedule;
 mod devices;
 mod firewall;
+mod snmp;
+mod time;
+mod ups;
 mod recovery;
 pub use recovery::{check_base as check_link_base, url_of as link_url};
 mod signin;

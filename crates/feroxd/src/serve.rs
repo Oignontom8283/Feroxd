@@ -294,6 +294,15 @@ pub fn run(config_path: &Path) -> ExitCode {
                 tokio::time::sleep(Duration::from_secs(6 * 3600 - 600)).await;
             }
         });
+        // twice a minute, when a UPS is configured: did the power fail, is it back?
+        let ups_watch = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(crate::ups::POLL).await;
+                let shared = ups_watch.clone();
+                let _ = tokio::task::spawn_blocking(move || crate::ups::watch(&shared)).await;
+            }
+        });
         let warming = state.clone();
         tokio::task::spawn_blocking(move || crate::api::warm_up(&warming));
         // every hour: the uploads nobody went on with for a day are given up, the recycle bins are emptied of what is old

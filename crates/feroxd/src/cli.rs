@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+mod monitoring;
+
 /// Feroxd, a small NAS manager.
 #[derive(Parser, Debug)]
 #[command(name = "feroxd", version, about, arg_required_else_help = true)]
@@ -186,6 +188,21 @@ pub enum Command {
     Vpn {
         #[command(subcommand)]
         action: VpnAction,
+    },
+    /// The UPS that keeps the machine running when the power fails
+    Ups {
+        #[command(subcommand)]
+        action: monitoring::UpsAction,
+    },
+    /// SNMP: a monitoring program of the network reads the state of the machine
+    Snmp {
+        #[command(subcommand)]
+        action: monitoring::SnmpAction,
+    },
+    /// The clock: its time zone, and the servers it follows
+    Time {
+        #[command(subcommand)]
+        action: monitoring::TimeAction,
     },
     /// The automatic updates of the packages
     Update {
@@ -1433,6 +1450,9 @@ pub fn main() -> ExitCode {
         Command::Devices { action } => devices_command(&cli, action),
         Command::Firewall { action } => firewall_command(&cli, action),
         Command::Vpn { action } => vpn_command(&cli, action),
+        Command::Ups { action } => monitoring::ups(&cli, action),
+        Command::Snmp { action } => monitoring::snmp(&cli, action),
+        Command::Time { action } => monitoring::time(&cli, action),
         Command::Update { action } => match action {
             UpdateAction::Status => update_status(&cli),
             UpdateAction::Run => update_run(&cli),

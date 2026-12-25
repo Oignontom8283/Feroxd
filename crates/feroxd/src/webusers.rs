@@ -215,7 +215,7 @@ struct FileContent {
 }
 
 /// The widgets the home page can show, in the order of the default layout.
-pub const HOME_WIDGETS: [&str; 14] = [
+pub const HOME_WIDGETS: [&str; 15] = [
     "my_shares",
     "uptime",
     "load",
@@ -230,10 +230,11 @@ pub const HOME_WIDGETS: [&str; 14] = [
     "fans",
     "last_alert",
     "last_update",
+    "ups",
 ];
 
 /// The widgets shown to somebody who never chose.
-pub const DEFAULT_HOME: [&str; 9] = [
+pub const DEFAULT_HOME: [&str; 10] = [
     "my_shares",
     "uptime",
     "cpu_graph",
@@ -243,6 +244,7 @@ pub const DEFAULT_HOME: [&str; 9] = [
     "temperatures",
     "fans",
     "last_alert",
+    "ups",
 ];
 
 /// Checks a list of widgets somebody wants to see.
