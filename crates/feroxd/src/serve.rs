@@ -127,6 +127,7 @@ pub fn run(config_path: &Path) -> ExitCode {
     if let Some(inner) = Arc::get_mut(&mut state) {
         inner.updates = config.updates.clone();
         inner.set_notify(config.notify());
+        inner.iscsi_bind = config.iscsi_bind;
         inner.sessions = crate::auth::Sessions::from_settings(config.session, config.session_hours)
             .with_store(config.state_dir.join("sessions"));
         inner.state_dir = config.state_dir.clone();
@@ -275,6 +276,24 @@ pub fn run(config_path: &Path) -> ExitCode {
                     }
                     told = problem;
                 }
+            }
+        });
+        // every minute: the kernel forgets the iSCSI targets when the machine or the service stops, and a volume may be
+        // mounted late. It costs a few reads when nothing is missing; the same problem is told once
+        let targets = state.clone();
+        tokio::spawn(async move {
+            let mut told: Vec<String> = Vec::new();
+            loop {
+                let shared = targets.clone();
+                if let Ok(now) =
+                    tokio::task::spawn_blocking(move || crate::api::iscsi::of(&shared).sync()).await
+                {
+                    for problem in now.iter().filter(|p| !told.contains(p)) {
+                        targets.journal.warn("iscsi", problem);
+                    }
+                    told = now;
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
             }
         });
         // every six hours: does a disk report a problem? It is told once, to the notification address

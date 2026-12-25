@@ -68,6 +68,7 @@ pub struct AppState {
     pub updates: crate::config::UpdatesConfig,
     /// Where messages are sent, and which (it can change on reload).
     notify: RwLock<crate::notify::Settings>,
+    pub iscsi_bind: std::net::IpAddr,
     pub state_dir: PathBuf,
     /// The devices of the local network.
     pub devices: crate::devices::Registry,
@@ -367,6 +368,7 @@ impl AppState {
             metrics: crate::metrics::Metrics::new(),
             updates: crate::config::UpdatesConfig::default(),
             notify: RwLock::new(crate::notify::Settings::default()),
+            iscsi_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             state_dir: PathBuf::from("/var/lib/feroxd"),
             devices: crate::devices::Registry::default(),
             fstab: PathBuf::from(crate::storage::FSTAB),
@@ -638,6 +640,7 @@ pub fn router(state: Shared) -> Router {
         .merge(ups::routes())
         .merge(snmp::routes())
         .merge(time::routes())
+        .merge(iscsi::routes())
         .merge(linkshare::routes())
         .merge(terminal::routes())
         .merge(devices::routes())
@@ -1881,6 +1884,15 @@ async fn service_act(
                         Ok(o) => o.warnings.iter().for_each(|w| task.log(w)),
                         Err(e) => task.log(&e),
                     }
+                }
+                // iSCSI too: its targets are given to the kernel again
+                if service.id == "iscsi"
+                    && matches!(
+                        action,
+                        crate::services::Action::Install | crate::services::Action::Start
+                    )
+                {
+                    iscsi::of(&shared).sync().iter().for_each(|w| task.log(w));
                 }
                 task.succeed();
             }
@@ -4364,6 +4376,7 @@ mod firewall;
 mod snmp;
 mod time;
 mod ups;
+pub(crate) mod iscsi;
 mod recovery;
 pub use recovery::{check_base as check_link_base, url_of as link_url};
 mod signin;

@@ -204,6 +204,11 @@ pub enum Command {
         #[command(subcommand)]
         action: monitoring::TimeAction,
     },
+    /// iSCSI targets: a disk image of a volume, given over the network as a disk
+    Iscsi {
+        #[command(subcommand)]
+        action: IscsiAction,
+    },
     /// The automatic updates of the packages
     Update {
         #[command(subcommand)]
@@ -843,6 +848,59 @@ pub enum VpnAction {
     PeerRemove { name: String },
 }
 
+/// What to do with the iSCSI targets.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum IscsiAction {
+    /// The targets, who may connect and who is connected
+    List,
+    /// Make a target and its image /srv/volumes/VOLUME/iscsi/NAME.img, and print its password (once)
+    Create {
+        /// Its name (a-z, 0-9, -)
+        name: String,
+        /// The volume that holds the image
+        #[arg(long)]
+        volume: String,
+        /// The size of the disk (500M, 100G, 2T)
+        #[arg(long, required_unless_present = "existing")]
+        size: Option<String>,
+        /// Use the image that is already there
+        #[arg(long, conflicts_with = "size")]
+        existing: bool,
+        /// A machine that may connect, by its IQN (can be repeated)
+        #[arg(long = "initiator", required_unless_present = "allow_any")]
+        initiators: Vec<String>,
+        /// Any machine that knows the password may connect
+        #[arg(long, conflicts_with = "initiators")]
+        allow_any: bool,
+        /// The CHAP user (the name of the target if not given)
+        #[arg(long, default_value = "")]
+        user: String,
+    },
+    /// Serve a target again
+    Enable { name: String },
+    /// Stop serving a target (it is kept)
+    Disable { name: String },
+    /// Replace the list of the machines that may connect
+    Allow {
+        name: String,
+        /// A machine that may connect, by its IQN (can be repeated)
+        #[arg(long = "initiator", required_unless_present = "allow_any")]
+        initiators: Vec<String>,
+        /// Any machine that knows the password may connect
+        #[arg(long, conflicts_with = "initiators")]
+        allow_any: bool,
+    },
+    /// Give a target a new password, and print it (once)
+    NewSecret { name: String },
+    /// Remove a target. Its image stays, unless --delete-image
+    Remove {
+        name: String,
+        /// Delete the image too: what the disk holds is lost
+        #[arg(long)]
+        delete_image: bool,
+    },
+}
+
 /// What to do with the automatic updates.
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum UpdateAction {
@@ -1440,6 +1498,7 @@ pub fn main() -> ExitCode {
             }
         },
         Command::Backup { action } => backup_command(&cli, action),
+        Command::Iscsi { action } => iscsi_command(&cli, action),
         Command::Link { action } => link_command(&cli, action),
         Command::Schedule { action } => schedule_command(&cli, action),
         Command::Notify { action: NotifyAction::Test } => notify_test(&cli),
@@ -4099,6 +4158,88 @@ fn vpn_status(cli: &Cli, vpn: &crate::wireguard::Vpn) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+fn iscsi_command(cli: &Cli, action: &IscsiAction) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let runner = RealRunner::new();
+    let volumes = Path::new(crate::storage::VOLUMES_DIR);
+    let iscsi = crate::iscsi::Iscsi::new(&runner, &config.state_dir, volumes, config.iscsi_bind);
+    let journal = serve::open_journal(&config);
+    let done = |text: &str, warning: Option<String>| {
+        journal.info("iscsi", &format!("{text} (command line)"));
+        print_applied(cli, text, warning.as_ref(), serde_json::json!({}));
+        ExitCode::SUCCESS
+    };
+    let password = |text: &str, made: &crate::iscsi::Made| {
+        journal.info("iscsi", &format!("{text} (command line)"));
+        let shown = format!("{text}\naddress:  {}\nuser:     {}\npassword: {}", made.iqn, made.user, made.secret);
+        let extra = serde_json::json!({ "iqn": made.iqn, "user": made.user, "secret": made.secret });
+        print_applied(cli, &shown, made.warning.as_ref(), extra);
+        ExitCode::SUCCESS
+    };
+    let result = match action {
+        IscsiAction::List => {
+            let all = iscsi.views();
+            if cli.json {
+                print_json(&all);
+                return ExitCode::SUCCESS;
+            }
+            if all.is_empty() {
+                println!("no iSCSI target");
+            }
+            for t in &all {
+                println!(
+                    "{}: {} {} ({} used), {}; {}{}",
+                    t.name,
+                    t.iqn,
+                    human_size(t.size),
+                    t.used.map_or_else(|| "NO IMAGE".to_owned(), human_size),
+                    if !t.enabled { "off" } else if t.served { "served" } else { "NOT SERVED" },
+                    if t.initiators.is_empty() { "any initiator".to_owned() } else { t.initiators.join(", ") },
+                    if t.connected.is_empty() { String::new() } else { format!("; connected: {}", t.connected.join(", ")) },
+                );
+            }
+            return ExitCode::SUCCESS;
+        }
+        IscsiAction::Create { name, volume, size, existing, initiators, allow_any, user } => {
+            let size = match size.as_deref().map(crate::quota::parse_size).transpose() {
+                Ok(s) => s.unwrap_or(0),
+                Err(e) => return report_error(cli, &e),
+            };
+            let request = crate::iscsi::Request {
+                name: name.clone(),
+                volume: volume.clone(),
+                size,
+                initiators: initiators.clone(),
+                allow_any: *allow_any,
+                user: user.clone(),
+                existing: *existing,
+            };
+            let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+            iscsi.create(&request, &host).map(|m| password(&format!("iSCSI target {name} created"), &m))
+        }
+        IscsiAction::Enable { name } => {
+            iscsi.enable(name, true).map(|w| done(&format!("iSCSI target {name} turned on"), w))
+        }
+        IscsiAction::Disable { name } => {
+            iscsi.enable(name, false).map(|w| done(&format!("iSCSI target {name} turned off"), w))
+        }
+        IscsiAction::Allow { name, initiators, allow_any } => iscsi
+            .allow(name, initiators, *allow_any)
+            .map(|w| done(&format!("initiators of the iSCSI target {name} changed"), w)),
+        IscsiAction::NewSecret { name } => {
+            iscsi.renew_secret(name).map(|m| password(&format!("new password for the iSCSI target {name}"), &m))
+        }
+        IscsiAction::Remove { name, delete_image } => iscsi.remove(name, *delete_image).map(|()| {
+            let image = if *delete_image { "with its image" } else { "its image stays" };
+            done(&format!("iSCSI target {name} removed, {image}"), None)
+        }),
+    };
+    result.unwrap_or_else(|e| report_error(cli, &e))
 }
 
 fn update_run(cli: &Cli) -> ExitCode {

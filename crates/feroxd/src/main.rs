@@ -23,6 +23,7 @@ mod fsutil;
 mod ftp;
 mod lan;
 mod limits;
+mod iscsi;
 mod links;
 mod machine;
 mod metrics;

@@ -206,6 +206,8 @@ pub struct Config {
     pub notify_mail_username: String,
     /// Its password. Only this file has it.
     pub notify_mail_password: Option<Secret>,
+    /// The address the iSCSI targets are served on (port 3260).
+    pub iscsi_bind: std::net::IpAddr,
     /// Answer WS-Discovery: the machine in the "Network" of Windows Explorer.
     pub wsd: bool,
     /// Where FTP listens, while a share is served by it.
@@ -269,6 +271,7 @@ impl Default for Config {
             notify_mail_to: Vec::new(),
             notify_mail_username: String::new(),
             notify_mail_password: None,
+            iscsi_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
             wsd: true,
             ftp_bind: "0.0.0.0:21".to_owned(),
             ftp_passive_ports: "30000-30099".to_owned(),
@@ -691,6 +694,8 @@ pub struct Settings {
     pub notify_mail_username: String,
     /// Whether the password of the server is in the file (never the password itself).
     pub notify_mail_password_set: bool,
+    /// The address the iSCSI targets are served on.
+    pub iscsi_bind: std::net::IpAddr,
     /// WS-Discovery is answered.
     pub wsd: bool,
     /// Where FTP listens.
@@ -755,6 +760,7 @@ impl Config {
             notify_mail_to: self.notify_mail_to.clone(),
             notify_mail_username: self.notify_mail_username.clone(),
             notify_mail_password_set: self.notify_mail_password.is_some(),
+            iscsi_bind: self.iscsi_bind,
             wsd: self.wsd,
             ftp_bind: self.ftp_bind.clone(),
             ftp_passive_ports: self.ftp_passive_ports.clone(),
@@ -899,6 +905,11 @@ password = \"{password}\"
 # devices_scan_minutes = 5
 # devices_ports = \"22,53,80,139,443,445,554,631,1883,3389,5900,8006,8080,8123,8443,32400\"
 # devices_alert_new = true
+
+
+# The address the iSCSI targets are served on (port 3260): 0.0.0.0 is every address of the machine, 127.0.0.1 none of
+# the network. iSCSI is not encrypted: give the address of a private network if there is one.
+# iscsi_bind = \"0.0.0.0\"
 "
     )
 }
@@ -966,6 +977,7 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("notify_mail_from", true),
     ("notify_mail_to", true),
     ("notify_mail_username", true),
+    ("iscsi_bind", false),
     ("wsd", true),
     ("ftp_bind", true),
     ("ftp_passive_ports", true),

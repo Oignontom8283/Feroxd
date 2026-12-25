@@ -59,6 +59,7 @@ press on a chosen item opens its menu.
 | VPN | The WireGuard server and its clients. See [vpn.md](vpn.md). |
 | UPS | The battery that keeps the machine running, and turning off cleanly. See [ups.md](ups.md). |
 | Time and SNMP | The clock and its servers ([time.md](time.md)), and the monitoring agent ([snmp.md](snmp.md)). |
+| iSCSI | The disks given to other machines over the network, who may connect and who is connected. See [iscsi.md](iscsi.md). |
 | Terminal | A shell of the machine in the page (xterm.js), for who holds `terminal.use`. See [terminal.md](terminal.md). |
 | My account | Who you are, what you may do, and the form to change your password (for the administrator: the password of the configuration). It also holds the keys for programs: WebDAV and FTP, rsync, and [S3](s3.md). |
 
