@@ -17,6 +17,7 @@ use std::time::Duration;
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/api/terminal", post(open))
+        .route("/api/terminal/ssh-keys", get(ssh_keys))
         .route("/api/terminal/{id}", get(output).delete(close))
         .route("/api/terminal/{id}/input", post(input))
         .route("/api/terminal/{id}/size", post(resize))
@@ -27,6 +28,16 @@ pub fn routes() -> Router<Shared> {
 struct Size {
     cols: u16,
     rows: u16,
+}
+
+/// The size of the page, and what to connect to with SSH (nothing: a shell of this machine).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Open {
+    cols: u16,
+    rows: u16,
+    #[serde(default)]
+    ssh: Option<crate::devices::ssh::Request>,
 }
 
 #[derive(Serialize)]
@@ -41,29 +52,29 @@ fn bad(e: impl Into<String>) -> ApiError {
 async fn open(
     State(state): State<Shared>,
     who: Authed,
-    Json(size): Json<Size>,
+    Json(body): Json<Open>,
 ) -> Result<Json<Opened>, ApiError> {
+    who.deny_visitor()?;
     who.require(&state, "terminal.use")?;
-    let passwd = std::fs::read_to_string(&state.account_files.0).unwrap_or_default();
-    let account = match terminal::account_in(&passwd, &who.user) {
-        Some(a) if who.user != ADMIN => a,
-        // the administrator of Feroxd is no account of the machine: the service's own identity, root
-        _ if who.user == ADMIN => terminal::Account {
-            uid: None,
-            gid: None,
-            name: "root".to_owned(),
-            home: "/root".to_owned(),
-            shell: "/bin/bash".to_owned(),
-        },
-        _ => {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "this account has no account on the machine: there is no shell to run as it",
-            ));
+    if body.ssh.is_some() {
+        who.require(&state, "devices.ssh")?;
+    }
+    let account = account_of(&state, &who)?;
+    let (program, what) = match &body.ssh {
+        None => (terminal::Program::Shell, "a terminal".to_owned()),
+        Some(request) => {
+            let (home, request) = (account.home.clone(), request.clone());
+            let what = format!("SSH to {}", request.target());
+            let args = super::blocking(move || {
+                let keys = crate::devices::ssh::private_keys(&home);
+                request.arguments(&home, &keys).map_err(bad)
+            })
+            .await?;
+            (terminal::Program::Ssh(args), what)
         }
     };
     let user = who.user.clone();
-    let id = tokio::task::spawn_blocking(move || terminal::open(&user, &account, size.cols, size.rows))
+    let id = tokio::task::spawn_blocking(move || terminal::open(&user, &account, &program, body.cols, body.rows))
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| match e {
@@ -72,8 +83,37 @@ async fn open(
         })?;
     state
         .journal
-        .warn("terminal", &format!("{} opened a terminal", who.user));
+        .warn("terminal", &format!("{} opened {what}", who.user));
     Ok(Json(Opened { id }))
+}
+
+/// The private keys the person has in `~/.ssh`, by name.
+async fn ssh_keys(State(state): State<Shared>, who: Authed) -> Result<Json<Vec<String>>, ApiError> {
+    who.deny_visitor()?;
+    who.require(&state, "terminal.use")?;
+    who.require(&state, "devices.ssh")?;
+    let home = account_of(&state, &who)?.home;
+    super::blocking(move || Ok(Json(crate::devices::ssh::private_keys(&home)))).await
+}
+
+/// The account of the machine that the programs of this person run as.
+fn account_of(state: &super::AppState, who: &Authed) -> Result<terminal::Account, ApiError> {
+    let passwd = std::fs::read_to_string(&state.account_files.0).unwrap_or_default();
+    match terminal::account_in(&passwd, &who.user) {
+        Some(a) if who.user != ADMIN => Ok(a),
+        // the administrator of Feroxd is no account of the machine: the service's own identity, root
+        _ if who.user == ADMIN => Ok(terminal::Account {
+            uid: None,
+            gid: None,
+            name: "root".to_owned(),
+            home: "/root".to_owned(),
+            shell: "/bin/bash".to_owned(),
+        }),
+        _ => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "this account has no account on the machine: there is no shell to run as it",
+        )),
+    }
 }
 
 #[derive(Deserialize)]
