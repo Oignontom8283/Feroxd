@@ -58,6 +58,8 @@ fn unit_text(cards: &[String], board: bool) -> String {
     }
     if board {
         // no power saving that would deafen the card, no timed wake-up
+        // after a power cut nothing is armed any more: the board then starts by itself when the power returns
+        out.push_str("ExecStart=-qcontrol eup off\nExecStart=-qcontrol autopower on\n");
         out.push_str("ExecStart=-qcontrol wol off\nExecStop=-qcontrol eup off\nExecStop=-qcontrol rtc off\n");
     }
     for card in cards {
@@ -157,6 +159,7 @@ impl<'a> Wol<'a> {
             self.run("systemctl", &["daemon-reload"])?;
             if board {
                 self.run("qcontrol", &["wol", "off"])?;
+                self.run("qcontrol", &["autopower", "off"])?;
             }
             return Ok(());
         }
@@ -209,7 +212,7 @@ mod tests {
     #[test]
     fn a_qnap_board_is_told_and_stays_disarmed_while_it_runs() {
         let text = unit_text(&["eth0".to_owned()], true);
-        for line in ["ExecStart=ethtool -s eth0 wol d", "ExecStop=ethtool -s eth0 wol g", "ExecStop=-qcontrol wol on", "ExecStop=-qcontrol eup off", "ExecStart=-qcontrol wol off"] {
+        for line in ["ExecStart=ethtool -s eth0 wol d", "ExecStop=ethtool -s eth0 wol g", "ExecStop=-qcontrol wol on", "ExecStop=-qcontrol eup off", "ExecStart=-qcontrol wol off", "ExecStart=-qcontrol autopower on"] {
             assert!(text.lines().any(|l| l == line), "{line}\n{text}");
         }
     }
