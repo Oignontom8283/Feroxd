@@ -270,7 +270,7 @@ export function openFloating({ title, body, tools = null, footer = null, width =
   });
   document.body.append(win);
   movable(win, win.querySelector("header"));
-  return { win, body: content, close, setTitle: (text) => (titleEl.textContent = text) };
+  return { win, body: content, close, front, setTitle: (text) => (titleEl.textContent = text) };
 }
 
 export function openDialog({ title, body, actions, onClose }) {

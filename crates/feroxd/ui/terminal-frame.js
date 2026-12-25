@@ -168,10 +168,17 @@ async function stop() {
   say(t("terminal.ended"));
 }
 
+// a path dropped on the terminal is typed there; nothing presses Enter
+window.frameElement?.addEventListener("feroxd:insert", (e) => {
+  type(e.detail);
+  term?.focus();
+});
+
 if (GIVEN) bar.remove();
 bar.append(
   h("button", { type: "button", class: "btn", onclick: async () => { await stop(); term?.reset(); await start(); } }, t("terminal.new")),
   h("button", { type: "button", class: "btn", onclick: () => stop() }, t("terminal.close")),
+  h("button", { type: "button", class: "btn", onclick: () => window.frameElement?.dispatchEvent(new Event("feroxd:window", { bubbles: true })) }, t("terminal.window")),
 );
 ctrlKey.addEventListener("click", () => {
   sticky = !sticky;

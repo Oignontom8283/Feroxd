@@ -828,6 +828,8 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .more-options { margin-top: 4px; }
 .more-options summary { padding: 4px 0; cursor: pointer; color: var(--link); }
 .term-win .float-body { display: flex; overflow: hidden; background: #1b1d1f; }
+.fx-win .float-body { display: flex; overflow: hidden; }
+.fx-win .float-body > .explorer { flex: 1; min-width: 0; min-height: 0; margin: 0; }
 @media (max-width: 800px) {
   .dev-search { flex: 1 1 140px; width: auto; }
 }
