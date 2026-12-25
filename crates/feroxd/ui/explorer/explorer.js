@@ -24,6 +24,7 @@ import { pickSink } from "../transfer/sinks.js";
 import * as history from "./undo.js";
 import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, previewPane, IMAGE } from "./viewers.js";
 import { focusShare } from "../pages/shares.js";
+import { openLinkDialog } from "../pages/links.js";
 
 /** What was cut or copied: {share, paths, cut}. Kept while the person moves. */
 let clip = null;
@@ -846,6 +847,7 @@ export function explorerView(data, ctx) {
     items.push({ label: t("files.cut"), iconName: "cut", disabled: !canWrite, reason: readOnly, onClick: actions.cut });
     items.push({ label: t("files.copy"), iconName: "copy", onClick: actions.copy });
     if (n === 1 && e.kind === "dir" && clip) items.push({ label: t("files.paste_into"), iconName: "paste", disabled: !canWrite, reason: readOnly, onClick: () => actions.paste(pathOf(e)) });
+    if (!pick && n === 1 && can("links.use") && ["file", "dir"].includes(e.kind)) items.push({ label: t("links.share_by_link"), iconName: "network", onClick: () => openLinkDialog({ share, path: pathOf(e), kind: e.kind }) });
     if (shareInfo.host) items.push({ label: t("files.copy_network_path"), iconName: "network", onClick: actions.copyNetworkPath });
     items.push({ separator: true });
     items.push({ label: t("files.delete"), iconName: "trash", danger: true, disabled: !canWrite, reason: readOnly, onClick: actions.remove });

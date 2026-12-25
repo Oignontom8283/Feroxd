@@ -4189,3 +4189,75 @@ async fn backups_are_saved_listed_and_removed_through_the_api() {
     let (status, _, _) = send(&app, request("DELETE", "/api/backups/docs", Some(&admin), None)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_link_gives_a_file_or_a_folder_to_whoever_has_the_address_within_its_limits() {
+    let (app, state, dir) = accounts_app();
+    let folder = dir.path().join("photos");
+    std::fs::create_dir_all(folder.join("2024")).unwrap();
+    std::fs::write(folder.join("a.txt"), "hello").unwrap();
+    std::fs::write(dir.path().join("outside.txt"), "no").unwrap();
+    let photos = crate::shares::ShareDef {
+        name: "Photos".to_owned(),
+        path: folder.display().to_string(),
+        description: String::new(),
+        services: vec!["smb".to_owned()],
+        guest: false,
+        access: Default::default(),
+        recycle: true,
+        smb_encrypt: true,
+        time_machine: false,
+        nfs_clients: std::collections::BTreeMap::new(),
+        nfs_squash: crate::nfs::Squash::Root,
+        webdav_port: None,
+        enabled: true,
+        quota: None,
+    };
+    state.shares.save(&[photos]).unwrap();
+    let admin = logged_in(&app).await;
+    let make = |body: Value| post_json("/api/share-links", &admin, body);
+
+    // a file, one download
+    let (status, _, file) = send(&app, make(serde_json::json!({ "share": "Photos", "path": "a.txt", "mode": "read", "max_downloads": 1 }))).await;
+    assert_eq!(status, StatusCode::OK, "{file}");
+    let token = file["token"].as_str().unwrap().to_owned();
+    let (_, _, info) = send(&app, get(&format!("/api/public/{token}"), None)).await;
+    assert_eq!((info["kind"].as_str(), info["remaining"].as_u64()), (Some("file"), Some(1)));
+    let (status, headers, bytes) = body_text(&app, get(&format!("/api/public/{token}/raw"), None)).await;
+    assert_eq!((status, bytes.as_slice()), (StatusCode::OK, b"hello".as_slice()));
+    assert!(headers[header::CONTENT_DISPOSITION].to_str().unwrap().starts_with("attachment"));
+    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(send(&app, get(&format!("/api/public/{token}/raw"), None)).await.0, StatusCode::GONE);
+
+    // a folder to read and to send to: nothing outside it, nothing replaced
+    let (_, _, dirlink) = send(&app, make(serde_json::json!({ "share": "Photos", "path": "2024", "mode": "both" }))).await;
+    let t2 = dirlink["token"].as_str().unwrap().to_owned();
+    let put = |name: &str| {
+        Request::builder().method("PUT").uri(format!("/api/public/{t2}/upload?name={name}")).body(Body::from("sent")).unwrap()
+    };
+    assert_eq!(body_text(&app, put("new.txt")).await.0, StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(folder.join("2024/new.txt")).unwrap(), "sent");
+    assert_eq!(body_text(&app, put("new.txt")).await.0, StatusCode::CONFLICT);
+    assert_eq!(body_text(&app, put("..%2Fx.txt")).await.0, StatusCode::BAD_REQUEST);
+    let (_, _, listed) = send(&app, get(&format!("/api/public/{t2}"), None)).await;
+    assert_eq!(listed["entries"][0]["name"], "new.txt");
+    for up in ["..%2Fa.txt", "..%2F..%2Foutside.txt", "%2Fa.txt"] {
+        let (status, _, _) = body_text(&app, get(&format!("/api/public/{t2}/raw?path={up}"), None)).await;
+        assert!(status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND, "{up}: {status}");
+    }
+
+    // a link that only reads cannot receive; an unknown address is nothing; a link that is turned off ends
+    let (_, _, readonly) = send(&app, make(serde_json::json!({ "share": "Photos", "path": "2024", "mode": "read" }))).await;
+    let t3 = readonly["token"].as_str().unwrap().to_owned();
+    let up = Request::builder().method("PUT").uri(format!("/api/public/{t3}/upload?name=z")).body(Body::from("x")).unwrap();
+    assert_eq!(body_text(&app, up).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(&app, get("/api/public/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", None)).await.0, StatusCode::NOT_FOUND);
+    let off = request("PUT", &format!("/api/share-links/{t3}"), Some(&admin), Some(serde_json::json!({ "enabled": false })));
+    assert_eq!(send(&app, off).await.0, StatusCode::OK);
+    assert_eq!(send(&app, get(&format!("/api/public/{t3}"), None)).await.0, StatusCode::GONE);
+    let (_, _, mine) = send(&app, get("/api/share-links", Some(&admin))).await;
+    assert_eq!(mine.as_array().unwrap().len(), 3);
+    // a file cannot be offered to receive
+    let (status, _, _) = send(&app, make(serde_json::json!({ "share": "Photos", "path": "a.txt", "mode": "both" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

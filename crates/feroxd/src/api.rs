@@ -579,6 +579,7 @@ pub fn router(state: Shared) -> Router {
         .merge(recovery::routes())
         .merge(keys::routes())
         .merge(backups::routes())
+        .merge(linkshare::routes())
         .merge(terminal::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
@@ -3954,6 +3955,8 @@ async fn user_remove(
     if result.is_ok() {
         sessions.sessions.revoke_user(&who_gone);
         crate::terminal::close_all_of(&who_gone);
+        let _ = crate::appkeys::AppKeys::in_dir(&sessions.state_dir).revoke_all(&who_gone);
+        crate::sharelinks::Store::in_dir(&sessions.state_dir).remove_of(&who_gone);
         crate::webdav::remembered().forget_all();
     }
     result
@@ -4020,6 +4023,7 @@ async fn member_remove(
 
 pub(crate) mod files;
 mod keys;
+mod linkshare;
 mod backups;
 mod recovery;
 pub use recovery::{check_base as check_link_base, url_of as link_url};

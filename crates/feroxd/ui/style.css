@@ -775,3 +775,16 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .smart-table th, .smart-table td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line, #ccc); overflow-wrap: anywhere; }
 .smart-table tr.bad td { color: var(--danger, #b3261e); }
 .bad { color: var(--bad); }
+
+.pub-body { display: flex; justify-content: center; padding: 24px 12px; }
+.pub { width: 100%; max-width: 640px; }
+.pub-card { background: var(--panel, var(--bg)); border: 1px solid var(--line, #ccc); border-radius: 8px; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+.pub-card h1 { margin: 0; font-size: 15px; display: flex; gap: 8px; align-items: center; }
+.pub-card h2 { margin: 0; font-size: 18px; overflow-wrap: anywhere; }
+.pub-table { width: 100%; border-collapse: collapse; }
+.pub-table td { padding: 6px 4px; border-bottom: 1px solid var(--line, #ccc); overflow-wrap: anywhere; }
+.pub-table td.num { text-align: right; white-space: nowrap; }
+.pub-drop { border: 2px dashed var(--line, #999); border-radius: 8px; padding: 18px; text-align: center; }
+.pub-drop input { display: none; }
+.pub-drop label { cursor: pointer; display: inline-flex; gap: 8px; align-items: center; }
+.pub-sent p { margin: 2px 0; }

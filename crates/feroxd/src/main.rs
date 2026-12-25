@@ -35,6 +35,7 @@ mod serve;
 mod smart;
 mod services;
 mod sftp;
+mod sharelinks;
 mod shares;
 mod storage;
 mod tar;

@@ -86,6 +86,9 @@ const ASSETS: &[Asset] = &[
     asset!("/pages/account.js", JS, "pages/account.js"),
     asset!("/pages/terminal.js", JS, "pages/terminal.js"),
     asset!("/terminal.html", HTML, "terminal.html"),
+    asset!("/share.html", HTML, "share.html"),
+    asset!("/share-page.js", JS, "share-page.js"),
+    asset!("/pages/links.js", JS, "pages/links.js"),
     asset!("/terminal-frame.js", JS, "terminal-frame.js"),
     // the terminal (xterm.js, MIT, see /vendor/LICENSE-xterm.txt)
     asset!("/vendor/xterm.mjs.gz", VENDOR_JS, "vendor/xterm.mjs.gz", gzip),
@@ -129,7 +132,15 @@ pub async fn serve(method: Method, uri: Uri) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    let path = if path == "/index.html" { "/" } else { path };
+    // the page of a link to share (`/s/TOKEN`): the same page for every address, the token is read by its script
+    let shared_page = path.starts_with("/s/") && path.len() > 3;
+    let path = if path == "/index.html" {
+        "/"
+    } else if shared_page {
+        "/share.html"
+    } else {
+        path
+    };
     match ASSETS.iter().find(|a| a.path == path) {
         Some(asset) => {
             let body = if method == Method::HEAD {
@@ -145,6 +156,14 @@ pub async fn serve(method: Method, uri: Uri) -> Response {
                 response.headers_mut().insert(
                     header::CONTENT_ENCODING,
                     header::HeaderValue::from_static(encoding),
+                );
+            }
+            if shared_page {
+                let h = response.headers_mut();
+                h.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
+                h.insert(
+                    header::HeaderName::from_static("x-robots-tag"),
+                    header::HeaderValue::from_static("noindex, nofollow"),
                 );
             }
             if path == "/terminal.html" {

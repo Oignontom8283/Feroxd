@@ -38,6 +38,8 @@ them and nothing of the machine. The window of the permissions marks them and ha
 | `updates.manage` | Run an update now. Includes `updates.view`. |
 | `settings.manage` | Change the settings of the configuration file from the interface, and restart Feroxd (Settings, **Restart Feroxd**). Includes `settings.view`. |
 | `shares.stats` | See how full the shares open to oneself are (home page). Ticked by default. |
+| `links.use` | Make [links](share-links.md) to share files and folders, and manage one's own. Not ticked by default. |
+| `links.manage` | See and remove everybody's links. Includes `links.use`. |
 | `backups.view` | See the [backups](backups.md). |
 | `backups.manage` | Create, change, run and remove backups. Includes `backups.view`. |
 | `terminal.use` | Open a [terminal](terminal.md) on the machine, as the Linux account of the person. Not ticked by default. |

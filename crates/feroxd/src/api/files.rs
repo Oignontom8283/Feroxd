@@ -117,7 +117,7 @@ pub fn sweep_thumbs(state: &Shared) {
     crate::thumbs::Cache::new(&state.state_dir).sweep(feroxd_core::time::now());
 }
 
-fn file_error(e: FileError) -> ApiError {
+pub(super) fn file_error(e: FileError) -> ApiError {
     match e {
         FileError::Invalid(m) | FileError::Apart(m) => ApiError::new(StatusCode::BAD_REQUEST, m),
         FileError::NotFound(m) => ApiError::new(StatusCode::NOT_FOUND, m),
@@ -127,7 +127,7 @@ fn file_error(e: FileError) -> ApiError {
 }
 
 /// The share `name` as the person may use it, opened, with their right and the account files are given to.
-fn open_share(
+pub(super) fn open_share(
     state: &Shared,
     user: &str,
     name: &str,
@@ -438,7 +438,6 @@ async fn raw(
     Query(q): Query<PathQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    use std::io::{Read, Seek, SeekFrom};
     who.require(&state, "files.browse")?;
     let (file, size, file_name) = blocking(move || {
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
@@ -448,7 +447,19 @@ async fn raw(
         Ok((file, size, file_name))
     })
     .await?;
-    let range = match byte_range(headers.get(header::RANGE), size) {
+    file_response(file, size, &file_name, headers.get(header::RANGE), q.inline)
+}
+
+/// A file as a response: the whole of it or the range asked for, shown in the page only when it is safe to.
+pub(super) fn file_response(
+    file: std::fs::File,
+    size: u64,
+    file_name: &str,
+    range: Option<&HeaderValue>,
+    inline: bool,
+) -> Result<Response, ApiError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let range = match byte_range(range, size) {
         Ok(r) => r,
         Err(()) => {
             let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
@@ -459,7 +470,7 @@ async fn raw(
         }
     };
     let (start, length) = range.unwrap_or((0, size));
-    let shown = if q.inline { shown_as(&file_name) } else { None };
+    let shown = if inline { shown_as(file_name) } else { None };
     let mut response = stream(move |w| {
         let mut file = file;
         if start > 0 {
@@ -519,7 +530,7 @@ async fn raw(
     } else {
         "attachment"
     };
-    h.insert(header::CONTENT_DISPOSITION, disposition(kind, &file_name));
+    h.insert(header::CONTENT_DISPOSITION, disposition(kind, file_name));
     Ok(response)
 }
 
@@ -677,20 +688,38 @@ async fn upload(
     Query(q): Query<PathQuery>,
     body: Body,
 ) -> Result<Json<Changed>, ApiError> {
-    use http_body_util::BodyExt;
     who.require(&state, "files.browse")?;
     let st = state.clone();
     let user = who.user.clone();
     let path = q.path.clone();
     let name_ = name.clone();
     let replace = q.replace;
-    let mut file = blocking(move || {
+    let file = blocking(move || {
         let (share, _, owner) = open_share(&st, &user, &name_, Right::Write)?;
         share.create_file(&path, replace, owner).map_err(file_error)
     })
     .await?;
+    let written = receive_body(file, body, &q.path, u64::MAX).await?;
+    state.journal.info(
+        "files",
+        &format!("{} sent {} ({written} bytes)", who.user, q.path),
+    );
+    Ok(Json(Changed {
+        ok: true,
+        warning: None,
+    }))
+}
+
+/// Writes a body into `file` as it comes (it is not kept in memory), at most `limit` bytes. Gives the bytes written.
+pub(super) async fn receive_body(
+    mut file: std::fs::File,
+    body: Body,
+    path: &str,
+    limit: u64,
+) -> Result<u64, ApiError> {
+    use http_body_util::BodyExt;
     // a thread is taken only for the time of a write: a slow sender holds none
-    let path = q.path.clone();
+    let path = path.to_owned();
     let mut pending = Vec::with_capacity(PIECE);
     let mut written = 0u64;
     let mut broken = None;
@@ -713,6 +742,12 @@ async fn upload(
         if pending.len() >= PIECE || (last && !pending.is_empty()) {
             let piece = std::mem::replace(&mut pending, Vec::with_capacity(PIECE));
             written += piece.len() as u64;
+            if written > limit {
+                return Err(ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "the file is larger than what is allowed".to_owned(),
+                ));
+            }
             let p = path.clone();
             file = blocking(move || {
                 file.write_all(&piece).map_err(|e| {
@@ -738,14 +773,7 @@ async fn upload(
             format!("the upload was cut ({e}); {written} bytes were written"),
         ));
     }
-    state.journal.info(
-        "files",
-        &format!("{} sent {} ({written} bytes)", who.user, q.path),
-    );
-    Ok(Json(Changed {
-        ok: true,
-        warning: None,
-    }))
+    Ok(written)
 }
 
 // ------------------------------------------------------------------------------------------ uploads in blocks

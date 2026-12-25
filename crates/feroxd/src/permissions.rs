@@ -70,6 +70,16 @@ pub const CATALOG: &[Permission] = &[
         includes: &["disks.view"],
     },
     Permission {
+        id: "links.use",
+        group: "links",
+        includes: &[],
+    },
+    Permission {
+        id: "links.manage",
+        group: "links",
+        includes: &["links.use"],
+    },
+    Permission {
         id: "backups.view",
         group: "backups",
         includes: &[],

@@ -127,6 +127,11 @@ pub enum Command {
         #[command(subcommand)]
         action: VolumeAction,
     },
+    /// Links that give a file or a folder to whoever has the address
+    Link {
+        #[command(subcommand)]
+        action: LinkAction,
+    },
     /// Scheduled backups: a dated copy of a folder, the unchanged files shared between copies
     Backup {
         #[command(subcommand)]
@@ -433,6 +438,39 @@ pub enum VolumeAction {
         /// The name of the volume
         name: String,
     },
+}
+
+/// What to do with the links to share.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum LinkAction {
+    /// The links, what went through each, and how they stand
+    List,
+    /// Make a link for an account: `/s/TOKEN` on the address of the interface
+    Create {
+        /// The account whose rights it uses
+        owner: String,
+        /// The share
+        share: String,
+        /// A file or a folder of the share (empty: the share)
+        #[arg(default_value = "")]
+        path: String,
+        /// `read`, `upload` or `both`
+        #[arg(long, default_value = "read")]
+        mode: String,
+        #[arg(long, default_value = "")]
+        label: String,
+        /// It ends after this many days (0: never)
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// Downloads allowed in all (0: no limit)
+        #[arg(long, default_value_t = 0)]
+        max_downloads: u64,
+        /// Downloads allowed to one address (0: no limit)
+        #[arg(long, default_value_t = 0)]
+        per_address: u64,
+    },
+    /// Remove a link
+    Remove { token: String },
 }
 
 /// What to do with the scheduled backups.
@@ -1034,6 +1072,7 @@ pub fn main() -> ExitCode {
             }
         },
         Command::Backup { action } => backup_command(&cli, action),
+        Command::Link { action } => link_command(&cli, action),
         Command::Update { action } => match action {
             UpdateAction::Status => update_status(&cli),
             UpdateAction::Run => update_run(&cli),
@@ -1083,6 +1122,7 @@ pub fn main() -> ExitCode {
                     && let Ok(config) = Config::load(&cli.config)
                 {
                     let _ = crate::appkeys::AppKeys::in_dir(&config.state_dir).revoke_all(name);
+                    crate::sharelinks::Store::in_dir(&config.state_dir).remove_of(name);
                 }
                 code
             }
@@ -2688,6 +2728,81 @@ fn update_status(cli: &Cli) -> ExitCode {
         None => println!("Last:     never"),
     }
     ExitCode::SUCCESS
+}
+
+fn link_command(cli: &Cli, action: &LinkAction) -> ExitCode {
+    use crate::sharelinks::{Link, Mode, Store};
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let store = Store::in_dir(&config.state_dir);
+    let journal = serve::open_journal(&config);
+    match action {
+        LinkAction::List => {
+            let now = feroxd_core::time::now();
+            let rows: Vec<_> = store
+                .list()
+                .into_iter()
+                .map(|l| {
+                    let stats = store.stats(&l.token);
+                    let state = l.state(&stats, now);
+                    (l, stats, state)
+                })
+                .collect();
+            if cli.json {
+                let all: Vec<_> = rows.iter().map(|(l, s, st)| serde_json::json!({"link": l, "stats": s, "state": st})).collect();
+                print_json(&all);
+            } else if rows.is_empty() {
+                println!("no link");
+            }
+            for (l, s, st) in rows.iter().filter(|_| !cli.json) {
+                println!(
+                    "/s/{} {}/{} by {} ({:?}, {st:?}): {} download(s) from {} address(es), {} file(s) received",
+                    l.token, l.share, l.path, l.owner, l.mode, s.downloads, s.addresses, s.uploads
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        LinkAction::Create { owner, share, path, mode, label, days, max_downloads, per_address } => {
+            let mode = match mode.as_str() {
+                "read" => Mode::Read,
+                "upload" => Mode::Upload,
+                "both" => Mode::Both,
+                _ => return report_error(cli, "the mode is read, upload or both"),
+            };
+            let now = feroxd_core::time::now();
+            let link = Link {
+                token: String::new(),
+                owner: owner.clone(),
+                share: share.clone(),
+                path: path.trim_matches('/').to_owned(),
+                label: label.clone(),
+                mode,
+                created: now,
+                expires: if *days == 0 { 0 } else { now + i64::from(*days) * 86_400 },
+                max_downloads: *max_downloads,
+                per_address: *per_address,
+                enabled: true,
+            };
+            match store.create(&link) {
+                Ok(made) => {
+                    journal.info("links", &format!("a link to {share}/{path} was made for {owner} (command line)"));
+                    print_applied(cli, &format!("/s/{}", made.token), None, serde_json::json!({ "token": made.token }));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => report_error(cli, &e),
+            }
+        }
+        LinkAction::Remove { token } => match store.remove(token) {
+            Ok(()) => {
+                journal.info("links", "a link was removed (command line)");
+                print_applied(cli, "link removed", None, serde_json::json!({}));
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(cli, &e),
+        },
+    }
 }
 
 fn backup_command(cli: &Cli, action: &BackupAction) -> ExitCode {
