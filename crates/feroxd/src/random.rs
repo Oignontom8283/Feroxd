@@ -67,6 +67,19 @@ pub fn fill(buf: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The symbols of a [`token`]: 32 letters and digits that are not mistaken for one another.
+const SYMBOLS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
+
+/// A random password of `length` lowercase letters and digits (5 bits each), safe in any configuration file.
+///
+/// # Errors
+/// If the operating system has no random numbers.
+pub fn token(length: usize) -> Result<String, String> {
+    let mut raw = vec![0_u8; length];
+    fill(&mut raw)?;
+    Ok(raw.iter().map(|b| char::from(SYMBOLS[usize::from(b & 31)])).collect())
+}
+
 /// Starts the thread that brings the public beacons into the pool, now and then. Nothing happens if the machine
 /// cannot reach them (the program `curl` is used).
 pub fn start_beacons() {
