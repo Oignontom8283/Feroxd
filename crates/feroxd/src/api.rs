@@ -575,6 +575,7 @@ pub fn router(state: Shared) -> Router {
             put(member_add).delete(member_remove),
         )
         .merge(files::routes())
+        .merge(versions::routes())
         .merge(signin::routes())
         .merge(recovery::routes())
         .merge(keys::routes())
@@ -4104,6 +4105,7 @@ mod recovery;
 pub use recovery::{check_base as check_link_base, url_of as link_url};
 mod signin;
 mod terminal;
+mod versions;
 
 #[cfg(test)]
 mod tests;

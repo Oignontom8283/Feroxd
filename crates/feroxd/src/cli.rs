@@ -137,6 +137,26 @@ pub enum Command {
         #[command(subcommand)]
         action: BackupAction,
     },
+    /// The previous versions of a file or a folder of a share, kept by the backups
+    Versions {
+        /// The share
+        share: String,
+        /// The path in the share (the whole share if not given)
+        #[arg(default_value = "")]
+        path: String,
+    },
+    /// Put a previous version back
+    RestoreVersion {
+        /// The share
+        share: String,
+        /// The path in the share ("" for the whole share)
+        path: String,
+        /// The version, as `feroxd versions` lists it (JOB@SNAPSHOT, or SNAPSHOT alone)
+        snapshot: String,
+        /// Under a name of its own, beside what is there now
+        #[arg(long)]
+        beside: bool,
+    },
     /// The automatic updates of the packages
     Update {
         #[command(subcommand)]
@@ -1076,6 +1096,10 @@ pub fn main() -> ExitCode {
         },
         Command::Backup { action } => backup_command(&cli, action),
         Command::Link { action } => link_command(&cli, action),
+        Command::Versions { share, path } => versions_list(&cli, share, path),
+        Command::RestoreVersion { share, path, snapshot, beside } => {
+            version_restore(&cli, share, path, snapshot, *beside)
+        }
         Command::Update { action } => match action {
             UpdateAction::Status => update_status(&cli),
             UpdateAction::Run => update_run(&cli),
@@ -2898,6 +2922,101 @@ fn backup_command(cli: &Cli, action: &BackupAction) -> ExitCode {
     }
 }
 
+/// A share, its folder opened, and the backups that may hold versions of it.
+fn versions_place(
+    cli: &Cli,
+    config: &Config,
+    name: &str,
+) -> Result<(crate::shares::ShareDef, crate::files::Share, Vec<crate::backup::Job>), String> {
+    let def = share_file(cli)
+        .all()?
+        .into_iter()
+        .find(|s| s.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| format!("no share called {name}"))?;
+    let live = crate::files::Share::open(&def.path).map_err(|e| e.to_string())?;
+    Ok((def, live, crate::backup::Store::in_dir(&config.state_dir).list()))
+}
+
+fn versions_list(cli: &Cli, share: &str, path: &str) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let found = versions_place(cli, &config, share).and_then(|(def, live, jobs)| {
+        crate::versions::Versions {
+            volumes: Path::new(crate::storage::VOLUMES_DIR),
+            jobs: &jobs,
+            folder: &def.path,
+        }
+        .list(&live, path)
+        .map_err(|e| e.to_string())
+    });
+    let list = match found {
+        Ok(l) => l,
+        Err(e) => return report_error(cli, &e),
+    };
+    if cli.json {
+        print_json(&list);
+    } else if list.is_empty() {
+        println!("no previous version");
+    }
+    for v in list.iter().filter(|_| !cli.json) {
+        let what = match v.kind {
+            None => "not present".to_owned(),
+            Some("file") => format!("{} bytes{}", v.size, if v.same { ", same as now" } else { "" }),
+            Some("dir") => "folder".to_owned(),
+            Some(other) => other.to_owned(),
+        };
+        println!("{}  {what}", v.id);
+    }
+    ExitCode::SUCCESS
+}
+
+fn version_restore(cli: &Cli, share: &str, path: &str, snapshot: &str, beside: bool) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let result = versions_place(cli, &config, share).and_then(|(def, live, jobs)| {
+        let version = crate::versions::Versions {
+            volumes: Path::new(crate::storage::VOLUMES_DIR),
+            jobs: &jobs,
+            folder: &def.path,
+        }
+        .open(&live, path, snapshot)
+        .map_err(|e| e.to_string())?;
+        let to = crate::versions::target(&live, path, &version, beside).map_err(|e| e.to_string())?;
+        let done = crate::versions::Restore {
+            live: &live,
+            owner: crate::files::Owner { uid: None },
+            bin: def.recycle.then_some(crate::webusers::ADMIN),
+            watch: &mut |_| true,
+        }
+        .run(&version, &to)
+        .map_err(|e| e.to_string())?;
+        Ok((format!("{}/{to}", def.name), done))
+    });
+    match result {
+        Ok((place, done)) => {
+            serve::open_journal(&config).info(
+                "files",
+                &format!("{place} was restored from {snapshot}: {} file(s) (command line)", done.restored),
+            );
+            if let Some(problem) = done.problem() {
+                return report_error(cli, &problem);
+            }
+            print_applied(
+                cli,
+                &format!("{place}: {} file(s) restored, {} already the same", done.restored, done.same),
+                None,
+                serde_json::json!({ "path": place, "restored": done.restored, "same": done.same }),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
+    }
+}
+
 fn update_run(cli: &Cli) -> ExitCode {
     let config = match load_config(&cli.config) {
         Ok(c) => c,
@@ -3774,6 +3893,24 @@ mod tests {
         let line = text.lines().find(|l| l.starts_with("Public")).unwrap();
         assert!(line.contains("left alone"), "{line}");
         assert_eq!(format_shares(&[], &[]), "no share\n");
+    }
+
+    #[test]
+    fn the_commands_of_the_previous_versions_are_understood() {
+        assert_eq!(
+            parse(&["versions", "Docs"]).unwrap().command,
+            Command::Versions { share: "Docs".to_owned(), path: String::new() }
+        );
+        assert_eq!(
+            parse(&["restore-version", "Docs", "a/b.txt", "docs@2026-12-25_030000", "--beside"]).unwrap().command,
+            Command::RestoreVersion {
+                share: "Docs".to_owned(),
+                path: "a/b.txt".to_owned(),
+                snapshot: "docs@2026-12-25_030000".to_owned(),
+                beside: true
+            }
+        );
+        assert!(parse(&["restore-version", "Docs", "a/b.txt"]).is_err());
     }
 
     #[test]
