@@ -7,7 +7,7 @@ import { panel, properties, field, button, toast, pageBar, openDialog } from "..
 import { totpSetup, recoveryCodes } from "../totp.js";
 import { passwordLimits, permissionCatalog } from "../perm.js";
 import { keysEditor } from "../sshkeys.js";
-import { appKeysPanel, rsyncKeyPanel } from "../appkeys.js";
+import { appKeysPanel, rsyncKeyPanel, s3KeysPanel } from "../appkeys.js";
 import { passwordGenerator } from "../passgen.js";
 
 export async function load() {
@@ -141,6 +141,7 @@ export function render({ me, health, totp, rsync }, { reload }) {
         totp ? totpPanel(totp, reload) : null,
         health.auth === "none" ? null : appKeysPanel(),
         rsyncKeyPanel(rsync, reload),
+        me.s3 ? s3KeysPanel() : null,
         me.sftp ? panel(t("keys.title"), keysEditor({ load: api.ownKeys, save: api.setOwnKeys })) : null,
       ),
     ),

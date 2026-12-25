@@ -222,6 +222,10 @@ pub struct Config {
     pub devices_ports: String,
     /// Tell (journal, notification) about a device never seen before.
     pub devices_alert_new: bool,
+    /// Address and port of the S3 service. Empty: it is off.
+    pub s3_bind: String,
+    /// The name of the region the S3 clients sign with.
+    pub s3_region: String,
 }
 
 impl Default for Config {
@@ -273,6 +277,8 @@ impl Default for Config {
             devices_scan_minutes: 5,
             devices_ports: crate::devices::DEFAULT_PORTS.to_owned(),
             devices_alert_new: true,
+            s3_bind: String::new(),
+            s3_region: "us-east-1".to_owned(),
         }
     }
 }
@@ -423,6 +429,22 @@ impl Config {
             })
     }
 
+    /// The address of the S3 service, when it is on.
+    ///
+    /// # Errors
+    /// If `s3_bind` is not an address and a port.
+    pub fn s3_addr(&self) -> Result<Option<SocketAddr>, ConfigError> {
+        if self.s3_bind.is_empty() {
+            return Ok(None);
+        }
+        self.s3_bind.parse().map(Some).map_err(|_| {
+            ConfigError::Invalid(format!(
+                "s3_bind = {:?} is not an address:port such as \"0.0.0.0:9000\"",
+                self.s3_bind
+            ))
+        })
+    }
+
     /// The reverse proxies trusted to tell the address of the client.
     #[must_use]
     pub fn proxies(&self) -> Vec<std::net::IpAddr> {
@@ -509,6 +531,17 @@ impl Config {
         if self.wants_https() && self.https_addr().ok() == self.bind_addr().ok() {
             return Err(invalid("https_bind and bind must be different addresses"));
         }
+        if let Some(s3) = self.s3_addr()? {
+            let https = self.https_addr().ok().filter(|_| self.wants_https());
+            if [self.bind_addr().ok(), https]
+                .into_iter()
+                .flatten()
+                .any(|a| a.port() == s3.port())
+            {
+                return Err(invalid("s3_bind needs a port of its own, not one of the interface"));
+            }
+        }
+        crate::s3::check_region(&self.s3_region).map_err(|e| invalid(&e))?;
         if let Some(bad) = self
             .trusted_proxies
             .iter()
@@ -671,6 +704,10 @@ pub struct Settings {
     pub devices_scan_minutes: u32,
     pub devices_ports: String,
     pub devices_alert_new: bool,
+    /// Where the S3 service listens (empty: it is off).
+    pub s3_bind: String,
+    /// The region of the S3 clients.
+    pub s3_region: String,
     /// Certificate for HTTPS, if one is set.
     pub cert: Option<String>,
     /// Key of the certificate.
@@ -726,6 +763,8 @@ impl Config {
             devices_scan_minutes: self.devices_scan_minutes,
             devices_ports: self.devices_ports.clone(),
             devices_alert_new: self.devices_alert_new,
+            s3_bind: self.s3_bind.clone(),
+            s3_region: self.s3_region.clone(),
             cert: self.cert.as_ref().map(|p| p.display().to_string()),
             cert_key: self.cert_key.as_ref().map(|p| p.display().to_string()),
             certificate: self.certificate.clone(),
@@ -733,6 +772,14 @@ impl Config {
             http: self.http,
             trusted_proxies: self.trusted_proxies.clone(),
         }
+    }
+}
+
+impl Settings {
+    /// The port of the S3 service, when it is on.
+    #[must_use]
+    pub fn s3_port(&self) -> Option<u16> {
+        self.s3_bind.parse::<SocketAddr>().ok().map(|a| a.port())
     }
 }
 
@@ -823,6 +870,11 @@ password = \"{password}\"
 # ftp_bind = \"0.0.0.0:21\"
 # ftp_passive_ports = \"30000-30099\"
 # ftp_plain = false
+
+# The S3 service: the shares served by \"s3\" as buckets, for backup tools (aws, rclone, restic...). Off without an
+# address. HTTP and, with a certificate, HTTPS answer on the same port.
+# s3_bind = \"0.0.0.0:9000\"
+# s3_region = \"us-east-1\"
 
 # Keys and generated passwords come from the random generator of the system. With this, the latest values of public
 # random beacons (drand, NIST) are mixed in: they only add to it, and need `curl` and internet.
@@ -922,6 +974,8 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("devices_scan_minutes", true),
     ("devices_ports", true),
     ("devices_alert_new", true),
+    ("s3_bind", false),
+    ("s3_region", false),
     // the certificate is replaced at once while HTTPS runs; starting or stopping HTTPS needs a restart
     ("certificate", true),
     ("https_bind", false),

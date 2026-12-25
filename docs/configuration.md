@@ -66,6 +66,8 @@ does not start on a file it only half understands.
 | `ftp_bind` | `"0.0.0.0:21"` | Address and port of FTP, while a share uses it. See [ftp.md](ftp.md). A change applies at once. |
 | `ftp_passive_ports` | `"30000-30099"` | The ports of the transfers of FTP: the first and the last, from 1024 up. A change applies at once. |
 | `ftp_plain` | `false` | `true`: FTP clients that do not encrypt are let in too; their passwords and files go in clear. A change applies at once. |
+| `s3_bind` | empty | Address and port of the [S3 service](s3.md), for example `0.0.0.0:9000`. Empty: off. Needs a restart. |
+| `s3_region` | `us-east-1` | The region S3 clients sign with. |
 | `devices_scan` | `true` | Look at the local network by itself to list its [devices](devices.md). A change applies at once. |
 | `devices_scan_minutes` | `5` | Minutes between two looks. |
 | `devices_ports` | `22,53,80,139,443,445,554,631,1883,3389,5900,8006,8080,8123,8443,32400` | The ports tried on each device (64 at most). |

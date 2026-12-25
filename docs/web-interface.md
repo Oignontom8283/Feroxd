@@ -56,7 +56,7 @@ press on a chosen item opens its menu.
 | Scheduled tasks | Self-tests and checks of the disks and the arrays, backups, cleaning and updates that run by themselves. See [schedule.md](schedule.md). |
 | Devices | What is on the local network, with actions on each device (SSH, wake, ping, ports). See [devices.md](devices.md). |
 | Terminal | A shell of the machine in the page (xterm.js), for who holds `terminal.use`. See [terminal.md](terminal.md). |
-| My account | Who you are, what you may do, and the form to change your password (for the administrator: the password of the configuration). |
+| My account | Who you are, what you may do, and the form to change your password (for the administrator: the password of the configuration). It also holds the keys for programs: WebDAV and FTP, rsync, and [S3](s3.md). |
 
 Changing a password applies at once; the other sessions of that person have to log in again.
 

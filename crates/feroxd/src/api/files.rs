@@ -282,8 +282,8 @@ async fn list(
 // ------------------------------------------------------------------------------------------------ streaming out
 
 /// A body fed by a thread through a small channel: the thread reads the disk, the server sends, memory stays small.
-struct ChannelBody {
-    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+pub(crate) struct ChannelBody {
+    pub(crate) rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
 }
 
 impl http_body::Body for ChannelBody {
@@ -301,7 +301,7 @@ impl http_body::Body for ChannelBody {
 }
 
 /// What a thread writes into, sent to the body in chunks of 64 KiB.
-pub(super) struct ChannelWriter {
+pub(crate) struct ChannelWriter {
     tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     buf: Vec<u8>,
 }
@@ -335,7 +335,7 @@ impl Write for ChannelWriter {
 }
 
 /// Starts a thread that writes with `work`, and gives the body that sends what it writes.
-pub(super) fn stream(work: impl FnOnce(&mut ChannelWriter) -> std::io::Result<()> + Send + 'static) -> Body {
+pub(crate) fn stream(work: impl FnOnce(&mut ChannelWriter) -> std::io::Result<()> + Send + 'static) -> Body {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     std::thread::spawn(move || {
         let mut w = ChannelWriter {
@@ -434,7 +434,7 @@ fn shown_as(name: &str) -> Option<Shown> {
 
 /// The part of a file a `Range: bytes=…` header asks for, as (first byte, length); `Err` when it is outside the file.
 /// Several ranges, or anything else than bytes, are answered with the whole file (`Ok(None)`), as HTTP allows.
-fn byte_range(value: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u64)>, ()> {
+pub(crate) fn byte_range(value: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u64)>, ()> {
     let Some(text) = value.and_then(|v| v.to_str().ok()) else {
         return Ok(None);
     };

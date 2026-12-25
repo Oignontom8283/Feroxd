@@ -41,6 +41,7 @@ feroxd [--config FILE] [--json] COMMAND
 | `samba set --signing` / `--no-signing` | Every exchange of Samba signed, or only when the client wants it (SMB 3 is always asked). |
 | `sftp status`, `sftp set`, `sftp keys NAME` | SFTP, see [sftp.md](sftp.md). |
 | `user key-list`, `user key-add`, `user key-remove` | The keys of an account for WebDAV and FTP: see [webdav.md](webdav.md) and [ftp.md](ftp.md). |
+| `user s3-key-list`, `user s3-key-add`, `user s3-key-remove` | The access keys of an account for S3: see [s3.md](s3.md). |
 | `rsync status`, `rsync set`, `rsync key NAME` | The rsync daemon: who may connect, and the keys of the accounts, see [rsync.md](rsync.md). |
 | `cert list`, `cert authority`, `cert create`, `cert import`, `cert renew`, `cert remove`, `cert use` | Certificates and HTTPS, see [certificates.md](certificates.md). |
 | `share list` | The shares of `shares.toml`, and the ones written in `smb.conf` by hand. |

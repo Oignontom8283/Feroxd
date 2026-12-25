@@ -30,6 +30,7 @@ const SERVICES = [
   { id: "nfs", label: "NFS", icon: "network", byDefault: false },
   { id: "dlna", label: "DLNA", icon: "network", byDefault: false },
   { id: "rsync", label: "rsync", icon: "network", byDefault: false },
+  { id: "s3", label: "S3", icon: "network", byDefault: false },
 ];
 
 export async function load() {
@@ -39,6 +40,7 @@ export async function load() {
   samba.status.dlna_installed = Boolean(services && services.some((s) => s.id === "dlna" && s.installed));
   samba.status.ftp_ready = !samba.ftp.problem;
   samba.status.rsync_installed = Boolean(services && services.some((s) => s.id === "rsync" && s.installed && s.enabled));
+  samba.status.s3_on = Boolean(samba.s3_port);
   samba.status.nfs_installed = Boolean(services && services.some((s) => s.id === "nfs" && s.installed));
   return { samba, summary, accounts };
 }
@@ -64,6 +66,7 @@ function serviceReady(status, id) {
   if (id === "nfs") return status.nfs_installed;
   if (id === "dlna") return status.dlna_installed;
   if (id === "rsync") return status.rsync_installed;
+  if (id === "s3") return status.s3_on;
   return false;
 }
 
@@ -250,6 +253,22 @@ function shareDialog(data, share, reload, volumes = []) {
   const fitFtp = () => (ftpPart.hidden = !ftpBox.checked);
   ftpBox.addEventListener("change", fitFtp);
   fitFtp();
+  // S3: the address of the service, and the name of the bucket (as the server makes it from the name of the share)
+  const s3Bucket = h("code", {});
+  const showBucket = () => (s3Bucket.textContent = name.value.trim().toLowerCase().replace(/[^a-z0-9.]/gu, "-") || "…");
+  name.addEventListener("input", showBucket);
+  showBucket();
+  const s3Part = h(
+    "div",
+    {},
+    h("h4", { class: "form-h" }, "S3"),
+    data.samba.s3_port ? field("f-s3-address", t("s3keys.address"), h("code", {}, `${data.samba.webdav_tls ? "https" : "http"}://${location.hostname}:${data.samba.s3_port}`)) : null,
+    field("f-s3-bucket", t("shares.f.s3_bucket"), s3Bucket),
+  );
+  const s3Box = services.find((s) => s.id === "s3").box.input;
+  const fitS3 = () => (s3Part.hidden = !s3Box.checked);
+  s3Box.addEventListener("change", fitS3);
+  fitS3();
   // NFS: one computer a line, HOST=r or HOST=rw (rw when nothing is said)
   const nfsClients = h("textarea", { id: "f-nfs-clients", rows: "3", spellcheck: "false", placeholder: "192.168.1.0/24=rw" });
   nfsClients.value = Object.entries((share && share.nfs_clients) || {})
@@ -311,6 +330,7 @@ function shareDialog(data, share, reload, volumes = []) {
     ftpPart,
     nfsPart,
     rsyncPart,
+    s3Part,
   );
 
   openDialog({

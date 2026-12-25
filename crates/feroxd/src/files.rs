@@ -152,6 +152,42 @@ pub struct Entry {
     pub changed: i64,
 }
 
+/// What a file or a folder is, with its date to the nanosecond.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub dir: bool,
+    pub file: bool,
+    pub size: u64,
+    /// Last change: seconds since 1970, and nanoseconds.
+    pub modified: (i64, u32),
+    pub inode: u64,
+}
+
+impl Stat {
+    #[allow(clippy::useless_conversion, clippy::unnecessary_fallible_conversions)] // the types differ by processor
+    fn of(st: &rustix::fs::Stat) -> Self {
+        let kind = rustix::fs::FileType::from_raw_mode(st.st_mode);
+        Self {
+            dir: kind == rustix::fs::FileType::Directory,
+            file: kind == rustix::fs::FileType::RegularFile,
+            size: u64::try_from(st.st_size).unwrap_or(0),
+            modified: (
+                i64::try_from(st.st_mtime).unwrap_or(0),
+                u32::try_from(st.st_mtime_nsec).unwrap_or(0),
+            ),
+            inode: u64::try_from(st.st_ino).unwrap_or(0),
+        }
+    }
+
+    /// What an open file is.
+    ///
+    /// # Errors
+    /// If it cannot be read.
+    pub fn of_file(file: &File) -> io::Result<Self> {
+        Ok(Self::of(&rustix::fs::fstat(file)?))
+    }
+}
+
 /// The folder of a share, opened once; every path is taken from it.
 pub struct Share {
     /// Opened for one account: of the recycle bins (`.recycle/NAME`), only its own may be reached.
@@ -317,6 +353,51 @@ impl Share {
             modified: st.st_mtime,
             changed: st.st_ctime,
         })
+    }
+
+    /// What one path is, with the date to the nanosecond, without following a link.
+    ///
+    /// # Errors
+    /// If it is not there or cannot be read.
+    pub fn stat(&self, path: &str) -> Result<Stat, FileError> {
+        let names = self.names(path)?;
+        match names.split_last() {
+            None => rustix::fs::fstat(&self.root),
+            Some((last, parents)) => {
+                rustix::fs::statat(self.dir(parents)?, *last, AtFlags::SYMLINK_NOFOLLOW)
+            }
+        }
+        .map(|st| Stat::of(&st))
+        .map_err(|e| from_errno(path, e))
+    }
+
+    /// The files and folders of a folder (their names, and whether each is a folder), in no order. Links and names
+    /// that are not UTF-8 are left out. Quicker than [`Share::list`]: nothing is asked of each file.
+    ///
+    /// # Errors
+    /// If the folder cannot be opened or read.
+    pub fn plain_names(&self, path: &str) -> Result<Vec<(String, bool)>, FileError> {
+        let dir = self.dir(&self.names(path)?)?;
+        let read = std::fs::read_dir(format!("/proc/self/fd/{}", rustix_fd_number(&dir)))
+            .map_err(|e| from_io(path, &e))?;
+        Ok(read
+            .flatten()
+            .filter_map(|e| {
+                let kind = e.file_type().ok()?;
+                let name = e.file_name().into_string().ok()?;
+                (kind.is_dir() || kind.is_file()).then_some((name, kind.is_dir()))
+            })
+            .collect())
+    }
+
+    /// Deletes a folder that holds nothing.
+    ///
+    /// # Errors
+    /// If it is not there, is not a folder, or holds something.
+    pub fn remove_empty_dir(&self, path: &str) -> Result<(), FileError> {
+        let (dir, name) = self.parent(path)?;
+        rustix::fs::unlinkat(dir.as_fd(), name, AtFlags::REMOVEDIR)
+            .map_err(|e| from_errno(path, e))
     }
 
     /// Opens a file to read it.
@@ -988,9 +1069,17 @@ mod tests;
 /// # Errors
 /// If the date cannot be set.
 pub fn set_modified(file: &File, seconds: i64) -> io::Result<()> {
+    set_modified_at(file, seconds, 0)
+}
+
+/// As [`set_modified`], to the nanosecond.
+///
+/// # Errors
+/// If the date cannot be set.
+pub fn set_modified_at(file: &File, seconds: i64, nanoseconds: u32) -> io::Result<()> {
     let when = rustix::fs::Timespec {
         tv_sec: seconds,
-        tv_nsec: 0,
+        tv_nsec: nanoseconds.into(),
     };
     rustix::fs::futimens(
         file,
@@ -1000,6 +1089,30 @@ pub fn set_modified(file: &File, seconds: i64) -> io::Result<()> {
         },
     )
     .map_err(io::Error::from)
+}
+
+/// Reads an extended attribute of a file (at most 4 KiB).
+#[must_use]
+pub fn get_attribute(file: &File, name: &str) -> Option<Vec<u8>> {
+    let mut buf = vec![0_u8; 4096];
+    let n = rustix::fs::fgetxattr(file, name, &mut buf[..]).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+/// Writes an extended attribute of a file, or takes it away.
+///
+/// # Errors
+/// If the file system has none, or no room for it.
+pub fn set_attribute(file: &File, name: &str, value: Option<&[u8]>) -> io::Result<()> {
+    match value {
+        Some(v) => rustix::fs::fsetxattr(file, name, v, rustix::fs::XattrFlags::empty())?,
+        None => match rustix::fs::fremovexattr(file, name) {
+            Ok(()) | Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP) => {}
+            Err(e) => return Err(e.into()),
+        },
+    }
+    Ok(())
 }
 
 /// Does a name match what was typed to search: the words of it anywhere in the name, ignoring case; `*` and `?` are

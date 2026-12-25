@@ -285,6 +285,16 @@ impl AppState {
             .is_some_and(|r| r.has_totp())
     }
 
+    /// Is this an account that may use its keys: in the list of the users, or the administrator while it can log in?
+    #[must_use]
+    pub fn is_account(&self, user: &str) -> bool {
+        if user == ADMIN {
+            self.admin_enabled()
+        } else {
+            self.webusers.get(user).ok().flatten().is_some()
+        }
+    }
+
     /// Must this account set up its authenticator before doing anything else?
     #[must_use]
     pub fn must_enroll(&self, user: &str) -> bool {
@@ -974,7 +984,7 @@ fn printable(name: &str) -> String {
 
 /// Writes a failed login in the journal in the form that `fail2ban` reads (see `docs/fail2ban.md`). The address comes
 /// first and the user name, which anybody can choose, comes last: it cannot pass for another address.
-fn log_failed_login(state: &AppState, ip: IpAddr, user: &str) {
+pub(crate) fn log_failed_login(state: &AppState, ip: IpAddr, user: &str) {
     state.journal.warn(
         "login",
         &format!("login failed from {ip} user \"{}\"", printable(user)),
@@ -1382,6 +1392,8 @@ struct Me {
     password_max_length: u16,
     /// An account of the shares created by Feroxd: it can have SSH keys for SFTP.
     sftp: bool,
+    /// The S3 service is on: the account can have access keys for it.
+    s3: bool,
     /// The one-time code is required of this account and not set up yet: nothing else can be done before.
     must_enroll: bool,
 }
@@ -1392,6 +1404,7 @@ async fn me(State(state): State<Shared>, who: Authed) -> Json<Me> {
         permissions: who.permissions(&state),
         admin: who.user == ADMIN,
         sftp: who.user != ADMIN && sftp_account(&state, &who.user).is_ok(),
+        s3: state.settings.s3_port().is_some(),
         must_enroll: state.must_enroll(&who.user),
         password_min_length: state.policy().min,
         password_max_length: state.policy().max,
@@ -3262,6 +3275,8 @@ struct SambaOverview {
     webdav_tls: bool,
     /// Where FTP is served, and why it is not when something is missing.
     ftp: FtpView,
+    /// The port of the S3 service, when it is on (HTTP, and HTTPS too with a certificate).
+    s3_port: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -3377,6 +3392,7 @@ async fn samba_overview(
             prepared,
             webdav_tls: crate::tls::slot().is_set(),
             ftp: ftp_view(&state),
+            s3_port: state.settings.s3_port(),
         }))
     })
     .await
@@ -4205,6 +4221,7 @@ async fn other_revoke(
         crate::terminal::close_all_of(&who_gone);
         let _ = crate::appkeys::AppKeys::in_dir(&sessions.state_dir).revoke_all(&who_gone);
         let _ = crate::rsync::Keys::beside(sessions.shares.path()).revoke(&who_gone);
+        let _ = crate::s3::keys::S3Keys::in_dir(&sessions.state_dir).revoke_all(&who_gone);
         crate::webdav::remembered().forget_all();
     }
     result
@@ -4227,6 +4244,7 @@ async fn user_remove(
         crate::terminal::close_all_of(&who_gone);
         let _ = crate::appkeys::AppKeys::in_dir(&sessions.state_dir).revoke_all(&who_gone);
         let _ = crate::rsync::Keys::beside(sessions.shares.path()).revoke(&who_gone);
+        let _ = crate::s3::keys::S3Keys::in_dir(&sessions.state_dir).revoke_all(&who_gone);
         crate::sharelinks::Store::in_dir(&sessions.state_dir).remove_of(&who_gone);
         crate::webdav::remembered().forget_all();
     }

@@ -242,6 +242,25 @@ pub enum UserAction {
         /// The key (as `key-list` shows it)
         id: String,
     },
+    /// List the S3 keys of an account
+    S3KeyList {
+        /// The user, or `admin`
+        name: String,
+    },
+    /// Make an S3 key for an account: an access key and its secret key, shown once
+    S3KeyAdd {
+        /// The user, or `admin`
+        name: String,
+        /// What it is for ("restic of the laptop")
+        label: String,
+    },
+    /// Take back an S3 key
+    S3KeyRemove {
+        /// The user, or `admin`
+        name: String,
+        /// The access key (as `s3-key-list` shows it)
+        id: String,
+    },
     /// Show or change what a user may do in the interface (a new user may do nothing)
     Perms {
         /// The user
@@ -1304,6 +1323,9 @@ pub fn main() -> ExitCode {
             UserAction::KeyList { name } => user_key(&cli, name, &KeyDo::List),
             UserAction::KeyAdd { name, label } => user_key(&cli, name, &KeyDo::Add(label)),
             UserAction::KeyRemove { name, id } => user_key(&cli, name, &KeyDo::Remove(id)),
+            UserAction::S3KeyList { name } => user_s3_key(&cli, name, &KeyDo::List),
+            UserAction::S3KeyAdd { name, label } => user_s3_key(&cli, name, &KeyDo::Add(label)),
+            UserAction::S3KeyRemove { name, id } => user_s3_key(&cli, name, &KeyDo::Remove(id)),
             UserAction::Revoke { name, confirm } => {
                 let code = account_change(
                     &cli,
@@ -1330,6 +1352,7 @@ pub fn main() -> ExitCode {
                 {
                     let _ = crate::appkeys::AppKeys::in_dir(&config.state_dir).revoke_all(name);
                     let _ = crate::rsync::Keys::beside(share_file(&cli).path()).revoke(name);
+                    let _ = crate::s3::keys::S3Keys::in_dir(&config.state_dir).revoke_all(name);
                     crate::sharelinks::Store::in_dir(&config.state_dir).remove_of(name);
                 }
                 code
@@ -3838,6 +3861,70 @@ fn user_key(cli: &Cli, name: &str, what: &KeyDo) -> ExitCode {
         KeyDo::Remove(id) => match keys.revoke(name, id) {
             Ok(true) => {
                 note(&format!("a WebDAV key of {name} was taken back (command line)"));
+                print_applied(cli, &format!("the key {id} of {name} is taken back"), None, serde_json::json!({}));
+                ExitCode::SUCCESS
+            }
+            Ok(false) => report_error(cli, &format!("{name} has no key {id}")),
+            Err(e) => report_error(cli, &e),
+        },
+    }
+}
+
+/// The S3 keys of an account (the same as My account in the interface).
+fn user_s3_key(cli: &Cli, name: &str, what: &KeyDo) -> ExitCode {
+    let config = match Config::load(&cli.config) {
+        Ok(c) => c,
+        Err(e) => return fail(&describe(&e)),
+    };
+    if name != ADMIN && web_of(cli).get(name).ok().flatten().is_none() {
+        return report_error(cli, &format!("{name} has no login for the interface"));
+    }
+    let keys = crate::s3::keys::S3Keys::in_dir(&config.state_dir);
+    let note = |text: &str| {
+        if let Some(j) = journal_of(cli) {
+            j.info("login", text);
+        }
+    };
+    match what {
+        KeyDo::List => {
+            let list = keys.list(name);
+            if cli.json {
+                print_json(&serde_json::json!(
+                    list.iter()
+                        .map(|k| serde_json::json!({"id": k.id, "label": k.label, "created": k.created}))
+                        .collect::<Vec<_>>()
+                ));
+            } else if list.is_empty() {
+                println!("{name} has no S3 key");
+            } else {
+                for k in list {
+                    println!("{}  {}", k.id, k.label);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        KeyDo::Add(label) => match keys.create(name, label, auth::unix_now()) {
+            Ok((key, secret)) => {
+                note(&format!(
+                    "the S3 key {} \"{}\" of {name} was made (command line)",
+                    key.id, key.label
+                ));
+                if cli.json {
+                    print_json(&serde_json::json!({"id": key.id, "label": key.label, "secret": secret}));
+                } else {
+                    println!("access key: {}\nsecret key: {secret}", key.id);
+                    eprintln!("The secret key is shown this once.");
+                    if config.s3_bind.is_empty() {
+                        eprintln!("The S3 service is off: set s3_bind in the configuration file.");
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(cli, &e),
+        },
+        KeyDo::Remove(id) => match keys.revoke(name, id) {
+            Ok(true) => {
+                note(&format!("the S3 key {id} of {name} was taken back (command line)"));
                 print_applied(cli, &format!("the key {id} of {name} is taken back"), None, serde_json::json!({}));
                 ExitCode::SUCCESS
             }

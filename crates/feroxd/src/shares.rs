@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 /// The services a share can be served by.
-pub const SERVICES: &[&str] = &["smb", "sftp", "webdav", "ftp", "nfs", "dlna", "rsync"];
+pub const SERVICES: &[&str] = &["smb", "sftp", "webdav", "ftp", "nfs", "dlna", "rsync", "s3"];
 
 /// Everybody who has an account for the shares.
 pub const EVERYONE: &str = "*";
@@ -38,7 +38,7 @@ const HEADER: &str = "\
 # [share.NAME]
 # path = \"/srv/volumes/data/photos\"   # an existing folder
 # description = \"\"                   # optional
-# services = [\"smb\"]                  # smb, sftp, webdav, ftp, nfs, dlna, rsync
+# services = [\"smb\"]                  # smb, sftp, webdav, ftp, nfs, dlna, rsync, s3
 # guest = false                       # true: no password needed (Samba)
 # smb_encrypt = true                  # Samba: the traffic is encrypted (slow on an old processor)
 # time_machine = false                # Samba: Macs may back up into it with Time Machine (quota = its most)
@@ -425,6 +425,9 @@ pub fn check(share: &ShareDef) -> Result<(), String> {
             share.name
         ));
     }
+    if share.services.iter().any(|s| s == "s3") {
+        crate::s3::bucket_name(&share.name).map_err(|e| format!("share {:?}: {e}", share.name))?;
+    }
     for who in share.access.keys() {
         check_who(who).map_err(|e| format!("share {:?}: {e}", share.name))?;
     }
@@ -446,6 +449,21 @@ pub fn check_all(shares: &[ShareDef]) -> Result<(), String> {
             .any(|s| s.name.eq_ignore_ascii_case(&share.name))
         {
             return Err(format!("two shares are called {:?}", share.name));
+        }
+        let bucket = |s: &ShareDef| {
+            s.services
+                .iter()
+                .any(|n| n == "s3")
+                .then(|| crate::s3::bucket_name(&s.name).ok())
+                .flatten()
+        };
+        if let Some(name) = bucket(share)
+            && let Some(other) = shares[..i].iter().find(|s| bucket(s).as_ref() == Some(&name))
+        {
+            return Err(format!(
+                "the shares {:?} and {:?} would both be the bucket {name:?} of S3",
+                other.name, share.name
+            ));
         }
         if let Some(port) = share.webdav_port
             && let Some(other) = shares[..i].iter().find(|s| s.webdav_port == Some(port))
