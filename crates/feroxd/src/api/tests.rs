@@ -2055,6 +2055,7 @@ fn login_from_with_code(ip: [u8; 4], username: &str, password: &str, code: &str)
         .extensions_mut()
         .insert(axum::extract::ConnectInfo(crate::limits::Peer(
             std::net::IpAddr::from(ip),
+            std::time::Instant::now(),
         )));
     request
 }
@@ -2074,6 +2075,7 @@ fn login_from(ip: [u8; 4], username: &str, password: &str) -> Request<Body> {
         .extensions_mut()
         .insert(axum::extract::ConnectInfo(crate::limits::Peer(
             std::net::IpAddr::from(ip),
+            std::time::Instant::now(),
         )));
     request
 }
@@ -4603,4 +4605,78 @@ async fn previous_versions_are_listed_read_and_restored_with_the_rights_of_the_s
     let body = serde_json::json!({ "path": "b.txt", "beside": true });
     let restore = post_json(&format!("/api/files/sub/versions/{id}/restore"), &visitor, body);
     assert_eq!(send(&app, restore).await.0, StatusCode::FORBIDDEN);
+}
+
+fn network_app() -> (Router, tempfile::TempDir) {
+    const KEY: &str = "aFakeKeyAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_with(reference_nas(), password());
+    {
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.state_dir = dir.path().to_owned();
+        inner.runner = Arc::new(
+            feroxd_sys::exec::fake::FakeRunner::new()
+                .on("nft", 0, "", "")
+                .on("wg show", 0, "a\tb\t51820\toff\n", "")
+                .on("wg", 0, KEY, "")
+                .on("systemctl", 0, "", "")
+                .on("ip -o addr", 0, "2: eth0    inet 192.168.1.200/24 scope global eth0\n", ""),
+        );
+    }
+    (router(state), dir)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn firewall_rules_are_confirmed_through_a_connection_opened_after_them() {
+    let (app, _dir) = network_app();
+    let admin = logged_in(&app).await;
+    assert_eq!(send(&app, get("/api/firewall", None)).await.0, StatusCode::UNAUTHORIZED);
+    let (_, _, view) = send(&app, get("/api/firewall", Some(&admin))).await;
+    assert_eq!((&view["on"], &view["installed"], &view["lan"][0]), (&Value::Bool(false), &Value::Bool(true), &Value::from("192.168.1.0/24")));
+    let rule = |ports: &str| post_json("/api/firewall/rules", &admin, serde_json::json!({ "ports": ports, "source": "any" }));
+    assert_eq!(send(&app, rule("80; drop")).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, rule("8000-8010/tcp")).await.0, StatusCode::OK);
+    let old = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (status, _, waiting) = send(&app, post_json("/api/firewall/apply", &admin, serde_json::json!({}))).await;
+    assert_eq!((status, &waiting["seconds"]), (StatusCode::OK, &Value::from(60)));
+    let confirm = |opened: std::time::Instant| {
+        let mut r = post_json("/api/firewall/confirm", &admin, serde_json::json!({ "id": waiting["id"] }));
+        r.extensions_mut().insert(axum::extract::ConnectInfo(crate::limits::Peer([192, 168, 1, 7].into(), opened)));
+        r
+    };
+    let (status, headers, _) = send(&app, confirm(old)).await;
+    assert_eq!((status, headers.get("connection").unwrap().to_str().unwrap()), (StatusCode::TOO_EARLY, "close"));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(send(&app, confirm(std::time::Instant::now())).await.0, StatusCode::OK);
+    let (_, _, view) = send(&app, get("/api/firewall", Some(&admin))).await;
+    assert_eq!((&view["on"], &view["pending"], &view["changed"]), (&Value::Bool(true), &Value::Null, &Value::Bool(false)));
+    // its program is not removed while its rules are there
+    let remove = || request("POST", "/api/services/nftables/remove", Some(&admin), None);
+    assert_eq!(send(&app, remove()).await.0, StatusCode::CONFLICT);
+    assert_eq!(send(&app, post_json("/api/firewall/off", &admin, serde_json::json!({}))).await.0, StatusCode::OK);
+    let (_, _, view) = send(&app, get("/api/firewall", Some(&admin))).await;
+    assert_eq!(view["on"], false);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_vpn_gives_the_file_of_a_client_once_and_never_the_key_of_the_server() {
+    let (app, _dir) = network_app();
+    let admin = logged_in(&app).await;
+    let settings = |port: u16| {
+        let body = serde_json::json!({ "enabled": true, "port": port, "subnet": "10.88.0.0/24", "endpoint": "nas.example.org" });
+        request("PUT", "/api/vpn/settings", Some(&admin), Some(body))
+    };
+    assert_eq!(send(&app, settings(0)).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, settings(51820)).await.0, StatusCode::OK);
+    let (status, _, made) = send(&app, post_json("/api/vpn/peers", &admin, serde_json::json!({ "name": "phone", "scope": "nas" }))).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert!(made["config"].as_str().unwrap().contains("Endpoint = nas.example.org:51820"));
+    assert!(made["qr"].as_str().unwrap().starts_with("<svg"));
+    let (_, _, view) = send(&app, get("/api/vpn", Some(&admin))).await;
+    assert_eq!((&view["running"], &view["peers"][0]["name"]), (&Value::Bool(true), &Value::from("phone")));
+    assert!(view.get("private").is_none() && view["peers"][0].get("preshared").is_none());
+    assert_eq!(send(&app, get("/api/vpn/peers/phone/config", None)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(send(&app, request("DELETE", "/api/vpn/peers/phone", Some(&admin), None)).await.0, StatusCode::OK);
+    assert_eq!(send(&app, get("/api/vpn/peers/phone/config", Some(&admin))).await.0, StatusCode::BAD_REQUEST);
 }

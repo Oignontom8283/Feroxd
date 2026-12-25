@@ -17,6 +17,7 @@ mod devices;
 mod discovery;
 mod fans;
 mod files;
+mod firewall;
 mod fsutil;
 mod ftp;
 mod limits;
@@ -56,6 +57,7 @@ mod usage;
 mod versions;
 mod webdav;
 mod webusers;
+mod wireguard;
 mod zipdir;
 
 use std::process::ExitCode;

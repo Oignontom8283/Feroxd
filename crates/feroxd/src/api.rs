@@ -95,6 +95,12 @@ pub struct AppState {
 pub type Shared = Arc<AppState>;
 
 impl AppState {
+    /// The configuration file.
+    #[must_use]
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config_path
+    }
+
     /// How logins are checked now.
     #[must_use]
     pub fn credentials(&self) -> Credentials {
@@ -617,6 +623,8 @@ pub fn router(state: Shared) -> Router {
         .merge(keys::routes())
         .merge(backups::routes())
         .merge(schedule::routes())
+        .merge(firewall::routes())
+        .merge(wireguard::routes())
         .merge(linkshare::routes())
         .merge(terminal::routes())
         .merge(devices::routes())
@@ -759,7 +767,7 @@ pub(crate) enum ServiceLogin {
 /// Checks a name and a password for WebDAV or FTP: a key of the account, or its password when it has no one-time code.
 /// A wrong one counts for its address and goes to the journal.
 pub(crate) async fn service_login(
-    state: &AppState,
+    state: &Shared,
     ip: IpAddr,
     name: &str,
     password: &str,
@@ -780,6 +788,7 @@ pub(crate) async fn service_login(
         return ServiceLogin::Right { fresh: true };
     }
     if state.limiter.check(ip).is_err() {
+        crate::firewall::too_many_attempts(state, ip);
         return ServiceLogin::Paused;
     }
     let ok = match service_hash(state, name) {
@@ -1189,6 +1198,7 @@ async fn login(
             "login",
             &format!("login blocked from {ip}: too many wrong passwords"),
         );
+        crate::firewall::too_many_attempts(&state, ip);
         let mut err = ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "too many attempts, try again later",
@@ -1784,6 +1794,27 @@ async fn service_act(
                 format!("{action:?} is not something a service can do"),
             )
         })?;
+    // what these programs put in the kernel would stay there with nothing left to take it out
+    if action == crate::services::Action::Remove {
+        let state = state.clone();
+        blocking(move || {
+            let used = match service.id {
+                "nftables" => crate::firewall::Firewall::of(&state).in_use(),
+                "wireguard" => crate::wireguard::Vpn::new(state.runner.as_ref(), &state.state_dir, &state.config_path)
+                    .state()
+                    .is_ok_and(|s| s.server.enabled),
+                _ => false,
+            };
+            if used {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "it is in use: turn the firewall and the VPN off first",
+                ));
+            }
+            Ok(())
+        })
+        .await?;
+    }
     let task = state.tasks.start_for(
         &format!(
             "{} – {}",
@@ -4316,11 +4347,13 @@ mod linkshare;
 mod backups;
 mod schedule;
 mod devices;
+mod firewall;
 mod recovery;
 pub use recovery::{check_base as check_link_base, url_of as link_url};
 mod signin;
 mod terminal;
 mod versions;
+mod wireguard;
 
 #[cfg(test)]
 pub(crate) mod tests;
