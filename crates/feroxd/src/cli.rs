@@ -177,6 +177,16 @@ pub enum Command {
         #[command(subcommand)]
         action: DevicesAction,
     },
+    /// The firewall: which services are reached, and from where
+    Firewall {
+        #[command(subcommand)]
+        action: FirewallAction,
+    },
+    /// The VPN server (WireGuard) and its clients
+    Vpn {
+        #[command(subcommand)]
+        action: VpnAction,
+    },
     /// The automatic updates of the packages
     Update {
         #[command(subcommand)]
@@ -686,6 +696,134 @@ pub enum DevicesAction {
     },
     /// The way to a device
     Trace { device: String },
+}
+
+/// What to do with the firewall.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum FirewallAction {
+    /// Whether it is on, its rules, and what is always open
+    Status,
+    /// The services a rule can name, and their ports
+    Services,
+    /// The rules as the packet filter of the machine gets them
+    Show,
+    /// Add a rule at the end (the first rule that applies decides). Nothing changes before `apply`
+    RuleAdd {
+        /// A service (see `firewall services`)
+        #[arg(long, conflicts_with = "ports", required_unless_present = "ports")]
+        service: Option<String>,
+        /// Or ports: 8080/tcp, 6000-6010/udp
+        #[arg(long)]
+        ports: Option<String>,
+        /// any, lan (the local networks), or networks: 192.168.1.0/24,fd00::/8
+        #[arg(long, default_value = "lan")]
+        from: String,
+        /// Refuse instead of letting in
+        #[arg(long)]
+        deny: bool,
+        /// A note
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Remove a rule
+    RuleRemove { id: u32 },
+    /// Turn a rule on
+    RuleEnable { id: u32 },
+    /// Turn a rule off
+    RuleDisable { id: u32 },
+    /// Move a rule one place up, or down
+    RuleMove {
+        id: u32,
+        #[arg(value_parser = ["up", "down"])]
+        to: String,
+    },
+    /// Change the settings
+    Set {
+        /// What happens to what is refused: nothing is answered (drop), or the other side is told (reject)
+        #[arg(long)]
+        refuse: Option<crate::firewall::Refuse>,
+        /// Minutes an address that tries too many passwords is refused (0: never)
+        #[arg(long)]
+        ban_minutes: Option<u32>,
+    },
+    /// Turn the firewall on, or load the changed rules. Without a confirmation in time, what was in force comes back
+    Apply {
+        /// Seconds to run `feroxd firewall confirm`
+        #[arg(long, default_value_t = crate::firewall::CONFIRM_WITHIN)]
+        confirm_within: u32,
+        /// Keep the rules at once, without a way back
+        #[arg(long, conflicts_with = "confirm_within")]
+        now: bool,
+    },
+    /// Keep the rules just loaded
+    Confirm,
+    /// Bring back the rules in force before, without waiting
+    Revert,
+    /// Turn the firewall off (its rules are kept)
+    Off,
+    /// Let an address refused for its wrong passwords come back
+    Unban { address: std::net::IpAddr },
+}
+
+/// What to do with the VPN.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum VpnAction {
+    /// The server, its clients and when they were last seen
+    Status,
+    /// Turn it on (its keys are made the first time)
+    On,
+    /// Turn it off
+    Off,
+    /// Change the settings
+    Set {
+        /// The UDP port it listens on
+        #[arg(long)]
+        port: Option<u16>,
+        /// Its network (only without clients)
+        #[arg(long)]
+        subnet: Option<String>,
+        /// The name or address the clients connect to, NAME or NAME:PORT (empty: the name of the machine)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// The DNS servers given to the clients (empty: none)
+        #[arg(long)]
+        dns: Option<String>,
+        /// Let clients reach the network, not only this machine
+        #[arg(long)]
+        route: bool,
+        /// Keep all clients to this machine
+        #[arg(long, conflicts_with = "route")]
+        no_route: bool,
+    },
+    /// Add a client and print its file, once: its private key is not kept
+    PeerAdd {
+        /// Its name (a-z, 0-9, -)
+        name: String,
+        /// Whose it is
+        #[arg(long, default_value = "")]
+        account: String,
+        /// Where it may go: nas (this machine), lan (its network too), full (all its traffic)
+        #[arg(long, value_enum, default_value = "nas")]
+        scope: crate::wireguard::Scope,
+        /// Print a QR code too
+        #[arg(long)]
+        qr: bool,
+    },
+    /// Give a client new keys and print its new file, once
+    PeerRenew {
+        name: String,
+        /// Print a QR code too
+        #[arg(long)]
+        qr: bool,
+    },
+    /// Print the file of a client without its private key
+    PeerConfig { name: String },
+    /// Let a client in again
+    PeerEnable { name: String },
+    /// Shut a client out, without removing it
+    PeerDisable { name: String },
+    /// Remove a client
+    PeerRemove { name: String },
 }
 
 /// What to do with the automatic updates.
@@ -1293,6 +1431,8 @@ pub fn main() -> ExitCode {
             version_restore(&cli, share, path, snapshot, *beside)
         }
         Command::Devices { action } => devices_command(&cli, action),
+        Command::Firewall { action } => firewall_command(&cli, action),
+        Command::Vpn { action } => vpn_command(&cli, action),
         Command::Update { action } => match action {
             UpdateAction::Status => update_status(&cli),
             UpdateAction::Run => update_run(&cli),
@@ -3677,6 +3817,268 @@ fn devices_do(cli: &Cli, config: &Config, action: &DevicesAction) -> Result<(), 
             Ok(())
         }
     }
+}
+
+fn firewall_command(cli: &Cli, action: &FirewallAction) -> ExitCode {
+    use crate::firewall::{Action, Firewall, Rule, SERVICES, net, now_ms};
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let runner = RealRunner::new();
+    let firewall = Firewall::new(&runner, &config.state_dir, &cli.config);
+    // what was done, for the journal and the person
+    let result: Result<String, String> = match action {
+        FirewallAction::Status => return shown(cli, firewall_status(cli, &firewall)),
+        FirewallAction::Services => {
+            let env = firewall.env();
+            if cli.json {
+                print_json(&SERVICES.iter().map(|s| serde_json::json!({"id": s.id, "label": s.label, "ports": net::list(&env.ports(s.id))})).collect::<Vec<_>>());
+            } else {
+                for s in SERVICES {
+                    println!("{:<10} {:<34} {}", s.id, s.label, net::list(&env.ports(s.id)));
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        FirewallAction::Show => {
+            return shown(
+                cli,
+                firewall.preview().map(|text| {
+                    if cli.json { print_json(&serde_json::json!({ "text": text })) } else { print!("{text}") }
+                }),
+            );
+        }
+        FirewallAction::RuleAdd { service, ports, from, deny, note } => {
+            let rule = Rule {
+                id: 0,
+                service: service.clone().unwrap_or_default(),
+                ports: ports.clone().unwrap_or_default(),
+                source: from.clone(),
+                action: if *deny { Action::Deny } else { Action::Allow },
+                label: note.clone(),
+                enabled: true,
+            };
+            firewall.edit(|c| c.put(&rule)).map(|id| format!("rule {id} added"))
+        }
+        FirewallAction::RuleRemove { id } => firewall.edit(|c| c.remove(*id)).map(|()| format!("rule {id} removed")),
+        FirewallAction::RuleEnable { id } | FirewallAction::RuleDisable { id } => {
+            let on = matches!(action, FirewallAction::RuleEnable { .. });
+            firewall
+                .edit(|c| c.enable(*id, on))
+                .map(|()| format!("rule {id} turned {}", if on { "on" } else { "off" }))
+        }
+        FirewallAction::RuleMove { id, to } => firewall.edit(|c| c.shift(*id, to == "up")).map(|()| format!("rule {id} moved {to}")),
+        FirewallAction::Set { refuse, ban_minutes } => firewall
+            .edit(|c| c.set(refuse.unwrap_or(c.refuse), ban_minutes.unwrap_or(c.ban_minutes)))
+            .map(|()| "settings saved".to_owned()),
+        FirewallAction::Apply { now: true, .. } => firewall.apply_now().map(|()| "the rules are in force".to_owned()),
+        FirewallAction::Apply { confirm_within, .. } => {
+            // the service takes the rules back: a command would die with the connection it cut
+            if crate::daemon::running(&config.state_dir).is_none() {
+                Err("the service is not running: nothing would bring the old rules back. Start it, or use --now".to_owned())
+            } else {
+                firewall.apply(*confirm_within).map(|p| {
+                    format!(
+                        "the rules are loaded for {} s: open a NEW connection to this machine and run `feroxd firewall confirm` there",
+                        p.seconds_left(now_ms())
+                    )
+                })
+            }
+        }
+        FirewallAction::Confirm => match firewall.pending() {
+            Some(p) => firewall.confirm(&p.id).map(|()| "the rules are in force".to_owned()),
+            None => Err("nothing waits to be confirmed".to_owned()),
+        },
+        FirewallAction::Revert => firewall.revert().map(|()| "the rules in force before are back".to_owned()),
+        FirewallAction::Off => firewall.off().map(|()| "the firewall is off".to_owned()),
+        FirewallAction::Unban { address } => firewall.unban(*address).map(|()| format!("{address} may come back")),
+    };
+    match result {
+        Ok(text) => {
+            serve::open_journal(&config).info("firewall", &format!("{text} (command line)"));
+            let edited = matches!(
+                action,
+                FirewallAction::RuleAdd { .. }
+                    | FirewallAction::RuleRemove { .. }
+                    | FirewallAction::RuleEnable { .. }
+                    | FirewallAction::RuleDisable { .. }
+                    | FirewallAction::RuleMove { .. }
+                    | FirewallAction::Set { .. }
+            );
+            let hint = edited.then(|| "nothing changes before `feroxd firewall apply`".to_owned());
+            print_applied(cli, &text, hint.as_ref(), serde_json::json!({}));
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
+    }
+}
+
+fn shown(cli: &Cli, result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => report_error(cli, &e),
+    }
+}
+
+fn firewall_status(cli: &Cli, firewall: &crate::firewall::Firewall) -> Result<(), String> {
+    use crate::firewall::{Action, Refuse, net, now_ms};
+    let (config, active, env) = (firewall.config()?, firewall.active()?, firewall.env());
+    let changed = active.as_ref().is_some_and(|a| *a != config);
+    let pending = firewall.pending().map(|p| p.seconds_left(now_ms()));
+    let banned = firewall.banned();
+    if cli.json {
+        print_json(&serde_json::json!({
+            "installed": firewall.available(), "on": active.is_some(), "changed": changed, "seconds_to_confirm": pending,
+            "refuse": config.refuse, "ban_minutes": config.ban_minutes, "rules": config.rules,
+            "lan": env.lan.iter().map(ToString::to_string).collect::<Vec<_>>(), "always": net::list(&env.guard().ports), "banned": banned,
+        }));
+        return Ok(());
+    }
+    println!("firewall: {}{}", if active.is_some() { "on" } else { "off" }, if firewall.available() { "" } else { " (its program is not installed)" });
+    if let Some(seconds) = pending {
+        println!("new rules wait to be confirmed: {seconds} s left");
+    }
+    if changed {
+        println!("the rules below are not all in force: run `feroxd firewall apply`");
+    }
+    println!("always open to the private networks: {}", net::list(&env.guard().ports));
+    println!("local networks (lan): {}", net::list(&env.lan));
+    println!("what is refused: {}", if config.refuse == Refuse::Drop { "drop" } else { "reject" });
+    if config.ban_minutes > 0 {
+        println!("too many wrong passwords: refused for {} min ({} now)", config.ban_minutes, banned.len());
+        banned.iter().for_each(|ip| println!("  {ip}"));
+    }
+    for r in &config.rules {
+        println!(
+            "{:>3} {} {} from {}{}{}",
+            r.id,
+            if r.action == Action::Allow { "allow" } else { "deny " },
+            if r.service.is_empty() { &r.ports } else { &r.service },
+            r.source,
+            if r.enabled { "" } else { " (off)" },
+            if r.label.is_empty() { String::new() } else { format!("  # {}", r.label) }
+        );
+    }
+    Ok(())
+}
+
+fn vpn_command(cli: &Cli, action: &VpnAction) -> ExitCode {
+    use crate::wireguard::{Change, Made, Vpn};
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let runner = RealRunner::new();
+    let vpn = Vpn::new(&runner, &config.state_dir, &cli.config);
+    let change = |edit: &dyn Fn(&mut Change)| -> Result<(String, Option<String>), String> {
+        let mut c = Change::from(&vpn.state()?.server);
+        edit(&mut c);
+        let warning = vpn.set(&c)?;
+        Ok((format!("the VPN is {}", if c.enabled { "on" } else { "off" }), warning))
+    };
+    // its file goes to the standard output alone, so that it can be sent to a file
+    let made = |name: &str, what: &str, qr: bool, made: Made| -> Result<(String, Option<String>), String> {
+        if cli.json {
+            print_json(&serde_json::json!({ "ok": true, "name": name, "address": made.address, "config": made.config }));
+        } else {
+            print!("{}", made.config);
+            if qr {
+                eprint!("{}", crate::qr::qr_text(&made.config)?);
+            }
+        }
+        Ok((format!("client {name} {what}"), None))
+    };
+    let result = match action {
+        VpnAction::Status => return shown(cli, vpn_status(cli, &vpn)),
+        VpnAction::PeerConfig { name } => {
+            return shown(
+                cli,
+                vpn.config_of(name).map(|text| {
+                    if cli.json { print_json(&serde_json::json!({ "config": text })) } else { print!("{text}") }
+                }),
+            );
+        }
+        VpnAction::On => change(&|c| c.enabled = true),
+        VpnAction::Off => change(&|c| c.enabled = false),
+        VpnAction::Set { port, subnet, endpoint, dns, route, no_route } => change(&|c| {
+            c.port = port.unwrap_or(c.port);
+            c.route = if *route || *no_route { *route } else { c.route };
+            for (new, old) in [(subnet, &mut c.subnet), (endpoint, &mut c.endpoint), (dns, &mut c.dns)] {
+                if let Some(new) = new {
+                    old.clone_from(new);
+                }
+            }
+        }),
+        VpnAction::PeerAdd { name, account, scope, qr } => vpn.add(name, account, *scope).and_then(|m| made(name, "added", *qr, m)),
+        VpnAction::PeerRenew { name, qr } => vpn.renew(name).and_then(|m| made(name, "renewed", *qr, m)),
+        VpnAction::PeerEnable { name } => vpn.enable(name, true).map(|()| (format!("client {name} let in"), None)),
+        VpnAction::PeerDisable { name } => vpn.enable(name, false).map(|()| (format!("client {name} shut out"), None)),
+        VpnAction::PeerRemove { name } => vpn.remove(name).map(|()| (format!("client {name} removed"), None)),
+    };
+    match result {
+        Ok((text, warning)) => {
+            serve::open_journal(&config).info("vpn", &format!("{text} (command line)"));
+            if matches!(action, VpnAction::PeerAdd { .. } | VpnAction::PeerRenew { .. }) {
+                eprintln!("{text}: this file is not shown again");
+            } else {
+                print_applied(cli, &text, warning.as_ref(), serde_json::json!({}));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
+    }
+}
+
+fn vpn_status(cli: &Cli, vpn: &crate::wireguard::Vpn) -> Result<(), String> {
+    let state = vpn.state()?;
+    let live = vpn.live();
+    let s = &state.server;
+    let of = |public: &str| live.iter().flatten().find(|l| l.public == public);
+    if cli.json {
+        let peers: Vec<_> = state
+            .peers
+            .iter()
+            .map(|p| {
+                let l = of(&p.public);
+                serde_json::json!({
+                    "name": p.name, "account": p.account, "scope": p.scope, "address": p.address, "enabled": p.enabled,
+                    "endpoint": l.and_then(|l| l.endpoint.clone()), "handshake": l.and_then(|l| l.handshake),
+                    "received": l.map_or(0, |l| l.received), "sent": l.map_or(0, |l| l.sent),
+                })
+            })
+            .collect();
+        print_json(&serde_json::json!({
+            "installed": vpn.available(), "enabled": s.enabled, "running": live.is_some(), "port": s.port,
+            "subnet": s.subnet.to_string(), "endpoint": s.endpoint, "dns": s.dns, "route": s.route, "public": s.public, "peers": peers,
+        }));
+        return Ok(());
+    }
+    let how = match (s.enabled, live.is_some()) {
+        (false, _) => "off",
+        (true, true) => "on",
+        (true, false) => "on, but its interface is down",
+    };
+    println!("VPN: {how}{}", if vpn.available() { "" } else { " (wg is not installed)" });
+    println!("port {}/udp, network {}, clients connect to {}", s.port, s.subnet, if s.endpoint.is_empty() { vpn.hostname() } else { s.endpoint.clone() });
+    println!("clients reach: {}", if s.route { "what each is let to" } else { "this machine only" });
+    for p in &state.peers {
+        let l = of(&p.public);
+        let seen = l.and_then(|l| l.handshake).map_or_else(
+            || "never seen".to_owned(),
+            |t| format!("seen {} ago", human_duration(u64::try_from(feroxd_core::time::now() - t).unwrap_or(0))),
+        );
+        println!(
+            "{:<20} {:<15} {:?}{}  {seen}  received {}, sent {}",
+            p.name,
+            p.address,
+            p.scope,
+            if p.enabled { "" } else { " (off)" },
+            human_size(l.map_or(0, |l| l.received)),
+            human_size(l.map_or(0, |l| l.sent))
+        );
+    }
+    Ok(())
 }
 
 fn update_run(cli: &Cli) -> ExitCode {

@@ -247,6 +247,36 @@ pub fn run(config_path: &Path) -> ExitCode {
                 let _ = tokio::task::spawn_blocking(move || crate::schedule::tick(&shared)).await;
             }
         });
+        // the packet filter: what was in force is loaded, rules nobody confirms in time are taken back, and every ten
+        // minutes the rules follow the addresses and the ports of the machine
+        let guarding = state.clone();
+        let _ = std::thread::Builder::new().name("firewall".to_owned()).spawn(move || {
+            use crate::firewall::{Firewall, start, watch};
+            if let Err(e) = crate::wireguard::Vpn::new(guarding.runner.as_ref(), &guarding.state_dir, guarding.config_path()).restart() {
+                guarding.journal.warn("vpn", &e);
+            }
+            start(&guarding);
+            let (mut seen, mut looks, mut told) = (None, 0_u32, String::new());
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let firewall = Firewall::of(&guarding);
+                match watch(&firewall, &mut seen, std::time::Instant::now()) {
+                    Ok(false) => {}
+                    Ok(true) => guarding.journal.warn("firewall", "nobody confirmed the new rules: those in force before are back"),
+                    Err(e) => guarding.journal.error("firewall", &format!("the rules in force before could not be loaded, none are: {e}")),
+                }
+                looks += 1;
+                if looks >= 300 {
+                    looks = 0;
+                    // said once, not every ten minutes
+                    let problem = firewall.refresh().err().unwrap_or_default();
+                    if !problem.is_empty() && problem != told {
+                        guarding.journal.error("firewall", &problem);
+                    }
+                    told = problem;
+                }
+            }
+        });
         // every six hours: does a disk report a problem? It is told once, to the notification address
         let watching = state.clone();
         tokio::spawn(async move {

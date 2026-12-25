@@ -250,7 +250,7 @@ where
 
 impl Connected<IncomingStream<'_, TlsListener<crate::limits::Limited>>> for crate::limits::Peer {
     fn connect_info(stream: IncomingStream<'_, TlsListener<crate::limits::Limited>>) -> Self {
-        Self(stream.remote_addr().ip())
+        Self(stream.remote_addr().ip(), std::time::Instant::now())
     }
 }
 
@@ -370,7 +370,7 @@ impl Listener for EitherListener {
 
 impl Connected<IncomingStream<'_, EitherListener>> for crate::limits::Peer {
     fn connect_info(stream: IncomingStream<'_, EitherListener>) -> Self {
-        Self(stream.remote_addr().ip())
+        Self(stream.remote_addr().ip(), std::time::Instant::now())
     }
 }
 

@@ -63,13 +63,14 @@ pub fn client_of(peer: IpAddr, forwarded_for: Option<&str>) -> IpAddr {
         .unwrap_or(peer)
 }
 
-/// The address a request comes from: the one of the connection itself, never a header that a client could write.
+/// The address a request comes from (the one of the connection itself, never a header that a client could write), and
+/// since when its connection is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Peer(pub IpAddr);
+pub struct Peer(pub IpAddr, pub std::time::Instant);
 
 impl Connected<IncomingStream<'_, Limited>> for Peer {
     fn connect_info(stream: IncomingStream<'_, Limited>) -> Self {
-        Self(stream.remote_addr().ip())
+        Self(stream.remote_addr().ip(), std::time::Instant::now())
     }
 }
 

@@ -68,6 +68,25 @@ pub const SERVICES: &[Service] = &[
         removable: true,
     },
     Service {
+        // a tool: its own unit would load /etc/nftables.conf, which starts by emptying every table of the machine
+        id: "nftables",
+        tool: true,
+        label: "Firewall (nftables)",
+        programs: &["nft"],
+        packages: &["nftables"],
+        units: &[],
+        removable: true,
+    },
+    Service {
+        id: "wireguard",
+        tool: true,
+        label: "VPN (WireGuard)",
+        programs: &["wg"],
+        packages: &["wireguard-tools"],
+        units: &[],
+        removable: true,
+    },
+    Service {
         id: "archives",
         tool: true,
         label: "Archives (libarchive: zip, tar, 7z, rar)",
@@ -138,7 +157,8 @@ fn ok(runner: &dyn Runner, program: &str, args: &[&str]) -> bool {
     runner.run(program, args, SHORT).is_ok_and(|o| o.success())
 }
 
-fn has_program(runner: &dyn Runner, program: &str) -> bool {
+/// Is this program installed?
+pub fn has_program(runner: &dyn Runner, program: &str) -> bool {
     // a real machine: looked for in the folders of programs (running smbd only to see it is there takes seconds on
     // a small processor); otherwise (the tests) the runner is asked
     if runner.is_real() {

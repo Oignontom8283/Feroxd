@@ -353,6 +353,9 @@ a.btn { text-decoration: none; }
 .day-set > span { display: inline-flex; align-items: center; gap: 4px; }
 .check-set > div { display: flex; align-items: center; gap: 6px; min-height: 22px; }
 
+.page-props { padding: 8px 10px; border: 1px solid var(--line); background: var(--panel); }
+.conf { margin: 0 0 8px; padding: 8px; max-height: 40vh; overflow: auto; border: 1px solid var(--line); font: 12px/1.45 "DejaVu Sans Mono", Consolas, monospace; }
+.fw-count { font-size: 28px; text-align: center; }
 .svc-list { display: flex; flex-direction: column; }
 .svc-row { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--line-soft); }
 .svc-row:last-child { border-bottom: 0; }

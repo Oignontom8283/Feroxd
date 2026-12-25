@@ -100,6 +100,26 @@ pub const CATALOG: &[Permission] = &[
         includes: &["schedule.view"],
     },
     Permission {
+        id: "firewall.view",
+        group: "firewall",
+        includes: &[],
+    },
+    Permission {
+        id: "firewall.manage",
+        group: "firewall",
+        includes: &["firewall.view"],
+    },
+    Permission {
+        id: "vpn.view",
+        group: "vpn",
+        includes: &[],
+    },
+    Permission {
+        id: "vpn.manage",
+        group: "vpn",
+        includes: &["vpn.view"],
+    },
+    Permission {
         id: "settings.view",
         group: "settings",
         includes: &[],
