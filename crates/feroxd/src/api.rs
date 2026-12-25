@@ -1713,7 +1713,7 @@ async fn service_act(
                     }
                 }
                 // NFS installed or started: what the shares say is exported now
-                if service.id == "nfs"
+                if (service.id == "nfs" || service.id == "dlna")
                     && matches!(
                         action,
                         crate::services::Action::Install | crate::services::Action::Start

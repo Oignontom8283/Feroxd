@@ -27,12 +27,14 @@ const SERVICES = [
   { id: "sftp", label: "SFTP", icon: "lock", byDefault: false },
   { id: "webdav", label: "WebDAV", icon: "network", byDefault: false },
   { id: "nfs", label: "NFS", icon: "network", byDefault: false },
+  { id: "dlna", label: "DLNA", icon: "network", byDefault: false },
 ];
 
 export async function load() {
   // the folders worth suggesting come from the summary, which not everybody may see
   const [samba, summary, accounts, sftp, services] = await Promise.all([api.samba(), api.summary().catch(() => null), api.accounts().catch(() => null), api.sftp().catch(() => null), api.services().catch(() => null)]);
   samba.status.sftp_installed = Boolean(sftp && sftp.installed);
+  samba.status.dlna_installed = Boolean(services && services.some((s) => s.id === "dlna" && s.installed));
   samba.status.nfs_installed = Boolean(services && services.some((s) => s.id === "nfs" && s.installed));
   return { samba, summary, accounts };
 }
@@ -55,6 +57,7 @@ function serviceReady(status, id) {
   // served by Feroxd itself
   if (id === "webdav") return true;
   if (id === "nfs") return status.nfs_installed;
+  if (id === "dlna") return status.dlna_installed;
   return false;
 }
 

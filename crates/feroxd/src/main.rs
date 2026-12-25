@@ -10,6 +10,7 @@ mod auth;
 mod certs;
 mod cli;
 mod config;
+mod dlna;
 mod control;
 mod daemon;
 mod discovery;

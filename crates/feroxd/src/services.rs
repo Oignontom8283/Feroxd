@@ -50,6 +50,15 @@ pub const SERVICES: &[Service] = &[
         removable: true,
     },
     Service {
+        id: "dlna",
+        tool: false,
+        label: "DLNA (minidlna)",
+        programs: &["minidlnad", "/usr/sbin/minidlnad"],
+        packages: &["minidlna"],
+        units: &["minidlna"],
+        removable: true,
+    },
+    Service {
         id: "archives",
         tool: true,
         label: "Archives (libarchive: zip, tar, 7z, rar)",

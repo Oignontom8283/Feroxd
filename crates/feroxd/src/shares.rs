@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 /// The services a share can be served by.
-pub const SERVICES: &[&str] = &["smb", "sftp", "webdav", "nfs"];
+pub const SERVICES: &[&str] = &["smb", "sftp", "webdav", "nfs", "dlna"];
 
 /// Everybody who has an account for the shares.
 pub const EVERYONE: &str = "*";
@@ -1165,6 +1165,7 @@ impl<'a> Manager<'a> {
         let supers = self.file.superusers();
         self.sync_sftp(shares, &supers, &mut outcome);
         self.sync_nfs(shares, &mut outcome);
+        self.sync_dlna(shares, &mut outcome);
         for share in shares.iter().filter(|s| s.served_by("smb")) {
             match (self.check_folder)(&share.path) {
                 Ok(path) => {
@@ -1209,6 +1210,28 @@ impl<'a> Manager<'a> {
         let applied = self.samba.apply_generated(&globals, &sections, confirmed)?;
         outcome.warnings.extend(applied.warning);
         Ok(outcome)
+    }
+
+    /// DLNA follows the shares too (only when a share uses it, or used it).
+    fn sync_dlna(&self, shares: &[ShareDef], outcome: &mut Outcome) {
+        let mut checked = Vec::new();
+        for share in shares.iter().filter(|s| s.served_by("dlna")) {
+            match (self.check_folder)(&share.path) {
+                Ok(path) => {
+                    let mut kept = share.clone();
+                    kept.path = path;
+                    checked.push(kept);
+                }
+                Err(why) => outcome.warnings.push(format!(
+                    "share {:?} is not served by DLNA: {why}",
+                    share.name
+                )),
+            }
+        }
+        match crate::dlna::sync(self.samba.runner(), &checked) {
+            Ok(said) => outcome.warnings.extend(said),
+            Err(e) => outcome.warnings.push(e),
+        }
     }
 
     /// NFS follows the shares too (only when a share uses it, or used it).
