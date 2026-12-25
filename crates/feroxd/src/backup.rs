@@ -401,7 +401,8 @@ pub(crate) fn run_in(root: &Path, job: &Job, task: &TaskHandle, now: i64) -> Res
         let _ = fs::remove_dir_all(&partial);
         return Err(if e.to_string() == "stopped" { "stopped".to_owned() } else { e.to_string() });
     }
-    let name = snapshot_name(now);
+    // two runs within one second: the second takes the next name
+    let name = (now..).map(snapshot_name).find(|n| !dest.join(n).exists()).unwrap_or_default();
     fs::rename(&partial, dest.join(&name)).map_err(|e| e.to_string())?;
     let mut all = snapshots(&Job { dest: dest.display().to_string(), ..job.clone() });
     while all.len() > job.keep as usize {
@@ -587,6 +588,21 @@ mod tests {
         let after = snapshots(&j);
         assert_eq!(after.len(), 2);
         assert!(!after.contains(&names[0]));
+    }
+
+    #[test]
+    fn two_runs_within_a_second_both_keep_their_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let j = job(&root);
+        fs::create_dir_all(root.join("data/docs/sub")).unwrap();
+        fs::write(root.join("data/docs/a.txt"), "aaa").unwrap();
+        fs::write(root.join("data/docs/sub/b.txt"), "bbb").unwrap();
+        symlink("a.txt", root.join("data/docs/link")).unwrap();
+        let first = run_in(&root, &j, &task(), 1_800_000_000).unwrap();
+        let second = run_in(&root, &j, &task(), 1_800_000_000).unwrap();
+        assert_ne!(first.split(':').next(), second.split(':').next());
+        assert_eq!(snapshots(&j).len(), 2);
     }
 
     #[test]
