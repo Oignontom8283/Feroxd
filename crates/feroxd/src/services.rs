@@ -1,4 +1,4 @@
-//! The services that serve the shares (Samba, NFS): whether they are installed and running, and installing,
+//! The services that serve the shares (Samba, NFS, rsync...): whether they are installed and running, and installing,
 //! stopping, starting and removing them. The package manager and the service manager of the machine do the work
 //! (`apt-get` and `systemctl` on Debian); a machine without them is told what to do by hand.
 
@@ -56,6 +56,15 @@ pub const SERVICES: &[Service] = &[
         programs: &["minidlnad", "/usr/sbin/minidlnad"],
         packages: &["minidlna"],
         units: &["minidlna"],
+        removable: true,
+    },
+    Service {
+        id: "rsync",
+        tool: false,
+        label: "rsync (daemon)",
+        programs: &["rsync"],
+        packages: &["rsync"],
+        units: &["rsync"],
         removable: true,
     },
     Service {

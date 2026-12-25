@@ -11,7 +11,7 @@ for Samba, the file `/etc/samba/feroxd.conf`, which `smb.conf` includes.
 [share.Photos]
 path = "/srv/volumes/data/photos"
 description = "Photos of the family"
-services = ["smb"]          # the services that serve it: smb, sftp, webdav, ftp, nfs, dlna (sftp.md, webdav.md, ftp.md, nfs.md, dlna.md)
+services = ["smb"]          # the services that serve it: smb, sftp, webdav, ftp, nfs, dlna, rsync (sftp.md, webdav.md, ftp.md, nfs.md, dlna.md, rsync.md)
 guest = false               # true: no password needed (Samba)
 smb_encrypt = true          # SMB traffic encrypted (the default)
 webdav_port = 8443          # WebDAV: this share alone on its own port (webdav.md)
@@ -25,6 +25,9 @@ anna = "rw"
 
 [smb]                       # Samba as a whole
 signing = true              # every exchange signed (the default)
+
+[rsync]                     # the rsync daemon as a whole (rsync.md)
+networks = ["192.168.1.0/24"]   # who may connect (the private networks by default)
 ```
 
 - Who is not named has no access. A share that names nobody is not served at all.
@@ -124,7 +127,7 @@ feroxd reload
 | `--nobody` | `share set`: take every right away (the share is no longer served). |
 | `--description TEXT` | A description (empty to remove it). |
 | `--path FOLDER` | `share set`: share another folder. |
-| `--service NAME` | The services that serve it (`smb`, `sftp`, `webdav`, `ftp`, `nfs`, `dlna`). |
+| `--service NAME` | The services that serve it (`smb`, `sftp`, `webdav`, `ftp`, `nfs`, `dlna`, `rsync`). |
 | `--webdav-port PORT` | WebDAV on a port of its own for this share (`set`: `--no-webdav-port` to take it away). |
 | `--guest`, `--no-guest` | No password needed, or a password needed. |
 | `--smb-encrypt`, `--no-smb-encrypt` | SMB traffic encrypted (the default), or not. `share add` has `--no-smb-encrypt`. |

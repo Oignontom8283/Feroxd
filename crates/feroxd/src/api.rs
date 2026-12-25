@@ -515,6 +515,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/certs/{name}/download", get(cert_download))
         .route("/api/sftp", get(sftp_overview))
         .route("/api/sftp/settings", put(sftp_settings))
+        .route("/api/rsync", get(rsync_overview))
+        .route("/api/rsync/settings", put(rsync_settings))
         .route(
             "/api/me/ssh-keys",
             get(own_keys)
@@ -1769,8 +1771,8 @@ async fn service_act(
                         Err(e) => task.log(&e),
                     }
                 }
-                // NFS installed or started: what the shares say is exported now
-                if (service.id == "nfs" || service.id == "dlna")
+                // installed or started: what the shares say is served now
+                if matches!(service.id, "nfs" | "dlna" | "rsync")
                     && matches!(
                         action,
                         crate::services::Action::Install | crate::services::Action::Start
@@ -3870,6 +3872,53 @@ async fn sftp_settings(
     .await
 }
 
+// -------------------------------------------------------------------------------------------------------- rsync
+
+async fn rsync_overview(
+    State(state): State<Shared>,
+    who: Authed,
+) -> Result<Json<crate::rsync::Overview>, ApiError> {
+    who.require(&state, "shares.view")?;
+    blocking(move || {
+        let settings = state.shares.rsync().unwrap_or_default();
+        Ok(Json(crate::rsync::overview(&settings)))
+    })
+    .await
+}
+
+/// Changes which networks may use the rsync daemon (none: those by default), and applies it.
+async fn rsync_settings(
+    State(state): State<Shared>,
+    who: Authed,
+    Json(b): Json<crate::rsync::RsyncSettings>,
+) -> Result<Json<Changed>, ApiError> {
+    who.require(&state, "shares.manage")?;
+    blocking(move || {
+        b.check()
+            .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e))?;
+        state
+            .shares
+            .set_rsync(&b)
+            .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        state.journal.info(
+            "rsync",
+            &format!("{} let these networks use rsync: {}", who.user, b.allowed().join(" ")),
+        );
+        let samba = samba_of(&state);
+        let check = folder_check(&state);
+        let warnings =
+            match crate::shares::Manager::new(&state.shares, &samba, &check).apply_file(false) {
+                Ok(o) => o.warnings,
+                Err(e) => vec![e],
+            };
+        Ok(Json(Changed {
+            ok: true,
+            warning: (!warnings.is_empty()).then(|| warnings.join(" ")),
+        }))
+    })
+    .await
+}
+
 #[derive(Serialize)]
 struct KeysView {
     keys: String,
@@ -4090,6 +4139,7 @@ async fn other_revoke(
         sessions.sessions.revoke_user(&who_gone);
         crate::terminal::close_all_of(&who_gone);
         let _ = crate::appkeys::AppKeys::in_dir(&sessions.state_dir).revoke_all(&who_gone);
+        let _ = crate::rsync::Keys::beside(sessions.shares.path()).revoke(&who_gone);
         crate::webdav::remembered().forget_all();
     }
     result
@@ -4111,6 +4161,7 @@ async fn user_remove(
         sessions.sessions.revoke_user(&who_gone);
         crate::terminal::close_all_of(&who_gone);
         let _ = crate::appkeys::AppKeys::in_dir(&sessions.state_dir).revoke_all(&who_gone);
+        let _ = crate::rsync::Keys::beside(sessions.shares.path()).revoke(&who_gone);
         crate::sharelinks::Store::in_dir(&sessions.state_dir).remove_of(&who_gone);
         crate::webdav::remembered().forget_all();
     }

@@ -4001,6 +4001,55 @@ async fn webdav_refuses_the_password_of_an_account_with_a_one_time_code_and_take
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn an_rsync_key_is_for_who_may_open_a_share_served_by_rsync_and_goes_with_the_account() {
+    let (app, state, dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    let (status, _, _) = send(&app, post_json("/api/users", &admin, user)).await;
+    assert_eq!(status, StatusCode::OK);
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    let key = "/api/me/rsync-key";
+    let make = || post_json(key, &anna, serde_json::json!({}));
+    // no share is served by rsync: there is nothing to have a key for
+    let (_, _, seen) = send(&app, get(key, Some(&anna))).await;
+    assert_eq!(seen, serde_json::json!({ "available": false, "created": null }));
+    assert_eq!(send(&app, make()).await.0, StatusCode::CONFLICT);
+    let folder = dir.path().join("docs");
+    std::fs::create_dir_all(&folder).unwrap();
+    let text = format!(
+        "[share.Docs]\npath = {:?}\nservices = [\"rsync\"]\n[share.Docs.access]\n\"*\" = \"r\"\n",
+        folder.display().to_string()
+    );
+    std::fs::write(state.shares.path(), text).unwrap();
+    state.shares.reload().unwrap();
+    let (status, _, made) = send(&app, make()).await;
+    assert_eq!(status, StatusCode::OK);
+    let secret = made["secret"].as_str().unwrap();
+    let keys = crate::rsync::Keys::beside(state.shares.path());
+    let kept = || std::fs::read_to_string(keys.path()).unwrap();
+    assert!(kept().contains(&format!("anna:{secret}\n")));
+    // seen again without the secret
+    let (_, _, seen) = send(&app, get(key, Some(&anna))).await;
+    assert!(seen["available"] == true && seen["created"].is_u64());
+    assert!(!seen.to_string().contains(secret));
+    let delete = || request("DELETE", key, Some(&anna), None);
+    assert_eq!(send(&app, delete()).await.0, StatusCode::OK);
+    assert_eq!(send(&app, delete()).await.0, StatusCode::NOT_FOUND);
+    // an account that is removed leaves no key behind
+    assert_eq!(send(&app, make()).await.0, StatusCode::OK);
+    let gone = request("DELETE", "/api/users/anna", Some(&admin), None);
+    assert_eq!(send(&app, gone).await.0, StatusCode::OK);
+    assert!(!kept().contains("anna"));
+    // the settings: only networks are taken
+    let networks = |n: &str| {
+        let body = serde_json::json!({ "networks": [n] });
+        request("PUT", "/api/rsync/settings", Some(&admin), Some(body))
+    };
+    let (bad, _, _) = send(&app, networks("10.0.0.0/8\nuid = root")).await;
+    assert_eq!(bad, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn keys_are_made_listed_and_taken_back_through_the_api_and_never_shown_again() {
     let (app, _state, _dir) = accounts_app();
     let admin = logged_in(&app).await;

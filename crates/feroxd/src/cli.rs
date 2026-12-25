@@ -98,6 +98,11 @@ pub enum Command {
         #[command(subcommand)]
         action: SftpAction,
     },
+    /// rsync: the shares served by the rsync daemon, who may connect, and the keys of the accounts
+    Rsync {
+        #[command(subcommand)]
+        action: RsyncAction,
+    },
     /// The shares Samba serves
     Share {
         #[command(subcommand)]
@@ -597,6 +602,33 @@ pub enum CertAction {
     },
 }
 
+/// What to do with the rsync daemon.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum RsyncAction {
+    /// Show whether rsync is there, the networks that may connect, and the shares it serves
+    Status,
+    /// Change the networks that may connect
+    Set {
+        /// An address, a network such as 192.168.1.0/24, or * for every computer (repeat it for several)
+        #[arg(long = "network", value_name = "NETWORK", required_unless_present = "local_networks")]
+        networks: Vec<String>,
+        /// Go back to the private networks
+        #[arg(long, conflicts_with = "networks")]
+        local_networks: bool,
+    },
+    /// Show whether an account has an rsync key, make one (it replaces the one it had, and is shown once) or take it back
+    Key {
+        /// The account
+        name: String,
+        /// Make a key
+        #[arg(long, conflicts_with = "remove")]
+        make: bool,
+        /// Take the key back
+        #[arg(long)]
+        remove: bool,
+    },
+}
+
 /// What to do with SFTP.
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum SftpAction {
@@ -879,6 +911,11 @@ pub fn main() -> ExitCode {
             ),
         },
         Command::Cert { action } => cert_command(&cli, action),
+        Command::Rsync { action } => match action {
+            RsyncAction::Status => rsync_status(&cli),
+            RsyncAction::Set { networks, .. } => rsync_set(&cli, networks),
+            RsyncAction::Key { name, make, remove } => rsync_key(&cli, name, *make, *remove),
+        },
         Command::Sftp { action } => match action {
             SftpAction::Status => sftp_status(&cli),
             SftpAction::Set {
@@ -1106,11 +1143,17 @@ pub fn main() -> ExitCode {
             UserAction::KeyList { name } => user_key(&cli, name, &KeyDo::List),
             UserAction::KeyAdd { name, label } => user_key(&cli, name, &KeyDo::Add(label)),
             UserAction::KeyRemove { name, id } => user_key(&cli, name, &KeyDo::Remove(id)),
-            UserAction::Revoke { name, confirm } => account_change(
-                &cli,
-                &format!("account {name} can no longer open shares"),
-                |a| a.revoke_access(name, *confirm),
-            ),
+            UserAction::Revoke { name, confirm } => {
+                let code = account_change(
+                    &cli,
+                    &format!("account {name} can no longer open shares"),
+                    |a| a.revoke_access(name, *confirm),
+                );
+                if code == ExitCode::SUCCESS {
+                    let _ = crate::rsync::Keys::beside(share_file(&cli).path()).revoke(name);
+                }
+                code
+            }
             UserAction::Add {
                 name,
                 groups,
@@ -1125,6 +1168,7 @@ pub fn main() -> ExitCode {
                     && let Ok(config) = Config::load(&cli.config)
                 {
                     let _ = crate::appkeys::AppKeys::in_dir(&config.state_dir).revoke_all(name);
+                    let _ = crate::rsync::Keys::beside(share_file(&cli).path()).revoke(name);
                     crate::sharelinks::Store::in_dir(&config.state_dir).remove_of(name);
                 }
                 code
@@ -1668,6 +1712,107 @@ fn cert_command(cli: &Cli, action: &CertAction) -> ExitCode {
             }
         }
     }
+}
+
+fn rsync_status(cli: &Cli) -> ExitCode {
+    let file = share_file(cli);
+    let (settings, shares) = match file.rsync().and_then(|s| file.all().map(|a| (s, a))) {
+        Ok(x) => x,
+        Err(e) => return report_error(cli, &e),
+    };
+    let o = crate::rsync::overview(&settings);
+    let served: Vec<&str> = shares
+        .iter()
+        .filter(|s| s.served_by("rsync"))
+        .map(|s| s.name.as_str())
+        .collect();
+    if cli.json {
+        print_json(&serde_json::json!({
+            "installed": o.installed, "networks": o.networks, "default": o.default, "shares": served,
+        }));
+        return ExitCode::SUCCESS;
+    }
+    println!(
+        "rsync:     {}",
+        if o.installed {
+            "installed"
+        } else {
+            "not installed (package rsync)"
+        }
+    );
+    println!("Networks:  {}", o.networks.join(" "));
+    for name in served {
+        println!("Share:     {name}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn rsync_set(cli: &Cli, networks: &[String]) -> ExitCode {
+    let settings = crate::rsync::RsyncSettings {
+        networks: networks.to_vec(),
+    };
+    if let Err(e) = share_file(cli).set_rsync(&settings) {
+        return report_error(cli, &e);
+    }
+    let done = format!("rsync accepts connections from {}", settings.allowed().join(" "));
+    change_shares(cli, &done, false, |_| Ok(()))
+}
+
+fn rsync_key(cli: &Cli, name: &str, make: bool, remove: bool) -> ExitCode {
+    let keys = crate::rsync::Keys::beside(share_file(cli).path());
+    let note = |text: &str| {
+        if let Some(j) = journal_of(cli) {
+            j.info("login", text);
+        }
+    };
+    if make {
+        let passwd = std::fs::read_to_string(crate::accounts::DEFAULT_PASSWD).unwrap_or_default();
+        if !crate::rsync::can_have_key(&passwd, name) {
+            return report_error(
+                cli,
+                &format!("{name} is not an account of this machine that can have an rsync key"),
+            );
+        }
+        return match keys.make(name, auth::unix_now()) {
+            Ok(secret) => {
+                note(&format!("an rsync key of {name} was made (command line)"));
+                if cli.json {
+                    print_json(&serde_json::json!({ "secret": secret }));
+                } else {
+                    println!("{secret}");
+                    eprintln!("Shown this once: it is the password of {name} for rsync.");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(cli, &e),
+        };
+    }
+    if remove {
+        return match keys.revoke(name) {
+            Ok(true) => {
+                note(&format!("the rsync key of {name} was taken back (command line)"));
+                print_applied(
+                    cli,
+                    &format!("the rsync key of {name} is taken back"),
+                    None,
+                    serde_json::json!({}),
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(false) => report_error(cli, &format!("{name} has no rsync key")),
+            Err(e) => report_error(cli, &e),
+        };
+    }
+    let created = keys.created(name);
+    if cli.json {
+        print_json(&serde_json::json!({ "created": created }));
+    } else {
+        println!(
+            "{name} has {} rsync key",
+            if created.is_some() { "an" } else { "no" }
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn sftp_status(cli: &Cli) -> ExitCode {

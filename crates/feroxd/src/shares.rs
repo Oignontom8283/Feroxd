@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 /// The services a share can be served by.
-pub const SERVICES: &[&str] = &["smb", "sftp", "webdav", "ftp", "nfs", "dlna"];
+pub const SERVICES: &[&str] = &["smb", "sftp", "webdav", "ftp", "nfs", "dlna", "rsync"];
 
 /// Everybody who has an account for the shares.
 pub const EVERYONE: &str = "*";
@@ -38,7 +38,7 @@ const HEADER: &str = "\
 # [share.NAME]
 # path = \"/srv/volumes/data/photos\"   # an existing folder
 # description = \"\"                   # optional
-# services = [\"smb\"]                  # smb, sftp, webdav, ftp, nfs, dlna
+# services = [\"smb\"]                  # smb, sftp, webdav, ftp, nfs, dlna, rsync
 # guest = false                       # true: no password needed (Samba)
 # smb_encrypt = true                  # Samba: the traffic is encrypted (slow on an old processor)
 # time_machine = false                # Samba: Macs may back up into it with Time Machine (quota = its most)
@@ -49,6 +49,9 @@ const HEADER: &str = "\
 #
 # [smb]                               # Samba as a whole (SMB 3 at least, always)
 # signing = true                      # every exchange signed (slower on an old processor; no guest share then)
+#
+# [rsync]                             # the rsync daemon as a whole
+# networks = [\"192.168.1.0/24\"]     # who may connect (the private networks by default)
 #
 # [share.NAME.access]                 # r = read only, rw = read and write
 # anna = \"rw\"
@@ -255,6 +258,8 @@ struct FileContent {
     smb: SmbSettings,
     #[serde(default)]
     sftp: crate::sftp::SftpSettings,
+    #[serde(default)]
+    rsync: crate::rsync::RsyncSettings,
 }
 
 /// Checks the name of a share: what Samba accepts, and what is safe in a file name.
@@ -884,6 +889,35 @@ impl ShareFile {
         )
     }
 
+    /// The settings of the rsync daemon (`[rsync]`), read from the file now.
+    ///
+    /// # Errors
+    /// What is wrong with the file.
+    pub fn rsync(&self) -> Result<crate::rsync::RsyncSettings, String> {
+        let settings = match std::fs::read_to_string(&self.path) {
+            Ok(text) => toml::from_str::<FileContent>(&text)
+                .map(|c| c.rsync)
+                .map_err(|e| format!("{}: {e}", self.path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::rsync::RsyncSettings::default()
+            }
+            Err(e) => return Err(format!("cannot read {}: {e}", self.path.display())),
+        };
+        settings.check()?;
+        Ok(settings)
+    }
+
+    /// Writes the settings of the rsync daemon (`[rsync]`), keeping the rest of the file.
+    ///
+    /// # Errors
+    /// If a network is not one, or the file cannot be read or written.
+    pub fn set_rsync(&self, settings: &crate::rsync::RsyncSettings) -> Result<(), String> {
+        settings.check()?;
+        self.edit_table("rsync", settings.networks.is_empty(), |t| {
+            t["networks"] = value(settings.networks.iter().collect::<Array>());
+        })
+    }
+
     fn edit_table(
         &self,
         name: &str,
@@ -1166,6 +1200,7 @@ impl<'a> Manager<'a> {
         self.sync_sftp(shares, &supers, &mut outcome);
         self.sync_nfs(shares, &mut outcome);
         self.sync_dlna(shares, &mut outcome);
+        self.sync_rsync(shares, &supers, &mut outcome);
         for share in shares.iter().filter(|s| s.served_by("smb")) {
             match (self.check_folder)(&share.path) {
                 Ok(path) => {
@@ -1229,6 +1264,33 @@ impl<'a> Manager<'a> {
             }
         }
         match crate::dlna::sync(self.samba.runner(), &checked) {
+            Ok(said) => outcome.warnings.extend(said),
+            Err(e) => outcome.warnings.push(e),
+        }
+    }
+
+    /// The rsync daemon follows the shares too (only when a share uses it, or used it).
+    fn sync_rsync(&self, shares: &[ShareDef], supers: &[String], outcome: &mut Outcome) {
+        let mut checked = Vec::new();
+        for share in shares.iter().filter(|s| s.served_by("rsync")) {
+            match (self.check_folder)(&share.path) {
+                Ok(path) => {
+                    let mut kept = share.clone();
+                    kept.path = path;
+                    kept.let_in(supers);
+                    checked.push(kept);
+                }
+                Err(why) => outcome.warnings.push(format!(
+                    "share {:?} is not served by rsync: {why}",
+                    share.name
+                )),
+            }
+        }
+        let keys = crate::rsync::Keys::beside(self.file.path());
+        let done = self.file.rsync().and_then(|settings| {
+            crate::rsync::sync(self.samba.runner(), &keys, &settings, &checked)
+        });
+        match done {
             Ok(said) => outcome.warnings.extend(said),
             Err(e) => outcome.warnings.push(e),
         }
