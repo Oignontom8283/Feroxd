@@ -33,6 +33,17 @@ The navigation column, the panel of tasks and logs, and (on the Disks page) the 
 thin handle on their edge with the mouse or a finger, or with the arrow keys when the handle has the focus; a double
 click (or the Home key) gives back the usual size. The sizes are remembered by the browser.
 
+## Terminals and files in windows
+
+The terminal and the file explorer can also open in windows of their own, over the page: **New window** under the
+terminal, **Open in a window** in the menus of the explorer. Several can be open at once.
+
+With the mouse, what is selected in an explorer can be dragged:
+
+- to another explorer: a copy, or a move with **Shift** held when letting go;
+- to a terminal: the paths are typed there, quoted, and nothing is run;
+- files dragged from the computer onto an explorer are uploaded.
+
 ## Phones and tablets
 
 Below 800 pixels of width the navigation becomes a row at the top that scrolls sideways, the windows fill the screen,
