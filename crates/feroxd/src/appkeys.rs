@@ -1,7 +1,7 @@
-//! Keys for the programs that cannot ask for a one-time code (a WebDAV drive of Windows, a phone's file app).
+//! Keys for the programs that cannot ask for a one-time code (a WebDAV drive of Windows, a scanner that sends by FTP).
 //!
 //! A key is a long random secret that one account makes for one use ("office computer") and can take back alone.
-//! It works for WebDAV only, never for the interface, and it does not need the one-time code of the account: the
+//! It works for WebDAV and FTP only, never for the interface, and it does not need the one-time code of the account: the
 //! secret is long enough that guessing it is out of reach. Only a fingerprint (SHA-256) is kept, in a private file of
 //! the state folder, so a leaked file gives no key.
 

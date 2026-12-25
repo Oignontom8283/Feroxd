@@ -863,7 +863,7 @@ async fn a_volume_whose_room_cannot_be_read_is_reported_not_invented() {
 
 // ------------------------------------------------------------------------------------------- accounts
 
-fn accounts_app() -> (Router, Shared, tempfile::TempDir) {
+pub(crate) fn accounts_app() -> (Router, Shared, tempfile::TempDir) {
     accounts_app_with_policy(auth::PasswordPolicy::default())
 }
 

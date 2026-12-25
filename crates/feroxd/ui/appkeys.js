@@ -1,4 +1,4 @@
-// The WebDAV keys of my account: a long secret per program (a drive of Windows, a phone), taken back one by one.
+// The WebDAV and FTP keys of my account: a long secret per program (a drive of Windows, a phone), taken back one by one.
 
 import { h } from "./dom.js";
 import { t } from "./i18n.js";

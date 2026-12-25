@@ -25,12 +25,12 @@ while no share is served by WebDAV. Wrong passwords count with those of the inte
 ### Keys
 
 A WebDAV client cannot type a one-time code. An account that has set one up (see [users.md](users.md)) is therefore
-refused its password on WebDAV; it uses a **key** instead: **My account**, **WebDAV keys**, a name ("office computer"),
-**Make a key**. The key is a long random secret (`fx-…`), shown once; type it as the password in the client, with the
+refused its password on WebDAV; it uses a **key** instead: **My account**, **WebDAV and FTP keys**, a name
+("office computer"), **Make a key**. The key is a long random secret (`fx-…`), shown once; type it as the password in the client, with the
 name of the account. Make one key per computer or phone, and take it back alone when the device is lost
 (`feroxd user key-list NAME`, `key-add NAME LABEL`, `key-remove NAME ID` do the same on the command line). A key works
-for WebDAV only, never for the interface, and stops working when the account is removed. An account without a one-time
-code can use its password or a key.
+for WebDAV and [FTP](ftp.md) only, never for the interface, and stops working when the account is removed. An
+account without a one-time code can use its password or a key.
 
 The password goes with every request (HTTP Basic): **use WebDAV over HTTPS only**. A checked password is remembered
 for five minutes, so that a small processor does not check it again at each request.

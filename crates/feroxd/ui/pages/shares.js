@@ -26,6 +26,7 @@ const SERVICES = [
   { id: "smb", label: "SMB", icon: "smb", byDefault: true },
   { id: "sftp", label: "SFTP", icon: "lock", byDefault: false },
   { id: "webdav", label: "WebDAV", icon: "network", byDefault: false },
+  { id: "ftp", label: "FTP", icon: "network", byDefault: false },
   { id: "nfs", label: "NFS", icon: "network", byDefault: false },
   { id: "dlna", label: "DLNA", icon: "network", byDefault: false },
 ];
@@ -35,6 +36,7 @@ export async function load() {
   const [samba, summary, accounts, sftp, services] = await Promise.all([api.samba(), api.summary().catch(() => null), api.accounts().catch(() => null), api.sftp().catch(() => null), api.services().catch(() => null)]);
   samba.status.sftp_installed = Boolean(sftp && sftp.installed);
   samba.status.dlna_installed = Boolean(services && services.some((s) => s.id === "dlna" && s.installed));
+  samba.status.ftp_ready = !samba.ftp.problem;
   samba.status.nfs_installed = Boolean(services && services.some((s) => s.id === "nfs" && s.installed));
   return { samba, summary, accounts };
 }
@@ -56,6 +58,7 @@ function serviceReady(status, id) {
   if (id === "sftp") return status.sftp_installed;
   // served by Feroxd itself
   if (id === "webdav") return true;
+  if (id === "ftp") return status.ftp_ready;
   if (id === "nfs") return status.nfs_installed;
   if (id === "dlna") return status.dlna_installed;
   return false;
@@ -215,6 +218,25 @@ function shareDialog(data, share, reload, volumes = []) {
   const fitDav = () => (webdavPart.hidden = !davBox.checked);
   davBox.addEventListener("change", fitDav);
   fitDav();
+  // FTP: its address, and what is missing for it to be served
+  const ftpAddress = h("code", {});
+  const showFtp = () => {
+    const port = data.samba.ftp.port === 21 ? "" : `:${data.samba.ftp.port}`;
+    ftpAddress.textContent = `ftp://${location.hostname}${port}/${name.value.trim() || "…"}/`;
+  };
+  name.addEventListener("input", showFtp);
+  showFtp();
+  const ftpPart = h(
+    "div",
+    {},
+    h("h4", { class: "form-h" }, "FTP"),
+    field("f-ftp-address", t("shares.f.ftp_address"), ftpAddress),
+    data.samba.ftp.problem ? notice("warn", t("shares.f.ftp_off_title"), h("p", {}, t("shares.f.ftp_off"))) : null,
+  );
+  const ftpBox = services.find((s) => s.id === "ftp").box.input;
+  const fitFtp = () => (ftpPart.hidden = !ftpBox.checked);
+  ftpBox.addEventListener("change", fitFtp);
+  fitFtp();
   // NFS: one computer a line, HOST=r or HOST=rw (rw when nothing is said)
   const nfsClients = h("textarea", { id: "f-nfs-clients", rows: "3", spellcheck: "false", placeholder: "192.168.1.0/24=rw" });
   nfsClients.value = Object.entries((share && share.nfs_clients) || {})
@@ -273,6 +295,7 @@ function shareDialog(data, share, reload, volumes = []) {
     timeMachine.row,
     confirm ? confirm.row : null,
     webdavPart,
+    ftpPart,
     nfsPart,
   );
 

@@ -17,6 +17,7 @@ mod discovery;
 mod fans;
 mod files;
 mod fsutil;
+mod ftp;
 mod limits;
 mod links;
 mod machine;

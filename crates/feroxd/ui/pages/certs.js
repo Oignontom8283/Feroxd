@@ -1,5 +1,5 @@
 // The certificates: the certificate authorities of the NAS (their certificate is what a computer installs to trust it)
-// and the certificates services show (HTTPS of the interface, WebDAV), made here or imported, and which one HTTPS uses.
+// and the certificates services show (HTTPS of the interface, WebDAV, FTP), made here or imported, and which one HTTPS uses.
 
 import { h, icon } from "../dom.js";
 import { t } from "../i18n.js";
