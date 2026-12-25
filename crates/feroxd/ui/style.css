@@ -833,3 +833,9 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 @media (max-width: 800px) {
   .dev-search { flex: 1 1 140px; width: auto; }
 }
+
+.win.palette { width: min(520px, 94vw); padding: 0; margin-top: 12vh; }
+.palette-input { width: 100%; box-sizing: border-box; padding: 10px 12px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: inherit; font: inherit; }
+.palette-list { list-style: none; margin: 0; padding: 4px 0; max-height: 52vh; overflow: auto; }
+.palette-list li { display: flex; align-items: center; gap: 8px; padding: 6px 12px; cursor: pointer; }
+.palette-list li:hover, .palette-list li[aria-selected="true"] { background: var(--accent); color: #fff; }

@@ -86,3 +86,8 @@ Changing a password applies at once; the other sessions of that person have to l
   plain HTTP port is meant for a private network: `http = "redirect"` sends everything from it to HTTPS, `http = "off"`
   closes it.
 - Everything the interface does is also available with the [command line](command-line.md), with the same checks.
+
+## Search
+
+**Ctrl+K** (or the magnifying glass at the top) finds a page or a share by typing part of its name, and opens it, in a
+window too.

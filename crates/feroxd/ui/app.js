@@ -29,6 +29,9 @@ import * as iscsi from "./pages/iscsi.js";
 import * as links from "./pages/links.js";
 import * as files from "./pages/files.js";
 import { transfersButton } from "./explorer/transfers.js";
+import { openExplorerWindow } from "./explorer/explorer.js";
+import { openShellWindow } from "./term-window.js";
+import { openPalette, refreshPalette } from "./palette.js";
 
 const root = document.getElementById("app");
 
@@ -85,6 +88,8 @@ function setLogOpen(open) {
 }
 
 function stopTimers() {
+  app.shell = false;
+  document.querySelector("dialog.palette")?.close();
   app.timers.forEach(clearInterval);
   app.timers = [];
 }
@@ -92,6 +97,31 @@ function stopTimers() {
 function allowed(route) {
   return route.need.length === 0 || canAny(route.need);
 }
+
+/** What Ctrl+K finds: the pages, the shares and new windows. */
+function search() {
+  if (!app.shell) return;
+  let shares = [];
+  const entries = () => [
+    ...Object.entries(ROUTES)
+      .filter(([, route]) => allowed(route))
+      .map(([path, route]) => ({ label: t(route.label), iconName: route.icon, run: () => (location.hash = `#${path}`) })),
+    ...shares.flatMap((s) => [
+      { label: s.name, iconName: "folder", run: () => (location.hash = `#/files/${encodeURIComponent(s.name)}`) },
+      { label: `${s.name} – ${t("files.open_window")}`, iconName: "maximize", run: () => openExplorerWindow(s.name) },
+    ]),
+    ...(can("terminal.use") ? [{ label: `${t("nav.terminal")} – ${t("terminal.window")}`, iconName: "terminal", run: openShellWindow }] : []),
+  ];
+  openPalette(entries);
+  if (can("files.browse")) api.myShares().then((list) => ((shares = list), refreshPalette()), () => {});
+}
+
+document.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k" && app.shell) {
+    e.preventDefault();
+    search();
+  }
+});
 
 function firstAllowedPath() {
   const entry = Object.entries(ROUTES).find(([, route]) => allowed(route));
@@ -418,6 +448,7 @@ function showApp() {
     { class: "top" },
     h("a", { class: "brand", href: `#${firstAllowedPath()}` }, h("img", { src: "/logo.svg", alt: "", width: "24", height: "24" }), "Feroxd"),
     h("span", { class: "spacer" }),
+    h("button", { type: "button", class: "btn", "aria-label": t("search.placeholder"), title: `${t("search.placeholder")} (Ctrl+K)`, onclick: search }, icon("search")),
     transfersButton(),
     languageMenu(),
     h("span", { class: "theme-slot" }, themeMenu()),
@@ -447,6 +478,7 @@ function showApp() {
   const log = h("section", { class: "log", id: "log", "aria-label": t("panel.tasks") });
   const shell = h("div", { class: `shell${showLog ? "" : " no-log"}` }, top, nav, view, showLog ? log : null);
   clear(root).append(shell);
+  app.shell = true;
   // the navigation column and the log panel are resized with the mouse, and the sizes are remembered
   nav.append(splitter({ name: "nav", label: t("panel.resize_nav"), axis: "x", frame: shell, cssVar: "--nav-w", from: "start", min: 120, maxShare: 0.4, keep: 320, fallback: 180 }));
   app.logHandle = showLog ? splitter({ name: "log", label: t("panel.resize_log"), axis: "y", frame: shell, cssVar: "--log-h", from: "end", min: 90, maxShare: 0.75, keep: 220, fallback: 190, collapse: { isCollapsed: () => !app.logOpen, set: (folded) => setLogOpen(!folded) } }) : null;

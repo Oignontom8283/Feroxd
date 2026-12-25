@@ -115,6 +115,7 @@ const ASSETS: &[Asset] = &[
     asset!("/ssh-window.js", JS, "ssh-window.js"),
     asset!("/term-window.js", JS, "term-window.js"),
     asset!("/shell.js", JS, "shell.js"),
+    asset!("/palette.js", JS, "palette.js"),
     asset!("/pages/firewall.js", JS, "pages/firewall.js"),
     asset!("/pages/vpn.js", JS, "pages/vpn.js"),
     asset!("/pages/ups.js", JS, "pages/ups.js"),
