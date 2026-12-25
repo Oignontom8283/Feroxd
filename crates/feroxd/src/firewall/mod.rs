@@ -405,6 +405,10 @@ pub struct Env {
     pub web: Vec<u16>,
     pub webdav: Vec<u16>,
     pub ssh: Vec<u16>,
+    /// The ports of FTP the machine is set to, those of its transfers included (`None`: the usual ones).
+    pub ftp: Option<(u16, (u16, u16))>,
+    /// The port of S3 the machine is set to (`None`: the usual one).
+    pub s3: Option<u16>,
     pub lan: Vec<Cidr>,
     /// The port of the VPN, when it is on.
     pub vpn: Option<u16>,
@@ -420,6 +424,11 @@ impl Env {
             "web" => tcp(&self.web),
             "webdav" => tcp(&self.webdav),
             "ssh" => tcp(&self.ssh),
+            // the transfers come on ports of their own, which an encrypted connection hides from connection tracking
+            "ftp" if self.ftp.is_some() => self.ftp.map_or_else(Vec::new, |(port, (first, last))| {
+                net::parse_ports(&format!("{port}/tcp, 990/tcp, {first}-{last}/tcp")).unwrap_or_default()
+            }),
+            "s3" if self.s3.is_some() => tcp(&self.s3.into_iter().collect::<Vec<_>>()),
             "wireguard" => self.vpn.iter().map(|p| Ports::one(Proto::Udp, *p)).collect(),
             id => SERVICES
                 .iter()
@@ -686,6 +695,8 @@ impl<'a> Firewall<'a> {
             web,
             webdav: shares.iter().filter_map(crate::shares::ShareDef::own_webdav_port).collect(),
             ssh: ssh_ports_of_the_machine(),
+            ftp: config.ftp_addr().ok().zip(config.ftp_ports().ok()).map(|(a, range)| (a.port(), range)),
+            s3: config.s3_addr().ok().flatten().map(|a| a.port()),
             routing: vpn.routing(&lan).filter(|r| backend().routes() && (r.open || self.available())),
             vpn: vpn.server.enabled.then_some(vpn.server.port),
             lan,

@@ -12,7 +12,8 @@ load the `nftables` unit of Debian on top of it: its default file empties every 
 - The web interface and SSH are **always** reachable from the private networks, whatever the rules say.
 - Then the rules, in order: the first that matches decides. A rule names a service (web, SSH, SMB, NFS, WebDAV, DLNA,
   FTP, S3, rsync, the VPN…) or ports (`8080/tcp`, `6000-6010/udp`), where it may come from (anywhere, the local
-  networks, or a list of networks) and whether it lets in or refuses.
+  networks, or a list of networks) and whether it lets in or refuses. The ports of a service follow the settings of the
+  machine; **FTP** opens those of its transfers too.
 - Everything else is refused: silently (`drop`), or saying so (`reject`).
 
 Turning the firewall on therefore closes every service that no rule opens: add the rules for the shares you use before

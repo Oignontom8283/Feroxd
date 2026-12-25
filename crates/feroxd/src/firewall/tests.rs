@@ -287,3 +287,12 @@ fn addresses_that_guess_are_banned_only_when_asked_and_never_private_ones() {
     assert_eq!(f.offender(far).unwrap(), Some(30));
     assert!(runner.calls().contains(&"nft add element inet feroxd banned4 { 203.0.113.9 timeout 1800s }".to_owned()));
 }
+
+#[test]
+fn ftp_opens_the_ports_of_its_transfers_and_the_ports_set_are_followed() {
+    let env = Env { ftp: Some((2121, (40000, 40009))), s3: Some(9100), ..env() };
+    let written = text(&env, &config(&[rule("ftp", "", "lan"), rule("s3", "", "lan")]));
+    assert!(written.contains("40000-40009"), "{written}");
+    assert!(written.contains("2121"), "{written}");
+    assert!(written.contains("9100"), "{written}");
+}
