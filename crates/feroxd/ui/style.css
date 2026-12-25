@@ -656,6 +656,10 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .fxd-tile .drive-bar { width: 100%; }
 .fxd-drivecell { display: flex; align-items: center; gap: 8px; }
 .fxd-drivecell .drive-bar { flex: 1; min-width: 40px; height: 10px; }
+.fx-versions-tools { display: contents; }
+.fx-versions-where { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line-soft); overflow-wrap: anywhere; }
+.fx-versions-where .icon { width: 16px; height: 16px; color: var(--ink-soft); flex: none; }
+.fx-versions-name { display: inline-flex; vertical-align: middle; align-items: center; gap: 6px; }
 .crumb-icon { display: flex; align-items: center; padding: 0 4px 0 2px; }
 .crumb-icon .icon { width: 16px; height: 16px; color: var(--ink-soft); }
 /* the folder picker: the explorer in a window, a folder chosen at the bottom */

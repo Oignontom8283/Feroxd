@@ -23,6 +23,7 @@ import { BLOCK } from "../transfer/blocks.js";
 import { pickSink } from "../transfer/sinks.js";
 import * as history from "./undo.js";
 import { kindOf, showable, rawUrl, download, openInBrowser, openEditor, openImage, openPdf, openMedia, previewPane, IMAGE } from "./viewers.js";
+import { hasVersions, openVersions } from "./versions.js";
 import { focusShare } from "../pages/shares.js";
 import { openLinkDialog } from "../pages/links.js";
 
@@ -643,6 +644,17 @@ export function explorerView(data, ctx) {
     },
     selectAll: () => view.selectNames(view.entries.map(keyOf)),
     invert: () => view.selectNames(view.entries.filter((e) => !view.selection.has(keyOf(e))).map(keyOf)),
+    /** The previous versions of one item, or of the folder that is open. */
+    versions(e = null) {
+      openVersions({
+        share,
+        path: e ? pathOf(e) : path,
+        canChange,
+        dates,
+        go,
+        onRestored: (to) => view.el.isConnected && refresh(to !== null && parentOf(to) === path ? [to.split("/").pop()] : null),
+      });
+    },
     /** The page of the shares, with this share shown (for the people who manage them). */
     editShare(d) {
       focusShare(d.name);
@@ -805,6 +817,10 @@ export function explorerView(data, ctx) {
     { label: t("files.descending"), checked: sortDesc(), onClick: () => setSort({ desc: true }) },
   ];
 
+  /** The previous versions of an item (or of the folder that is open), when a backup has some. */
+  const versionsItem = (e = null) =>
+    pick || inBin || (e && !["file", "dir"].includes(e.kind)) || !hasVersions(listing.backed_up, e ? pathOf(e) : path) ? [] : [{ label: t("versions.menu"), iconName: "history", onClick: () => actions.versions(e) }];
+
   function driveMenu(d) {
     const items = [{ label: t("files.open"), iconName: "folder", onClick: () => go(d.name) }];
     if (!pick) items.push({ label: t("files.open_tab"), iconName: "external", onClick: () => window.open(routeOf(d.name), "_blank", "noopener") });
@@ -851,6 +867,7 @@ export function explorerView(data, ctx) {
     if (n === 1 && e.kind === "dir" && clip) items.push({ label: t("files.paste_into"), iconName: "paste", disabled: !canChange, reason: readOnly, onClick: () => actions.paste(pathOf(e)) });
     if (!pick && n === 1 && can("links.use") && ["file", "dir"].includes(e.kind)) items.push({ label: t("links.share_by_link"), iconName: "network", onClick: () => openLinkDialog({ share, path: pathOf(e), kind: e.kind }) });
     if (shareInfo.host) items.push({ label: t("files.copy_network_path"), iconName: "network", onClick: actions.copyNetworkPath });
+    if (n === 1) items.push(...versionsItem(e));
     items.push({ separator: true });
     items.push({ label: t("files.delete"), iconName: "trash", danger: true, disabled: !canChange, reason: readOnly, onClick: actions.remove });
     items.push({ label: t("files.rename"), iconName: "rename", disabled: !(canChange && n === 1), reason: canChange ? t("files.one_only") : readOnly, onClick: actions.rename });
@@ -897,6 +914,7 @@ export function explorerView(data, ctx) {
       { separator: true },
       { label: t("files.select_all"), iconName: "selectall", onClick: actions.selectAll },
       ...(shareInfo.host ? [{ label: t("files.copy_network_path"), iconName: "network", onClick: actions.copyNetworkPath }] : []),
+      ...versionsItem(),
       { label: t("act.properties"), iconName: "info", onClick: actions.properties },
     ];
   }
@@ -1322,6 +1340,7 @@ export function explorerView(data, ctx) {
     const more = dropdown([icon("more")], [
       { label: t("files.select_all"), iconName: "selectall", onClick: actions.selectAll },
       { label: t("files.invert"), iconName: "selectall", onClick: actions.invert },
+      ...(n > 1 ? [] : versionsItem(selected()[0])),
       { label: t("act.properties"), iconName: "info", onClick: actions.properties },
     ], { label: t("files.more") });
     cmdbar.replaceChildren(

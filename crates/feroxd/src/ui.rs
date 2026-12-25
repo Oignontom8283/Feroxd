@@ -66,6 +66,7 @@ const ASSETS: &[Asset] = &[
     asset!("/transfer/sinks.js", JS, "transfer/sinks.js"),
     asset!("/transfer/upload.js", JS, "transfer/upload.js"),
     asset!("/explorer/undo.js", JS, "explorer/undo.js"),
+    asset!("/explorer/versions.js", JS, "explorer/versions.js"),
     asset!("/sshkeys.js", JS, "sshkeys.js"),
     asset!("/appkeys.js", JS, "appkeys.js"),
     asset!("/passgen.js", JS, "passgen.js"),

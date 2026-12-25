@@ -125,6 +125,14 @@ export const api = {
     if (answer && answer.task !== undefined && follower) await follower(answer);
     return answer;
   },
+  versions: (share, path) => request("GET", `/api/files/${encodeURIComponent(share)}/versions?path=${encodeURIComponent(path)}`),
+  versionFolder: (share, id, path) => request("GET", `/api/files/${encodeURIComponent(share)}/versions/${encodeURIComponent(id)}/list?path=${encodeURIComponent(path)}`),
+  versionUrl: (share, id, path, inline = false) => `/api/files/${encodeURIComponent(share)}/versions/${encodeURIComponent(id)}/raw?path=${encodeURIComponent(path)}${inline ? "&inline=true" : ""}`,
+  /** `ended`: a promise of its end, when it goes on after the answer. */
+  restoreVersion: async (share, id, path, beside) => {
+    const answer = await request("POST", `/api/files/${encodeURIComponent(share)}/versions/${encodeURIComponent(id)}/restore`, { path, beside });
+    return answer.task !== undefined && follower ? { ...answer, ended: follower(answer) } : answer;
+  },
   myTasks: () => request("GET", "/api/me/tasks"),
   operations: () => request("GET", "/api/operations"),
   cancelOperations: (filter) => request("POST", "/api/operations/cancel", filter),
