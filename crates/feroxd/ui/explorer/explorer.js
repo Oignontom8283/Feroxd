@@ -12,7 +12,7 @@ import { h, icon } from "../dom.js";
 import { t, lang } from "../i18n.js";
 import { api } from "../api.js";
 import * as fmt from "../format.js";
-import { dropdown, openDialog, openFloating, toast, checkbox } from "../components.js";
+import { copyText, dropdown, openDialog, openFloating, toast, checkbox } from "../components.js";
 import { openMenu } from "../contextmenu.js";
 import { whoAmI, can } from "../perm.js";
 import { loadIcons, fileIcon, setFileIcon } from "../icons.js";
@@ -137,22 +137,6 @@ function textButton(name, label, disabled, onClick) {
 
 function sep() {
   return h("span", { class: "fx-sep" });
-}
-
-/** Puts text on the clipboard; over plain HTTP (no secure context) through a hidden field, as browsers allow. */
-async function copyText(text) {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    const area = h("textarea", { class: "offscreen" });
-    area.value = text;
-    document.body.append(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    area.remove();
-    return ok;
-  }
 }
 
 /**
