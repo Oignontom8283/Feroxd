@@ -48,6 +48,8 @@ const FIELDS = [
   ["devices_scan_minutes", "number", "settings.devices_scan_minutes", ""],
   ["devices_ports", "text", "settings.devices_ports", ""],
   ["devices_alert_new", "bool", "settings.devices_alert_new", ""],
+  ["s3_bind", "text", "settings.s3_bind", "settings.h.s3_bind"],
+  ["s3_region", "text", "settings.s3_region", ""],
   ["notify_url", "text", "settings.notify_url", "settings.h.notify_url"],
   ["notify_format", "choice:ntfy,json", "settings.notify_format", ""],
   ["notify_mail_server", "text", "settings.notify_mail_server", "settings.h.notify_mail_server"],
