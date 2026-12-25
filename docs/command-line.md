@@ -32,6 +32,7 @@ feroxd [--config FILE] [--json] COMMAND
 | `ups …`, `snmp …`, `time …` | The [UPS](ups.md), [SNMP](snmp.md) and the [clock](time.md). |
 | `notify test` | Sends a test message to the address and the e-mails of the [notifications](configuration.md#notifications). |
 | `versions SHARE PATH`, `restore-version SHARE PATH VERSION [--beside]` | The [previous versions](backups.md#previous-versions) of a file or a folder of a share, and putting one back. |
+| `iscsi list\|create\|allow\|new-secret\|enable\|disable\|remove` | The [iSCSI targets](iscsi.md). |
 | `check-path PATH` | Says whether Feroxd would accept to delete, replace or share `PATH`, and why not when it refuses. Exit code `1` when refused. |
 | `set-password` | Sets the administrator password in the configuration file. Reads one line on the standard input. |
 | `config path` | Prints the path of the configuration file. |

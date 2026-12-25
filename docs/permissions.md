@@ -44,6 +44,8 @@ them and nothing of the machine. The window of the permissions marks them and ha
 | `backups.manage` | Create, change, run and remove backups. Includes `backups.view`. |
 | `schedule.view` | See the [scheduled tasks](schedule.md). |
 | `schedule.manage` | Create, change, run and remove scheduled tasks, for the actions one has the permission to do by hand. Includes `schedule.view`. |
+| `iscsi.view` | See the [iSCSI targets](iscsi.md) (never their passwords). |
+| `iscsi.manage` | Create, change and remove iSCSI targets and their images. Includes `iscsi.view`. |
 | `terminal.use` | Open a [terminal](terminal.md) on the machine, as the Linux account of the person. Not ticked by default. |
 | `devices.view` | See the [devices](devices.md) of the local network. |
 | `devices.manage` | Name, accept, wake, ping, scan and remove devices. Includes `devices.view`. |

@@ -61,6 +61,7 @@ does not start on a file it only half understands.
 | `notify_mail_username` | empty | The login of the server, if it asks for one. |
 | `notify_mail_password` | none | Its password. It is only read from this file: the interface neither shows nor changes it. |
 | `notify_events` | `["backup-failed", "smart-warning", "task-failed", "update-failed", "new-device", "power"]` | Which events are sent, see [Notifications](#notifications). |
+| `iscsi_bind` | `"0.0.0.0"` | The address the [iSCSI targets](iscsi.md) are served on, port 3260. A change applies at the next start, and disconnects the machines that use a target. |
 | `random_beacons` | `true` | Mix the latest values of public random beacons (drand, NIST) into the random numbers of WebDAV and FTP keys and generated passwords, on top of the random generator of the system. They only add to it, and need `curl` and internet. A change applies at the next start. |
 | `wsd` | `true` | Answer WS-Discovery: the NAS appears in the **Network** of Windows Explorer. See [discovery.md](discovery.md). |
 | `ftp_bind` | `"0.0.0.0:21"` | Address and port of FTP, while a share uses it. See [ftp.md](ftp.md). A change applies at once. |
