@@ -53,6 +53,8 @@ does not start on a file it only half understands.
 | `transfer_block_mib` | `25` | Size in MiB of the blocks the web interface sends and receives files in, from 1 to 64. A proxy that limits a request (Cloudflare: 100 MB) needs blocks under its limit. A change applies to the next transfer. See [files.md](files.md). |
 | `verify_uploads` | `true` | A file sent through the web interface is read again from the disk and checked before it takes its name. `false` is quicker on a small machine; each block is still checked as it arrives. A change applies to the next transfer. |
 | `mdns` | `true` | Answer multicast DNS: the NAS is reached as `NAME.local`, and its shares appear in the Finder and in the file managers of Linux. See [discovery.md](discovery.md). |
+| `notify_url` | empty | Where messages about problems (a backup that failed) are sent: an [ntfy](https://ntfy.sh) topic or a web hook, `http://` or `https://`. Needs `curl`. A change applies at the next start. |
+| `notify_format` | `ntfy` | `ntfy`: the text is the body and the title a header. `json`: `{"title", "text", "message"}`. |
 | `random_beacons` | `true` | Mix the latest values of public random beacons (drand, NIST) into the random numbers of WebDAV keys and generated passwords, on top of the random generator of the system. They only add to it, and need `curl` and internet. A change applies at the next start. |
 | `wsd` | `true` | Answer WS-Discovery: the NAS appears in the **Network** of Windows Explorer. See [discovery.md](discovery.md). |
 | `state_dir` | `"/var/lib/feroxd"` | Where Feroxd keeps what it must remember (the record of the last update). |

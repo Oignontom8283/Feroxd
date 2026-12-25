@@ -4,6 +4,7 @@
 mod accounts;
 mod api;
 mod appkeys;
+mod backup;
 mod archives;
 mod auth;
 mod certs;
@@ -21,6 +22,7 @@ mod machine;
 mod metrics;
 mod names;
 mod nfs;
+mod notify;
 mod operations;
 mod permissions;
 mod power;

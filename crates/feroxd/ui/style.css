@@ -774,3 +774,4 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .smart-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .smart-table th, .smart-table td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line, #ccc); overflow-wrap: anywhere; }
 .smart-table tr.bad td { color: var(--danger, #b3261e); }
+.bad { color: var(--bad); }

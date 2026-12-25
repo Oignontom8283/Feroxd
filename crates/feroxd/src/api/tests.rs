@@ -4168,3 +4168,24 @@ async fn smart_is_read_and_a_self_test_started_for_whole_disks_only() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn backups_are_saved_listed_and_removed_through_the_api() {
+    let (app, _state, _dir) = accounts_app();
+    let admin = logged_in(&app).await;
+    let job = |source: &str| {
+        serde_json::json!({ "name": "docs", "source": source, "dest": "/srv/volumes/backup/docs", "days": 1, "hour": 3, "keep": 7 })
+    };
+    let (status, _, _) = send(&app, post_json("/api/backups", &admin, job("/etc"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = send(&app, post_json("/api/backups", &admin, job("/srv/volumes/data/docs"))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, _, listed) = send(&app, get("/api/backups", Some(&admin))).await;
+    assert_eq!(listed[0]["name"], "docs");
+    assert_eq!(listed[0]["snapshots"], 0);
+    assert_eq!(send(&app, get("/api/backups", None)).await.0, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = send(&app, request("DELETE", "/api/backups/docs", Some(&admin), None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = send(&app, request("DELETE", "/api/backups/docs", Some(&admin), None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

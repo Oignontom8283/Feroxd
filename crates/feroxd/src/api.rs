@@ -66,6 +66,8 @@ pub struct AppState {
     pub metrics: crate::metrics::Metrics,
     /// The automatic updates: what the configuration says, and where the record is kept.
     pub updates: crate::config::UpdatesConfig,
+    /// Where messages about problems are sent (`notify_url`, `notify_format`).
+    pub notify: (String, String),
     pub state_dir: PathBuf,
     /// The list of file systems to mount, and the folder where the volumes of Feroxd are mounted.
     pub fstab: PathBuf,
@@ -320,6 +322,7 @@ impl AppState {
             shares: crate::shares::ShareFile::new(crate::shares::ShareFile::beside(&config_path)),
             metrics: crate::metrics::Metrics::new(),
             updates: crate::config::UpdatesConfig::default(),
+            notify: (String::new(), "ntfy".to_owned()),
             state_dir: PathBuf::from("/var/lib/feroxd"),
             fstab: PathBuf::from(crate::storage::FSTAB),
             volumes_dir: PathBuf::from(crate::storage::VOLUMES_DIR),
@@ -575,6 +578,7 @@ pub fn router(state: Shared) -> Router {
         .merge(signin::routes())
         .merge(recovery::routes())
         .merge(keys::routes())
+        .merge(backups::routes())
         .merge(terminal::routes())
         .fallback(crate::ui::serve)
         .layer(map_response(security_headers))
@@ -4016,6 +4020,7 @@ async fn member_remove(
 
 pub(crate) mod files;
 mod keys;
+mod backups;
 mod recovery;
 pub use recovery::{check_base as check_link_base, url_of as link_url};
 mod signin;

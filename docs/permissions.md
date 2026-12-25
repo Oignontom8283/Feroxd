@@ -38,6 +38,8 @@ them and nothing of the machine. The window of the permissions marks them and ha
 | `updates.manage` | Run an update now. Includes `updates.view`. |
 | `settings.manage` | Change the settings of the configuration file from the interface, and restart Feroxd (Settings, **Restart Feroxd**). Includes `settings.view`. |
 | `shares.stats` | See how full the shares open to oneself are (home page). Ticked by default. |
+| `backups.view` | See the [backups](backups.md). |
+| `backups.manage` | Create, change, run and remove backups. Includes `backups.view`. |
 | `terminal.use` | Open a [terminal](terminal.md) on the machine, as the Linux account of the person. Not ticked by default. |
 | `files.browse` | Open the shares open to oneself in the [file explorer](files.md) of the interface, with the right `shares.toml` gives. Ticked by default. |
 | `system.power` | Turn the machine off, restart it, or put it to sleep (the power menu of the top bar). |

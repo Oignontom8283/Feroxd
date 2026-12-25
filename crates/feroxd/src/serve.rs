@@ -126,6 +126,7 @@ pub fn run(config_path: &Path) -> ExitCode {
     let mut state = state;
     if let Some(inner) = Arc::get_mut(&mut state) {
         inner.updates = config.updates.clone();
+        inner.notify = (config.notify_url.clone(), config.notify_format.clone());
         inner.sessions = crate::auth::Sessions::from_settings(config.session, config.session_hours)
             .with_store(config.state_dir.join("sessions"));
         inner.state_dir = config.state_dir.clone();
@@ -218,6 +219,24 @@ pub fn run(config_path: &Path) -> ExitCode {
                         let _ = u.run(&shared.updates, task, crate::updates::now());
                     });
                 }
+            }
+        });
+        // every ten minutes: is a backup due?
+        let backing = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                let shared = backing.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let store = crate::backup::Store::in_dir(&shared.state_dir);
+                    for job in store.list() {
+                        if store.due(&job, feroxd_core::time::now()) {
+                            shared.journal.info("backups", &format!("{} starts", job.name));
+                            let _ = crate::backup::launch(&shared, job, None);
+                        }
+                    }
+                })
+                .await;
             }
         });
         let warming = state.clone();

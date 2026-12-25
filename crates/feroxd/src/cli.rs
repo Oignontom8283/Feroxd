@@ -127,6 +127,11 @@ pub enum Command {
         #[command(subcommand)]
         action: VolumeAction,
     },
+    /// Scheduled backups: a dated copy of a folder, the unchanged files shared between copies
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
     /// The automatic updates of the packages
     Update {
         #[command(subcommand)]
@@ -428,6 +433,40 @@ pub enum VolumeAction {
         /// The name of the volume
         name: String,
     },
+}
+
+/// What to do with the scheduled backups.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum BackupAction {
+    /// The backups, when they last ran and how it went
+    List,
+    /// Make or change a backup. It copies SOURCE into dated snapshots in DEST (both inside /srv/volumes)
+    Add {
+        /// Its name (a-z, 0-9, -)
+        name: String,
+        /// The folder to copy
+        source: String,
+        /// The folder the snapshots go to (empty, or the backups of this one)
+        dest: String,
+        /// Days between two backups
+        #[arg(long, default_value_t = 1)]
+        days: u32,
+        /// The hour (UTC) it starts at
+        #[arg(long, default_value_t = 3)]
+        hour: u32,
+        /// Snapshots to keep
+        #[arg(long, default_value_t = 7)]
+        keep: u32,
+        /// Turned off: it only runs when asked
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Forget a backup (its snapshots stay)
+    Remove { name: String },
+    /// Run a backup now
+    Run { name: String },
+    /// The snapshots of a backup, oldest first
+    Snapshots { name: String },
 }
 
 /// What to do with the automatic updates.
@@ -994,6 +1033,7 @@ pub fn main() -> ExitCode {
                 })
             }
         },
+        Command::Backup { action } => backup_command(&cli, action),
         Command::Update { action } => match action {
             UpdateAction::Status => update_status(&cli),
             UpdateAction::Run => update_run(&cli),
@@ -2648,6 +2688,95 @@ fn update_status(cli: &Cli) -> ExitCode {
         None => println!("Last:     never"),
     }
     ExitCode::SUCCESS
+}
+
+fn backup_command(cli: &Cli, action: &BackupAction) -> ExitCode {
+    use crate::backup::{Job, Store};
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let store = Store::in_dir(&config.state_dir);
+    let journal = serve::open_journal(&config);
+    let known = |name: &str| store.get(name).ok_or_else(|| format!("no backup called {name}"));
+    match action {
+        BackupAction::List => {
+            let runs = store.runs();
+            let jobs = store.list();
+            if cli.json {
+                let all: Vec<_> = jobs
+                    .iter()
+                    .map(|j| serde_json::json!({"job": j, "last": runs.iter().find(|(n, _)| *n == j.name).map(|(_, r)| r), "snapshots": crate::backup::snapshots(j).len()}))
+                    .collect();
+                print_json(&all);
+            } else if jobs.is_empty() {
+                println!("no backup");
+            }
+            for j in jobs.iter().filter(|_| !cli.json) {
+                let last = runs.iter().find(|(n, _)| *n == j.name).map_or_else(
+                    || "never run".to_owned(),
+                    |(_, r)| format!("{} {}", if r.ok { "ok" } else { "FAILED" }, r.summary),
+                );
+                println!(
+                    "{}: {} -> {} every {} day(s) at {:02}:00 UTC, keep {}{}; {} snapshot(s); {last}",
+                    j.name, j.source, j.dest, j.days, j.hour, j.keep,
+                    if j.enabled { "" } else { " (off)" },
+                    crate::backup::snapshots(j).len()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        BackupAction::Add { name, source, dest, days, hour, keep, disabled } => {
+            let job = Job { name: name.clone(), source: source.clone(), dest: dest.clone(), days: *days, hour: *hour, keep: *keep, enabled: !*disabled };
+            match store.save(&job) {
+                Ok(()) => {
+                    journal.info("backups", &format!("the backup {name} was saved (command line)"));
+                    print_applied(cli, &format!("backup {name} saved"), None, serde_json::json!({}));
+                    ExitCode::SUCCESS
+                }
+                Err(e) => report_error(cli, &e),
+            }
+        }
+        BackupAction::Remove { name } => match store.remove(name) {
+            Ok(()) => {
+                journal.info("backups", &format!("the backup {name} was removed (command line)"));
+                print_applied(cli, &format!("backup {name} removed"), None, serde_json::json!({}));
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(cli, &e),
+        },
+        BackupAction::Run { name } => {
+            let job = match known(name) {
+                Ok(j) => j,
+                Err(e) => return report_error(cli, &e),
+            };
+            let registry = feroxd_core::tasks::TaskRegistry::new(journal);
+            let run = crate::backup::run_recorded(&store, &job, registry.start(&format!("Backup {name}")), feroxd_core::time::now());
+            if !run.ok && !config.notify_url.is_empty() {
+                let _ = crate::notify::send(&RealRunner::new(), &config.notify_url, &config.notify_format, &format!("Backup {name} failed"), &run.summary);
+            }
+            if cli.json {
+                print_json(&run);
+            } else {
+                println!("{}: {}", if run.ok { "backup done" } else { "backup FAILED" }, run.summary);
+            }
+            if run.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        }
+        BackupAction::Snapshots { name } => match known(name) {
+            Ok(job) => {
+                let list = crate::backup::snapshots(&job);
+                if cli.json {
+                    print_json(&list);
+                } else {
+                    for s in &list {
+                        println!("{}/{s}", job.dest);
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => report_error(cli, &e),
+        },
+    }
 }
 
 fn update_run(cli: &Cli) -> ExitCode {

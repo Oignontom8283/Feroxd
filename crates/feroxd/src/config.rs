@@ -190,6 +190,10 @@ pub struct Config {
     /// Mix the latest values of public random beacons (drand, NIST) into the random numbers of the keys and the
     /// generated passwords. They only add to the random generator of the system.
     pub random_beacons: bool,
+    /// Where messages about what went wrong (a backup, a disk) are sent: an `http(s)://` address. Empty: nowhere.
+    pub notify_url: String,
+    /// How they are sent: `ntfy` (the text as the body, the title in a header) or `json` (`{title, text, message}`).
+    pub notify_format: String,
     /// Answer WS-Discovery: the machine in the "Network" of Windows Explorer.
     pub wsd: bool,
 }
@@ -227,6 +231,8 @@ impl Default for Config {
             verify_uploads: true,
             mdns: true,
             random_beacons: true,
+            notify_url: String::new(),
+            notify_format: "ntfy".to_owned(),
             wsd: true,
         }
     }
@@ -405,6 +411,7 @@ impl Config {
         {
             return Err(invalid("updates.command must start with a program name"));
         }
+        crate::notify::check(&self.notify_url, &self.notify_format).map_err(|e| invalid(&e))?;
         if self.cert.is_some() != self.cert_key.is_some() {
             return Err(invalid("cert and cert_key must be given together"));
         }
@@ -533,6 +540,10 @@ pub struct Settings {
     pub mdns: bool,
     /// Public random beacons are mixed into the random numbers.
     pub random_beacons: bool,
+    /// Where messages are sent.
+    pub notify_url: String,
+    /// How they are sent.
+    pub notify_format: String,
     /// WS-Discovery is answered.
     pub wsd: bool,
     /// Certificate for HTTPS, if one is set.
@@ -574,6 +585,8 @@ impl Config {
             verify_uploads: self.verify_uploads,
             mdns: self.mdns,
             random_beacons: self.random_beacons,
+            notify_url: self.notify_url.clone(),
+            notify_format: self.notify_format.clone(),
             wsd: self.wsd,
             cert: self.cert.as_ref().map(|p| p.display().to_string()),
             cert_key: self.cert_key.as_ref().map(|p| p.display().to_string()),
@@ -669,6 +682,11 @@ password = \"{password}\"
 # Keys and generated passwords come from the random generator of the system. With this, the latest values of public
 # random beacons (drand, NIST) are mixed in: they only add to it, and need `curl` and internet.
 # random_beacons = true
+
+# Messages about what went wrong (a backup that failed, a disk that reports a problem) are sent to this address: an
+# ntfy topic (https://ntfy.sh/MY-SECRET-TOPIC) or any web hook. Needs `curl`. Empty: nowhere.
+# notify_url = \"\"
+# notify_format = \"ntfy\"   # or \"json\"
 "
     )
 }
@@ -729,6 +747,8 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("verify_uploads", true),
     ("mdns", true),
     ("random_beacons", false),
+    ("notify_url", false),
+    ("notify_format", false),
     ("wsd", true),
     // the certificate is replaced at once while HTTPS runs; starting or stopping HTTPS needs a restart
     ("certificate", true),
