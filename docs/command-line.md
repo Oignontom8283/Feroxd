@@ -26,6 +26,7 @@ feroxd [--config FILE] [--json] COMMAND
 | `smart DISK [--test short\|long]` | The health of a whole disk (`sda`): verdict, temperature, attributes, self-tests, warnings. With `--test`, starts a self-test. Needs `smartctl`. |
 | `link list\|create\|remove` | The [links to share](share-links.md). |
 | `backup list\|add\|remove\|run\|snapshots` | The scheduled [backups](backups.md). |
+| `versions SHARE PATH`, `restore-version SHARE PATH VERSION [--beside]` | The [previous versions](backups.md#previous-versions) of a file or a folder of a share, and putting one back. |
 | `check-path PATH` | Says whether Feroxd would accept to delete, replace or share `PATH`, and why not when it refuses. Exit code `1` when refused. |
 | `set-password` | Sets the administrator password in the configuration file. Reads one line on the standard input. |
 | `config path` | Prints the path of the configuration file. |
