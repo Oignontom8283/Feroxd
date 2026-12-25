@@ -65,6 +65,7 @@ mod versions;
 mod webdav;
 mod webusers;
 mod wireguard;
+mod wol;
 mod zipdir;
 
 use std::process::ExitCode;

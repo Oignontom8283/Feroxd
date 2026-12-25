@@ -8,15 +8,16 @@ import { panel, properties, notice, pageBar, button, toast, field, openDialog, c
 import { can, whoAmI } from "../perm.js";
 
 export async function load() {
-  const [settings, samba, updates, services, sftp, rsync] = await Promise.all([
+  const [settings, samba, updates, services, sftp, rsync, wol] = await Promise.all([
     api.settings(),
     api.samba(),
     can("updates.view") ? api.updates().catch(() => null) : Promise.resolve(null),
     api.services().catch(() => []),
     api.sftp().catch(() => null),
     api.rsync().catch(() => null),
+    api.wol().catch(() => null),
   ]);
-  return { settings, samba, updates, services, sftp, rsync };
+  return { settings, samba, updates, services, sftp, rsync, wol };
 }
 
 /** The settings that can be changed, as the form shows them: [key, kind, label, help]. */
@@ -315,6 +316,27 @@ function sftpPanel(sftp, reload) {
   );
 }
 
+/** The network cards that wake the NAS when it is off. */
+function wolPanel(wol, reload) {
+  if (!wol || !wol.installed || !wol.cards.length) return null;
+  const rows = wol.cards.map((card) => {
+    const box = checkbox(`wol-${card.name}`, `${card.name} – ${card.mac}${card.supported ? "" : ` (${t("settings.wol.unsupported")})`}`, card.enabled);
+    box.input.disabled = !can("settings.manage") || (!card.supported && !card.enabled);
+    box.input.addEventListener("change", async () => {
+      box.input.disabled = true;
+      try {
+        await api.setWol(card.name, box.input.checked);
+        toast(t("settings.saved"));
+      } catch (e) {
+        toast(e.message, "error");
+      }
+      reload();
+    });
+    return box.row;
+  });
+  return panel("Wake-on-LAN", h("div", { class: "settings-form" }, rows));
+}
+
 /** rsync: the networks that may connect to the daemon, one a line. */
 function rsyncPanel(rsync, reload) {
   if (!rsync || !rsync.installed) return null;
@@ -420,7 +442,7 @@ export function render(data, { reload }) {
       "div",
       { class: "cols" },
       h("div", { class: "col" }, configPanel(data.settings, reload)),
-      h("div", { class: "col" }, servicesPanel(data.services, reload), sambaPanel(data.samba, reload), sftpPanel(data.sftp, reload), rsyncPanel(data.rsync, reload), updatesPanel(data.updates, reload)),
+      h("div", { class: "col" }, servicesPanel(data.services, reload), sambaPanel(data.samba, reload), sftpPanel(data.sftp, reload), rsyncPanel(data.rsync, reload), wolPanel(data.wol, reload), updatesPanel(data.updates, reload)),
     ),
   );
   return root;

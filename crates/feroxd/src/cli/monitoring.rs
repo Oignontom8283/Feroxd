@@ -96,6 +96,48 @@ pub enum SnmpAction {
     RemoveUser { name: String },
 }
 
+/// What to do with Wake-on-LAN.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum WolAction {
+    /// The network cards, and those that wake the machine
+    Status,
+    /// Let a card (`eth0`) wake the machine
+    On { card: String },
+    /// Not any more
+    Off { card: String },
+}
+
+pub fn wol(cli: &Cli, action: &WolAction) -> ExitCode {
+    let runner = RealRunner::new();
+    let wol = crate::wol::Wol::standard(&runner);
+    let (card, on) = match action {
+        WolAction::Status => {
+            let status = wol.status();
+            if cli.json {
+                print_json(&status);
+                return ExitCode::SUCCESS;
+            }
+            if !status.installed {
+                println!("ethtool is not installed");
+            }
+            for c in &status.cards {
+                let how = if c.enabled { "wakes the machine" } else if c.supported { "off" } else { "cannot" };
+                println!("{:<8} {}  {how}", c.name, c.mac);
+            }
+            return ExitCode::SUCCESS;
+        }
+        WolAction::On { card } => (card, true),
+        WolAction::Off { card } => (card, false),
+    };
+    match wol.set(card, on) {
+        Ok(()) => {
+            println!("Wake-on-LAN is {} for {card}", if on { "on" } else { "off" });
+            ExitCode::SUCCESS
+        }
+        Err(e) => report_error(cli, &e),
+    }
+}
+
 /// What to do with the clock.
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum TimeAction {

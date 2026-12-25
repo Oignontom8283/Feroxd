@@ -204,6 +204,11 @@ pub enum Command {
         #[command(subcommand)]
         action: monitoring::TimeAction,
     },
+    /// Wake-on-LAN: the network cards that wake this machine when it is off
+    Wol {
+        #[command(subcommand)]
+        action: monitoring::WolAction,
+    },
     /// iSCSI targets: a disk image of a volume, given over the network as a disk
     Iscsi {
         #[command(subcommand)]
@@ -1570,6 +1575,7 @@ pub fn main() -> ExitCode {
         Command::Ups { action } => monitoring::ups(&cli, action),
         Command::Snmp { action } => monitoring::snmp(&cli, action),
         Command::Time { action } => monitoring::time(&cli, action),
+        Command::Wol { action } => monitoring::wol(&cli, action),
         Command::Update { action } => match action {
             UpdateAction::Status => update_status(&cli),
             UpdateAction::Run => update_run(&cli),

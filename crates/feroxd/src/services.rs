@@ -153,6 +153,15 @@ pub const SERVICES: &[Service] = &[
         removable: true,
     },
     Service {
+        id: "wol",
+        tool: true,
+        label: "Wake-on-LAN (ethtool)",
+        programs: &["ethtool", "/usr/sbin/ethtool"],
+        packages: &["ethtool"],
+        units: &[],
+        removable: true,
+    },
+    Service {
         id: "sftp",
         // installed only: SFTP is served as soon as a share uses it, and OpenSSH is never stopped by Feroxd
         tool: true,

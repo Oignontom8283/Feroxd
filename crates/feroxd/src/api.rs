@@ -642,6 +642,7 @@ pub fn router(state: Shared) -> Router {
         .merge(ups::routes())
         .merge(snmp::routes())
         .merge(time::routes())
+        .merge(wol::routes())
         .merge(iscsi::routes())
         .merge(linkshare::routes())
         .merge(terminal::routes())
@@ -4413,6 +4414,7 @@ mod devices;
 mod firewall;
 mod snmp;
 mod time;
+mod wol;
 mod ups;
 pub(crate) mod iscsi;
 mod recovery;

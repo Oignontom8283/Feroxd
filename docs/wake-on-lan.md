@@ -1,0 +1,26 @@
+# Wake-on-LAN
+
+Turns this machine on from the network when it is off.
+
+## Turning it on
+
+**Settings → Wake-on-LAN**, tick the network card. From a shell:
+
+```
+feroxd wol status
+feroxd wol on eth0
+feroxd wol off eth0
+```
+
+It needs `ethtool` (**Settings**, services). Feroxd writes the unit `feroxd-wol.service`, which arms the card at every
+shutdown. On a QNAP NAS with `qcontrol`, the microcontroller of the board is told too, its EuP power saving and its
+timed wake-up are turned off.
+
+## Waking it
+
+Send a magic packet to the MAC address shown beside the card, from a machine of the same network: the **Devices** page
+of another Feroxd, or any Wake-on-LAN program.
+
+- After a power cut, or once unplugged, a machine usually has to be turned on by hand once.
+- The network card of a machine that is shut down by its own button, or by another system, may not be armed.
+- Some Wi-Fi equipment does not pass magic packets on: send them from a wired machine then.
