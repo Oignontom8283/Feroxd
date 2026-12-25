@@ -42,6 +42,8 @@ them and nothing of the machine. The window of the permissions marks them and ha
 | `links.manage` | See and remove everybody's links. Includes `links.use`. |
 | `backups.view` | See the [backups](backups.md). |
 | `backups.manage` | Create, change, run and remove backups. Includes `backups.view`. |
+| `schedule.view` | See the [scheduled tasks](schedule.md). |
+| `schedule.manage` | Create, change, run and remove scheduled tasks, for the actions one has the permission to do by hand. Includes `schedule.view`. |
 | `terminal.use` | Open a [terminal](terminal.md) on the machine, as the Linux account of the person. Not ticked by default. |
 | `files.browse` | Open the shares open to oneself in the [file explorer](files.md) of the interface, with the right `shares.toml` gives. Ticked by default. |
 | `system.power` | Turn the machine off, restart it, or put it to sleep (the power menu of the top bar). |

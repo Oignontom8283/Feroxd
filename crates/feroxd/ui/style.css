@@ -349,6 +349,8 @@ a.btn { text-decoration: none; }
 .settings-form .frow { margin-bottom: 6px; }
 .settings-form input[type=number] { width: 110px; }
 .settings-form input[type=text] { width: 100%; max-width: 320px; }
+.day-set { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.day-set > span { display: inline-flex; align-items: center; gap: 4px; }
 .check-set > div { display: flex; align-items: center; gap: 6px; min-height: 22px; }
 
 .svc-list { display: flex; flex-direction: column; }

@@ -53,6 +53,7 @@ press on a chosen item opens its menu.
 | Settings | The settings of the [configuration file](configuration.md), changed in place with `settings.manage` (they are written into the file, comments kept; what waits for a restart is marked). `state_dir`, `log_dir` and the `command` of the updates are only changed in the file: what the interface can change never decides what runs as root; the password of the e-mails is only in the file too; **Send a test message** checks the [notifications](configuration.md#notifications); the services of the shares (install, turn on or off, uninstall) and the archive tool of the explorer (install, uninstall); the days things stay in the recycle bins; the Samba version; the [automatic updates](updates.md), with a button to run one now. |
 | Shared links | The links that give a file or a folder to whoever has the address. See [share-links.md](share-links.md). |
 | Backups | The scheduled backups and their snapshots. See [backups.md](backups.md). |
+| Scheduled tasks | Self-tests and checks of the disks and the arrays, backups, cleaning and updates that run by themselves. See [schedule.md](schedule.md). |
 | Terminal | A shell of the machine in the page (xterm.js), for who holds `terminal.use`. See [terminal.md](terminal.md). |
 | My account | Who you are, what you may do, and the form to change your password (for the administrator: the password of the configuration). |
 

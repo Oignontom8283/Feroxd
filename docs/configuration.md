@@ -74,7 +74,7 @@ Messages go to `notify_url`, to the e-mail addresses, or both. `notify_events` s
 | `backup-failed` | A [backup](backups.md) failed. |
 | `backup-ok` | A backup ended well. |
 | `smart-warning` | A disk reports a problem it did not report before. |
-| `task-failed` | A scheduled task failed. |
+| `task-failed` | A [scheduled task](schedule.md) failed. |
 | `update-failed` | An [update of the packages](updates.md) failed. |
 | `login-new-address` | An account logged in to the interface from an address it never used (its first one is not told). While this event is on, the addresses of the logins are kept in `state_dir`. |
 
