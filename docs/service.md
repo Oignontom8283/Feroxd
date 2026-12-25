@@ -35,12 +35,18 @@ MemoryMax=64M
 NoNewPrivileges=yes
 LockPersonality=yes
 ProtectControlGroups=yes
+# what a flaw in the service (or the terminal of the administrator) could never do: load kernel modules, set the clock,
+# restart the kernel, load BPF programs, change the security policy
+CapabilityBoundingSet=~CAP_SYS_MODULE CAP_SYS_TIME CAP_SYS_BOOT CAP_BPF CAP_PERFMON CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_AUDIT_CONTROL CAP_SYS_TTY_CONFIG CAP_SYS_PACCT CAP_WAKE_ALARM CAP_BLOCK_SUSPEND
 
 [Install]
 WantedBy=multi-user.target
 ```
 
 `systemctl reload feroxd` (like `feroxd reload`) makes the service read its files again.
+
+The terminal of the web interface inherits these limits: it cannot load kernel modules or change the clock. Do that over
+SSH.
 
 Feroxd must run as root: it creates users, mounts volumes and drives the disks. The interface should only be reachable
 from your own network.
