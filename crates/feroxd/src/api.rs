@@ -598,6 +598,7 @@ pub fn router(state: Shared) -> Router {
         .merge(recovery::routes())
         .merge(keys::routes())
         .merge(backups::routes())
+        .merge(schedule::routes())
         .merge(linkshare::routes())
         .merge(terminal::routes())
         .fallback(crate::ui::serve)
@@ -4155,6 +4156,7 @@ pub(crate) mod files;
 mod keys;
 mod linkshare;
 mod backups;
+mod schedule;
 mod recovery;
 pub use recovery::{check_base as check_link_base, url_of as link_url};
 mod signin;
