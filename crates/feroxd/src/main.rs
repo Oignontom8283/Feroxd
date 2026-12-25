@@ -35,6 +35,7 @@ mod samba;
 mod serve;
 mod smart;
 mod services;
+mod rsync;
 mod sftp;
 mod sharelinks;
 mod shares;
