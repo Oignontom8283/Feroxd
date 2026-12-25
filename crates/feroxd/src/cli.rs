@@ -405,17 +405,19 @@ pub enum DiskAction {
     /// Wipe a disk and give it a new GPT partition table
     Partition {
         /// The disk (sdc)
+        #[arg(value_parser = short_device)]
         disk: String,
         /// A partition: a size in MiB, or `rest` for what is left (repeat, in order; default: one partition)
         #[arg(long = "part", value_name = "MIB|rest")]
         parts: Vec<String>,
         /// Type the name of the disk to confirm that it is wiped
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = short_device)]
         confirm: String,
     },
     /// Add a partition in the unallocated space of a disk, without touching the partitions that exist
     AddPartition {
         /// The disk (sdc), which may carry the system
+        #[arg(value_parser = short_device)]
         disk: String,
         /// The size in MiB, or `rest` for all of the room
         #[arg(long, value_name = "MIB|rest", default_value = "rest")]
@@ -429,6 +431,7 @@ pub enum DiskAction {
     /// smaller (only when it is not in use; the file system shrinks first)
     Resize {
         /// The partition (sdc1) or the array (md1)
+        #[arg(value_parser = short_device)]
         device: String,
         /// Its new size in MiB
         #[arg(long)]
@@ -436,20 +439,22 @@ pub enum DiskAction {
     },
     DeletePartition {
         /// The partition (sdc2)
+        #[arg(value_parser = short_device)]
         partition: String,
         /// Type the name of the partition to confirm that it is deleted
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = short_device)]
         confirm: String,
     },
     /// Make an ext4 file system on a disk or partition, erasing it
     Format {
         /// The disk or partition (sdc1)
+        #[arg(value_parser = short_device)]
         device: String,
         /// A label (up to 16 letters, digits, - and _)
         #[arg(long, default_value = "")]
         label: String,
         /// Type the name of the device to confirm that it is erased
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = short_device)]
         confirm: String,
     },
 }
@@ -465,33 +470,37 @@ pub enum RaidAction {
         #[arg(long)]
         level: String,
         /// The disks or partitions
-        #[arg(required = true)]
+        #[arg(required = true, value_parser = short_device)]
         devices: Vec<String>,
         /// Type the name of the array to confirm
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = short_device)]
         confirm: String,
     },
     /// Add a free disk to an array (a spare, or the replacement of a failed disk), erasing it
     Add {
         /// The array (md0)
+        #[arg(value_parser = short_device)]
         array: String,
         /// The disk or partition
+        #[arg(value_parser = short_device)]
         device: String,
         /// Type the name of the device to confirm that it is erased
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = short_device)]
         confirm: String,
     },
     /// Take an array apart: stop it and erase the RAID signature of its members, which are free again
     Dissolve {
         /// The array
+        #[arg(value_parser = short_device)]
         array: String,
         /// Type the name of the array to confirm that what it holds is lost
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = short_device)]
         confirm: String,
     },
     /// Stop an array that nothing uses
     Stop {
         /// The array
+        #[arg(value_parser = short_device)]
         array: String,
     },
 }
@@ -506,12 +515,13 @@ pub enum VolumeAction {
         /// The name of the volume
         name: String,
         /// The disk or partition
+        #[arg(value_parser = short_device)]
         device: String,
         /// Keep the ext4 file system it holds and its files (a volume removed before): nothing is formatted
         #[arg(long)]
         keep: bool,
         /// Type the name of the device to confirm
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", value_parser = short_device)]
         confirm: String,
     },
     /// Unmount a volume and forget it (the data stays on the disk)
@@ -3058,6 +3068,12 @@ fn run_task(
             report_error(cli, &e.message)
         }
     }
+}
+
+/// A device may be given as `sdc` or `/dev/sdc`.
+#[allow(clippy::unnecessary_wraps)] // the shape clap asks for
+fn short_device(given: &str) -> Result<String, std::convert::Infallible> {
+    Ok(given.strip_prefix("/dev/").unwrap_or(given).to_owned())
 }
 
 fn checked_confirmation(given: &str, expected: &str) -> Result<(), String> {
@@ -5733,5 +5749,14 @@ mod tests {
         let text = format_status(&empty);
         assert!(text.starts_with("unknown host"), "{text}");
         assert!(!text.contains("Uptime") && !text.contains("Memory"));
+    }
+
+    #[test]
+    fn a_device_may_be_named_with_or_without_its_folder() {
+        let parsed = Cli::try_parse_from(["feroxd", "volume", "create", "data", "/dev/sdc", "--confirm", "sdc"]).unwrap();
+        let Command::Volume { action: VolumeAction::Create { device, confirm, .. } } = parsed.command else {
+            panic!("not the command");
+        };
+        assert_eq!((device.as_str(), confirm.as_str()), ("sdc", "sdc"));
     }
 }
