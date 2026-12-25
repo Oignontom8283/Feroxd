@@ -16,6 +16,7 @@ try {
 const token = location.pathname.split("/")[2] || "";
 const root = document.getElementById("pub");
 let path = decodeURIComponent(location.hash.slice(1));
+let explorerMode = false;
 
 const api = (suffix, query = "") => `/api/public/${encodeURIComponent(token)}${suffix}${query}`;
 const q = (obj) => "?" + new URLSearchParams(obj).toString();
@@ -95,6 +96,44 @@ function folder(info) {
   );
 }
 
+const EXPLORER = "/explorer/explorer.js";
+const MODEL = "/explorer/model.js";
+const PERM = "/perm.js";
+
+/** The explorer of the interface, in the folder of the link. The cookie tells the server which link it is. */
+async function explorer() {
+  document.cookie = `fx_link=${token}; path=/; SameSite=Strict${location.protocol === "https:" ? "; Secure" : ""}`;
+  const [{ loadPlace, explorerView }, { parseRoute, routeOf }, { setMe }] = await Promise.all([import(EXPLORER), import(MODEL), import(PERM)]);
+  setMe({ user: "", admin: false, permissions: ["files.browse"], visitor: true, hostname: null, password_min_length: 5, password_max_length: 128 }, []);
+  const shares = await (await fetch("/api/me/shares", { credentials: "same-origin" })).json();
+  if (!Array.isArray(shares) || !shares.length) throw new Error(t("pub.gone"));
+  const name = shares[0].name;
+  document.body.classList.add("pub-wide");
+  const page = h("div", { class: "page pub-explorer" });
+  root.replaceChildren(page);
+  async function draw() {
+    let where = parseRoute(location.hash);
+    if (!where || !where.share) {
+      where = { share: name, path: "" };
+      history.replaceState(null, "", routeOf(name, ""));
+    }
+    const data = await loadPlace(where);
+    page.replaceChildren(
+      explorerView(data, {
+        go(share, path = "") {
+          const target = routeOf(share, path);
+          if (location.hash !== target) location.hash = target;
+        },
+        back: () => history.back(),
+        forward: () => history.forward(),
+        reload: draw,
+      }),
+    );
+  }
+  window.addEventListener("hashchange", draw);
+  await draw();
+}
+
 async function load() {
   const r = await fetch(api("", q({ path })), { credentials: "omit" });
   if (!r.ok) {
@@ -109,6 +148,16 @@ async function load() {
   }
   const info = await r.json();
   document.title = info.label || info.name || "Feroxd";
+  if (info.view === "explorer" && info.kind === "folder" && !explorerMode) {
+    explorerMode = true;
+    path = "";
+    try {
+      await explorer();
+    } catch (e) {
+      show(h("p", { class: "bad" }, e.message));
+    }
+    return;
+  }
   const title = h("h2", {}, info.label || info.name || "");
   if (info.kind === "file") {
     show(title, h("p", {}, `${info.name} · ${fmt.size(info.size)}`), download(info, info.name, ""), expiry(info));
@@ -118,7 +167,9 @@ async function load() {
 }
 
 window.addEventListener("hashchange", () => {
-  path = decodeURIComponent(location.hash.slice(1));
-  load();
+  if (!explorerMode) {
+    path = decodeURIComponent(location.hash.slice(1));
+    load();
+  }
 });
 load();

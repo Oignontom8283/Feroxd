@@ -5,7 +5,7 @@ use super::files::{file_error, file_response, open_share, receive_body};
 use super::{ApiError, Authed, Changed, Client, Shared, blocking};
 use crate::files::Share;
 use crate::shares::Right;
-use crate::sharelinks::{Link, Mode, Refused, State as LinkState, Stats, Store, is_token};
+use crate::sharelinks::{Link, Mode, Refused, State as LinkState, Stats, Store, View as Shown, is_token};
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
@@ -95,6 +95,12 @@ struct CreateBody {
     max_downloads: u64,
     #[serde(default)]
     per_address: u64,
+    #[serde(default = "simple")]
+    view: Shown,
+}
+
+fn simple() -> Shown {
+    Shown::Simple
 }
 
 async fn create(
@@ -135,6 +141,7 @@ async fn create(
             max_downloads: body.max_downloads,
             per_address: body.per_address,
             enabled: true,
+            view: body.view,
         };
         let made = Store::in_dir(&state.state_dir).create(&link).map_err(bad)?;
         state.journal.info(
@@ -282,6 +289,7 @@ struct Info {
     /// `file`, `folder`, or `dropbox` (a folder one can only send files to).
     kind: &'static str,
     mode: Mode,
+    view: Shown,
     /// The name of the file, or of the folder.
     name: String,
     /// The path shown, relative to the link.
@@ -319,6 +327,7 @@ async fn info(
                 label: link.label.clone(),
                 kind,
                 mode: link.mode,
+                view: link.view,
                 name,
                 path: q.path.trim_matches('/').to_owned(),
                 size: entry.size,

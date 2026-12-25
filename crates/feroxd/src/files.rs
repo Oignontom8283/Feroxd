@@ -198,6 +198,18 @@ impl Share {
         Ok(names)
     }
 
+    /// A share that is a folder of this one: nothing outside it can be reached through the new one.
+    ///
+    /// # Errors
+    /// If the folder is not there, or is not a plain folder.
+    pub fn inside(&self, path: &str) -> Result<Self, FileError> {
+        let names = self.names(path)?;
+        Ok(Self {
+            bin_of: self.bin_of.clone(),
+            root: self.dir(&names)?,
+        })
+    }
+
     /// Opens a folder inside the share (`[]` is the share itself).
     fn dir(&self, names: &[&str]) -> Result<OwnedFd, FileError> {
         let path = if names.is_empty() {

@@ -62,6 +62,7 @@ export function openLinkDialog({ share = "", path = "", kind = "dir", link = nul
   ]);
   const max = h("input", { id: "lk-max", type: "number", min: "0", value: String(link ? link.max_downloads : 0) });
   const per = h("input", { id: "lk-per", type: "number", min: "0", value: String(link ? link.per_address : 0) });
+  const view = h("select", { id: "lk-view", disabled: editing || kind === "file" }, ["simple", "explorer"].map((v) => h("option", { value: v, selected: link ? link.view === v : v === "simple" }, t(`links.view.${v}`))));
   const enabled = checkbox("lk-on", t("links.enabled"), link ? link.enabled : true);
   openDialog({
     title: editing ? t("links.edit") : t("links.new"),
@@ -72,6 +73,7 @@ export function openLinkDialog({ share = "", path = "", kind = "dir", link = nul
       kind === "file" ? null : field("lk-path", t("links.path"), pathBox),
       field("lk-label", t("links.label"), label),
       field("lk-mode", t("links.mode"), mode),
+      kind === "file" ? null : field("lk-view", t("links.view"), view),
       field("lk-expires", t("links.expires"), expires),
       field("lk-max", t("links.max"), max, t("links.zero")),
       field("lk-per", t("links.per"), per, t("links.zero")),
@@ -90,7 +92,7 @@ export function openLinkDialog({ share = "", path = "", kind = "dir", link = nul
             done();
             return;
           }
-          const made = await api.createShareLink({ share: shareBox.value, path: kind === "file" ? path : pathBox.value.trim(), mode: kind === "file" ? "read" : mode.value, ...limits });
+          const made = await api.createShareLink({ share: shareBox.value, path: kind === "file" ? path : pathBox.value.trim(), mode: kind === "file" ? "read" : mode.value, view: kind === "file" || mode.value === "upload" ? "simple" : view.value, ...limits });
           done();
           showAddress(made);
         },

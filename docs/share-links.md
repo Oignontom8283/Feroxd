@@ -10,11 +10,12 @@ link stops working; if the account is removed, its links are removed.
 
 - In the explorer: right-click a file or a folder, **Share by link…**.
 - On the **Shared links** page: **Add**.
-- `feroxd link create ANNA Photos 2024 --mode both --days 7`.
+- `feroxd link create ANNA Photos 2024 --mode both --view explorer --days 7`.
 
 | | |
 |---|---|
 | Allows | **Download** (see and download), **Send files** (the folder can only receive: nothing of what is in it is shown), or both. A file link can only be downloaded. |
+| Shown as | For a folder: a **simple page** (the files to download, a place to send files), or the **file explorer** of the interface, limited to the folder: folders, sizes, previews, searching, downloading, and sending files when the link allows it. Nothing can be moved, renamed or removed through a link. |
 | Ends | Never, or in 1 hour, 1 day, 7 days, 30 days. |
 | Downloads allowed | In all. `0`: no limit. |
 | Downloads per address | For each address (IP) that downloads. `0`: no limit. |

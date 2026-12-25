@@ -906,7 +906,25 @@ struct Authed {
 impl Authed {
     /// What this user may do.
     fn permissions(&self, state: &AppState) -> Vec<String> {
+        // somebody who came with a link may use the explorer in the folder of the link, and nothing else
+        if self.is_visitor() {
+            return vec!["files.browse".to_owned()];
+        }
         state.permissions_of(&self.user)
+    }
+
+    /// Came with a link to share (see `sharelinks`), not with an account.
+    fn is_visitor(&self) -> bool {
+        self.user.starts_with(crate::sharelinks::VISITOR)
+    }
+
+    /// Refuses (403) a visitor of a link: what changes or removes what is in the share is for accounts.
+    fn deny_visitor(&self) -> Result<(), ApiError> {
+        if self.is_visitor() {
+            Err(ApiError::new(StatusCode::FORBIDDEN, "this link does not allow that"))
+        } else {
+            Ok(())
+        }
     }
 
     /// Refuses (403) unless the user may do `needed`.
@@ -954,6 +972,35 @@ impl FromRequestParts<Shared> for Authed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &Shared) -> Result<Self, ApiError> {
+        let result = Self::of_account(parts, state);
+        if result.is_err() && visitor_may_reach(parts.uri.path()) {
+            // no session: somebody who opened a link that shows the explorer
+            if let Some(user) = visitor_of(parts, state) {
+                return Ok(Self { token: String::new(), user });
+            }
+        }
+        result
+    }
+}
+
+/// What a visitor of a link may call: the explorer's own calls, and the list of what it may open.
+fn visitor_may_reach(path: &str) -> bool {
+    path.starts_with("/api/files/") || path == "/api/me/shares"
+}
+
+/// The visitor that the link cookie stands for, if the link works now.
+fn visitor_of(parts: &Parts, state: &AppState) -> Option<String> {
+    let token = cookie_value(&parts.headers, "fx_link").filter(|t| crate::sharelinks::is_token(t))?;
+    let store = crate::sharelinks::Store::in_dir(&state.state_dir);
+    let link = store.get(&token)?;
+    let working = link.view == crate::sharelinks::View::Explorer
+        && link.state(&store.stats(&token), feroxd_core::time::now()) == crate::sharelinks::State::Active
+        && permissions::allows(&state.permissions_of(&link.owner), "links.use");
+    working.then(|| crate::sharelinks::Store::visitor_of(&link))
+}
+
+impl Authed {
+    fn of_account(parts: &Parts, state: &Shared) -> Result<Self, ApiError> {
         if state.credentials() == Credentials::Open {
             // nobody has to log in: everybody is the administrator
             return Ok(Self {
@@ -1506,6 +1553,9 @@ async fn my_shares(
     who: Authed,
 ) -> Result<Json<Vec<MyShare>>, ApiError> {
     who.require_any(&state, &["shares.stats", "files.browse"])?;
+    if who.is_visitor() {
+        return visitor_share(&state, &who.user);
+    }
     blocking(move || {
         let host = state
             .source
@@ -1539,6 +1589,31 @@ async fn my_shares(
         ))
     })
     .await
+}
+
+/// What somebody who came with a link may open: the folder of the link, as if it were a share.
+fn visitor_share(state: &AppState, visitor: &str) -> Result<Json<Vec<MyShare>>, ApiError> {
+    use crate::sharelinks::{Mode, Store};
+    let link = Store::in_dir(&state.state_dir)
+        .of_visitor(visitor)
+        .ok_or_else(|| ApiError::new(StatusCode::GONE, "this link has ended"))?;
+    let name = [link.label.as_str(), link.path.rsplit('/').next().unwrap_or(""), link.share.as_str()]
+        .into_iter()
+        .find(|n| !n.is_empty())
+        .unwrap_or("Files")
+        .to_owned();
+    Ok(Json(vec![MyShare {
+        name,
+        path: String::new(),
+        description: String::new(),
+        right: if link.mode == Mode::Read { crate::shares::Right::Read } else { crate::shares::Right::Write },
+        services: Vec::new(),
+        host: None,
+        recycle: false,
+        total_bytes: None,
+        used_bytes: None,
+        available_bytes: None,
+    }]))
 }
 
 async fn names_list(

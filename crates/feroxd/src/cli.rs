@@ -457,6 +457,9 @@ pub enum LinkAction {
         /// `read`, `upload` or `both`
         #[arg(long, default_value = "read")]
         mode: String,
+        /// `simple` (a plain page) or `explorer` (the file explorer of the interface)
+        #[arg(long, default_value = "simple")]
+        view: String,
         #[arg(long, default_value = "")]
         label: String,
         /// It ends after this many days (0: never)
@@ -2764,7 +2767,7 @@ fn link_command(cli: &Cli, action: &LinkAction) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        LinkAction::Create { owner, share, path, mode, label, days, max_downloads, per_address } => {
+        LinkAction::Create { owner, share, path, mode, view, label, days, max_downloads, per_address } => {
             let mode = match mode.as_str() {
                 "read" => Mode::Read,
                 "upload" => Mode::Upload,
@@ -2784,6 +2787,7 @@ fn link_command(cli: &Cli, action: &LinkAction) -> ExitCode {
                 max_downloads: *max_downloads,
                 per_address: *per_address,
                 enabled: true,
+                view: if view == "explorer" { crate::sharelinks::View::Explorer } else { crate::sharelinks::View::Simple },
             };
             match store.create(&link) {
                 Ok(made) => {

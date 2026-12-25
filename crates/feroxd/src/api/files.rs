@@ -133,6 +133,9 @@ pub(super) fn open_share(
     name: &str,
     need: Right,
 ) -> Result<(Share, Right, Owner), ApiError> {
+    if user.starts_with(crate::sharelinks::VISITOR) {
+        return open_for_visitor(state, user, need);
+    }
     let found = shares_of_user(state, user)
         .into_iter()
         .find(|(s, _)| s.name.eq_ignore_ascii_case(name))
@@ -161,6 +164,60 @@ pub(super) fn open_share(
         .ok()
         .and_then(|t| crate::files::uid_of(&t, user));
     Ok((share, right, Owner { uid }))
+}
+
+/// The folder of a link that shows the explorer, opened with the rights of the account that made the link: nothing
+/// outside that folder can be reached through it, and it can be written to only if the link lets files be sent.
+fn open_for_visitor(
+    state: &Shared,
+    visitor: &str,
+    need: Right,
+) -> Result<(Share, Right, Owner), ApiError> {
+    use crate::sharelinks::{Mode, State, Store, View};
+    let ended = || ApiError::new(StatusCode::GONE, "this link has ended");
+    let store = Store::in_dir(&state.state_dir);
+    let link = store.of_visitor(visitor).ok_or_else(ended)?;
+    if link.view != View::Explorer
+        || link.state(&store.stats(&link.token), feroxd_core::time::now()) != State::Active
+        || !super::permissions::allows(&state.permissions_of(&link.owner), "links.use")
+    {
+        return Err(ended());
+    }
+    let allowed = if link.mode == Mode::Read { Right::Read } else { Right::Write };
+    if need > allowed {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "this link does not allow that"));
+    }
+    let (share, _, owner) = open_share(state, &link.owner, &link.share, need).map_err(|_| ended())?;
+    Ok((share.inside(&link.path).map_err(file_error)?, allowed, owner))
+}
+
+/// Counts a download through a link that shows the explorer (nothing for an account). Refuses it when the link allows
+/// no more.
+fn count_visitor(state: &Shared, user: &str, address: std::net::IpAddr) -> Result<(), ApiError> {
+    use crate::sharelinks::{Refused, Store};
+    if !user.starts_with(crate::sharelinks::VISITOR) {
+        return Ok(());
+    }
+    let store = Store::in_dir(&state.state_dir);
+    let link = store
+        .of_visitor(user)
+        .ok_or_else(|| ApiError::new(StatusCode::GONE, "this link has ended"))?;
+    store
+        .take_download(&link.token, address, feroxd_core::time::now())
+        .map(|_| ())
+        .map_err(|r| match r {
+            Refused::AddressUsed => ApiError::new(StatusCode::TOO_MANY_REQUESTS, "you already downloaded this as many times as allowed"),
+            Refused::NoSuchLink => ApiError::new(StatusCode::GONE, "this link has ended"),
+            Refused::Ended => ApiError::new(StatusCode::GONE, "this link has ended"),
+            Refused::Used => ApiError::new(StatusCode::GONE, "this link has no download left"),
+        })
+}
+
+/// Does this request start a download (and not go on with one)?
+fn starts_download(range: Option<&HeaderValue>) -> bool {
+    range
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|v| v.trim().starts_with("bytes=0-"))
 }
 
 #[derive(Deserialize)]
@@ -436,12 +493,17 @@ async fn raw(
     who: Authed,
     Path(name): Path<String>,
     Query(q): Query<PathQuery>,
+    super::Client(address): super::Client,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     who.require(&state, "files.browse")?;
+    let counts = starts_download(headers.get(header::RANGE));
     let (file, size, file_name) = blocking(move || {
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
         let file = share.open_file(&q.path).map_err(file_error)?;
+        if counts {
+            count_visitor(&state, &who.user, address)?;
+        }
         let size = file.metadata().map_or(0, |m| m.len());
         let file_name = q.path.rsplit('/').next().unwrap_or("file").to_owned();
         Ok((file, size, file_name))
@@ -587,8 +649,13 @@ async fn archive(
     who: Authed,
     Path(name): Path<String>,
     Query(q): Query<ArchiveQuery>,
+    super::Client(address): super::Client,
 ) -> Result<Response, ApiError> {
     who.require(&state, "files.browse")?;
+    {
+        let (st, user) = (state.clone(), who.user.clone());
+        blocking(move || count_visitor(&st, &user, address)).await?;
+    }
     let names: Vec<String> = serde_json::from_str(&q.names).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -1377,11 +1444,13 @@ async fn download_manifest(
     who: Authed,
     Path(name): Path<String>,
     Query(q): Query<BlockQuery>,
+    super::Client(address): super::Client,
 ) -> Result<Json<Manifest>, ApiError> {
     who.require(&state, "files.browse")?;
     blocking(move || {
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
         let file = share.open_file(&q.path).map_err(file_error)?;
+        count_visitor(&state, &who.user, address)?;
         Ok(Json(manifest_of(&file, q.block, configured_block(&state))?))
     })
     .await
@@ -1539,6 +1608,7 @@ async fn rename(
     Json(b): Json<RenameBody>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "files.browse")?;
+    who.deny_visitor()?;
     blocking(move || {
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Write)?;
         share.rename(&b.from, &b.to).map_err(file_error)?;
@@ -1573,6 +1643,7 @@ async fn delete(
     Json(b): Json<DeleteBody>,
 ) -> Result<Json<Deleted>, ApiError> {
     who.require(&state, "files.browse")?;
+    who.deny_visitor()?;
     blocking(move || {
         let (share, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
         let bin = def_of(&state, &who.user, &name).is_some_and(|d| d.recycle) && !b.forever;
@@ -1782,6 +1853,7 @@ async fn compress(
     Json(b): Json<CompressBody>,
 ) -> Result<Json<Started2>, ApiError> {
     who.require(&state, "files.browse")?;
+    who.deny_visitor()?;
     blocking(move || {
         let to_name = b.to_share.clone().unwrap_or_else(|| name.clone());
         // the things are only read; where the archive goes must be writable
@@ -1969,6 +2041,7 @@ async fn extract(
     Json(b): Json<ExtractBody>,
 ) -> Result<Json<Started2>, ApiError> {
     who.require(&state, "files.browse")?;
+    who.deny_visitor()?;
     blocking(move || {
         let to_name = b.to_share.clone().unwrap_or_else(|| name.clone());
         // the archive is only read; the folder it is opened into must be writable
@@ -2258,6 +2331,7 @@ async fn bin_info(
     Path(name): Path<String>,
 ) -> Result<Json<BinInfo>, ApiError> {
     who.require(&state, "files.browse")?;
+    who.deny_visitor()?;
     blocking(move || {
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Read)?;
         let enabled = def_of(&state, &who.user, &name).is_some_and(|d| d.recycle);
@@ -2298,6 +2372,7 @@ async fn restore(
     Json(b): Json<RestoreBody>,
 ) -> Result<Json<Restored>, ApiError> {
     who.require(&state, "files.browse")?;
+    who.deny_visitor()?;
     blocking(move || {
         let (share, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
         let mut places = Vec::new();
@@ -2324,6 +2399,7 @@ async fn empty_bin(
     Path(name): Path<String>,
 ) -> Result<Json<Changed>, ApiError> {
     who.require(&state, "files.browse")?;
+    who.deny_visitor()?;
     blocking(move || {
         let (share, _, _) = open_share(&state, &who.user, &name, Right::Write)?;
         let path = format!("{}/{}", crate::shares::RECYCLE_DIR, who.user);
@@ -2484,6 +2560,7 @@ async fn paste(
     Json(b): Json<PasteBody>,
 ) -> Result<Json<Pasted>, ApiError> {
     who.require(&state, "files.browse")?;
+    who.deny_visitor()?;
     let (task, title, ended) = blocking(move || {
         let (target, _, owner) = open_share(&state, &who.user, &name, Right::Write)?;
         let same = b.from_share.eq_ignore_ascii_case(&name);

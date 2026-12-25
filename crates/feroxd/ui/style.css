@@ -788,3 +788,6 @@ body.resizing-y, body.resizing-y * { cursor: row-resize !important; user-select:
 .pub-drop input { display: none; }
 .pub-drop label { cursor: pointer; display: inline-flex; gap: 8px; align-items: center; }
 .pub-sent p { margin: 2px 0; }
+.pub-wide { padding: 0; display: block; }
+.pub-wide .pub { max-width: none; height: 100vh; }
+.pub-explorer { height: 100%; }

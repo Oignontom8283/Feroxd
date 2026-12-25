@@ -261,6 +261,8 @@ export function explorerView(data, ctx) {
   const atRoot = !share;
   const listing = data.listing;
   const canWrite = !atRoot && listing.right === "rw";
+  // somebody who came with a link may send files, and nothing more: no moving, renaming, removing or editing
+  const canChange = canWrite && !whoAmI().visitor;
   const binRoot = `.recycle/${whoAmI().user}`;
   /** In the recycle bin of the person: things are put back or deleted for good, nothing else. */
   const inBin = !atRoot && (path === binRoot || path.startsWith(`${binRoot}/`));
@@ -475,13 +477,13 @@ export function explorerView(data, ctx) {
       if (kind === "dir") go(share, p);
       else if (pick) return;
       else if (kind === "image") openImage({ share, dir: path, name: e.name, images: imagesHere() });
-      else if (kind === "text") openEditor({ share, path: p, entry: e, canWrite, onSaved: () => refresh([e.name]) });
+      else if (kind === "text") openEditor({ share, path: p, entry: e, canChange, onSaved: () => refresh([e.name]) });
       else if (kind === "pdf") openPdf({ share, path: p });
       else if (kind === "audio" || kind === "video") openMedia({ share, path: p, video: kind === "video" });
       else if (archiveStem(e.name)) actions.extract(e);
-      else openEditor({ share, path: p, entry: e, canWrite, onSaved: () => refresh([e.name]) });
+      else openEditor({ share, path: p, entry: e, canChange, onSaved: () => refresh([e.name]) });
     },
-    edit: (e) => openEditor({ share, path: pathOf(e), entry: e, canWrite, onSaved: () => refresh([e.name]) }),
+    edit: (e) => openEditor({ share, path: pathOf(e), entry: e, canChange, onSaved: () => refresh([e.name]) }),
     browser: (e) => openInBrowser(share, pathOf(e)),
     download() {
       const list = selected();
@@ -835,7 +837,7 @@ export function explorerView(data, ctx) {
     items.push({
       label: t("files.compress_to"),
       iconName: "archive",
-      disabled: !canWrite,
+      disabled: !canChange,
       reason: readOnly,
       items: [
         ...ARCHIVE_FORMATS.map(([format, label]) => ({ label: t(label), onClick: () => actions.compress(format, e) })),
@@ -844,14 +846,14 @@ export function explorerView(data, ctx) {
       ],
     });
     items.push({ separator: true });
-    items.push({ label: t("files.cut"), iconName: "cut", disabled: !canWrite, reason: readOnly, onClick: actions.cut });
+    items.push({ label: t("files.cut"), iconName: "cut", disabled: !canChange, reason: readOnly, onClick: actions.cut });
     items.push({ label: t("files.copy"), iconName: "copy", onClick: actions.copy });
-    if (n === 1 && e.kind === "dir" && clip) items.push({ label: t("files.paste_into"), iconName: "paste", disabled: !canWrite, reason: readOnly, onClick: () => actions.paste(pathOf(e)) });
+    if (n === 1 && e.kind === "dir" && clip) items.push({ label: t("files.paste_into"), iconName: "paste", disabled: !canChange, reason: readOnly, onClick: () => actions.paste(pathOf(e)) });
     if (!pick && n === 1 && can("links.use") && ["file", "dir"].includes(e.kind)) items.push({ label: t("links.share_by_link"), iconName: "network", onClick: () => openLinkDialog({ share, path: pathOf(e), kind: e.kind }) });
     if (shareInfo.host) items.push({ label: t("files.copy_network_path"), iconName: "network", onClick: actions.copyNetworkPath });
     items.push({ separator: true });
-    items.push({ label: t("files.delete"), iconName: "trash", danger: true, disabled: !canWrite, reason: readOnly, onClick: actions.remove });
-    items.push({ label: t("files.rename"), iconName: "rename", disabled: !(canWrite && n === 1), reason: canWrite ? t("files.one_only") : readOnly, onClick: actions.rename });
+    items.push({ label: t("files.delete"), iconName: "trash", danger: true, disabled: !canChange, reason: readOnly, onClick: actions.remove });
+    items.push({ label: t("files.rename"), iconName: "rename", disabled: !(canChange && n === 1), reason: canChange ? t("files.one_only") : readOnly, onClick: actions.rename });
     items.push({ separator: true }, { label: t("act.properties"), iconName: "info", onClick: actions.properties });
     return items;
   }
@@ -879,7 +881,7 @@ export function explorerView(data, ctx) {
     return [
       ...viewAndSort,
       { separator: true },
-      { label: t("files.paste"), iconName: "paste", disabled: !(clip && canWrite), reason: clip ? readOnly : t("files.nothing_to_paste"), onClick: () => actions.paste() },
+      { label: t("files.paste"), iconName: "paste", disabled: !(clip && canChange), reason: clip ? readOnly : t("files.nothing_to_paste"), onClick: () => actions.paste() },
       { separator: true },
       {
         label: t("files.new"),
@@ -1015,11 +1017,11 @@ export function explorerView(data, ctx) {
         } else if (ctrl && (k === "y" || (k === "z" && e.shiftKey))) travel(history.redo);
         else if (ctrl && k === "z") travel(history.undo);
         else if (ctrl && k === "c" && view.selection.size) actions.copy();
-        else if (ctrl && k === "x" && view.selection.size && canWrite) actions.cut();
-        else if (ctrl && k === "v" && clip && canWrite) actions.paste();
+        else if (ctrl && k === "x" && view.selection.size && canChange) actions.cut();
+        else if (ctrl && k === "v" && clip && canChange) actions.paste();
         else if (ctrl && e.shiftKey && k === "n" && canWrite) actions.newFolder();
-        else if (e.key === "Delete" && view.selection.size && canWrite) actions.remove(e.shiftKey);
-        else if (e.key === "F2" && view.selection.size === 1 && canWrite) actions.rename();
+        else if (e.key === "Delete" && view.selection.size && canChange) actions.remove(e.shiftKey);
+        else if (e.key === "F2" && view.selection.size === 1 && canChange) actions.rename();
         else if (e.key === "Backspace" || (e.altKey && e.key === "ArrowUp")) goUp();
         else if (e.key === "F5") refresh();
         else if (e.altKey && e.key === "Enter") actions.properties();
@@ -1082,7 +1084,7 @@ export function explorerView(data, ctx) {
       }
       view.setDropTarget(row);
       const moving = !copy;
-      const ok = target !== null && canWrite && !(moving && target === path) && !paths.some((p) => target === p || target.startsWith(`${p}/`));
+      const ok = target !== null && canChange && !(moving && target === path) && !paths.some((p) => target === p || target.startsWith(`${p}/`));
       if (crumbEl) crumbEl.classList.toggle("drop", ok);
       badge.classList.toggle("no", target !== null && !ok);
       const label = target === null ? "" : target.split("/").pop() || share;
@@ -1302,8 +1304,8 @@ export function explorerView(data, ctx) {
       cmdbar.replaceChildren(
         textButton("newfolder", t("files.new_folder_name"), !canWrite, actions.newFolder),
         sep(),
-        navButton("rename", t("files.rename"), actions.rename, !(n === 1 && canWrite)),
-        navButton("trash", t("files.delete"), actions.remove, !(n && canWrite)),
+        navButton("rename", t("files.rename"), actions.rename, !(n === 1 && canChange)),
+        navButton("trash", t("files.delete"), actions.remove, !(n && canChange)),
         sep(),
         viewMenu,
         h("span", { class: "spacer" }),
@@ -1328,11 +1330,11 @@ export function explorerView(data, ctx) {
       textButton("upload", t("files.send"), !canWrite, actions.send),
       textButton("download", t("files.download"), !n, actions.download),
       sep(),
-      navButton("cut", t("files.cut"), actions.cut, !(n && canWrite)),
+      navButton("cut", t("files.cut"), actions.cut, !(n && canChange)),
       navButton("copy", t("files.copy"), actions.copy, !n),
-      navButton("paste", t("files.paste"), () => actions.paste(), !(clip && canWrite)),
-      navButton("rename", t("files.rename"), actions.rename, !(n === 1 && canWrite)),
-      navButton("trash", t("files.delete"), actions.remove, !(n && canWrite)),
+      navButton("paste", t("files.paste"), () => actions.paste(), !(clip && canChange)),
+      navButton("rename", t("files.rename"), actions.rename, !(n === 1 && canChange)),
+      navButton("trash", t("files.delete"), actions.remove, !(n && canChange)),
       sep(),
       sortMenu,
       viewMenu,

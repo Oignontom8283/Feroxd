@@ -4261,3 +4261,80 @@ async fn a_link_gives_a_file_or_a_folder_to_whoever_has_the_address_within_its_l
     let (status, _, _) = send(&app, make(serde_json::json!({ "share": "Photos", "path": "a.txt", "mode": "both" }))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_link_that_shows_the_explorer_reaches_its_folder_and_nothing_else() {
+    let (app, state, dir) = accounts_app();
+    let folder = dir.path().join("photos");
+    std::fs::create_dir_all(folder.join("2024")).unwrap();
+    std::fs::write(folder.join("a.txt"), "secret").unwrap();
+    std::fs::write(folder.join("2024/b.txt"), "bee").unwrap();
+    let photos = crate::shares::ShareDef {
+        name: "Photos".to_owned(),
+        path: folder.display().to_string(),
+        description: String::new(),
+        services: vec!["smb".to_owned()],
+        guest: false,
+        access: Default::default(),
+        recycle: true,
+        smb_encrypt: true,
+        time_machine: false,
+        nfs_clients: std::collections::BTreeMap::new(),
+        nfs_squash: crate::nfs::Squash::Root,
+        webdav_port: None,
+        enabled: true,
+        quota: None,
+    };
+    state.shares.save(&[photos]).unwrap();
+    let admin = logged_in(&app).await;
+    let make = |mode: &str| {
+        post_json("/api/share-links", &admin, serde_json::json!({ "share": "Photos", "path": "2024", "mode": mode, "view": "explorer", "max_downloads": 2 }))
+    };
+    let (_, _, read) = send(&app, make("read")).await;
+    let visitor = format!("fx_link={}", read["token"].as_str().unwrap());
+
+    // the folder of the link is the whole share for the visitor
+    let (_, _, mine) = send(&app, get("/api/me/shares", Some(&visitor))).await;
+    assert_eq!(mine.as_array().unwrap().len(), 1, "{mine}");
+    assert_eq!(mine[0]["right"], "r");
+    let name = mine[0]["name"].as_str().unwrap().to_owned();
+    let (status, _, listing) = send(&app, get(&format!("/api/files/{name}"), Some(&visitor))).await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    assert_eq!(listing["entries"][0]["name"], "b.txt");
+    for out in ["..%2Fa.txt", "..%2F..%2Fphotos%2Fa.txt", "%2Fa.txt"] {
+        let (status, _, _) = body_text(&app, get(&format!("/api/files/{name}/raw?path={out}"), Some(&visitor))).await;
+        assert!(status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND, "{out}: {status}");
+    }
+    // downloads are counted and limited; reading only means nothing is written or removed
+    for _ in 0..2 {
+        let (status, _, bytes) = body_text(&app, get(&format!("/api/files/{name}/raw?path=b.txt"), Some(&visitor))).await;
+        assert_eq!((status, bytes.as_slice()), (StatusCode::OK, b"bee".as_slice()));
+    }
+    let last = body_text(&app, get(&format!("/api/files/{name}/raw?path=b.txt"), Some(&visitor))).await.0;
+    assert!(last == StatusCode::GONE || last == StatusCode::UNAUTHORIZED, "{last}");
+    let (_, _, again) = send(&app, make("read")).await;
+    let visitor = format!("fx_link={}", again["token"].as_str().unwrap());
+    let up = Request::builder().method("PUT").uri(format!("/api/files/{name}/upload?path=x.txt")).header("cookie", &visitor).body(Body::from("x")).unwrap();
+    assert_eq!(body_text(&app, up).await.0, StatusCode::FORBIDDEN);
+    let del = post_json(&format!("/api/files/{name}/delete"), &visitor, serde_json::json!({ "paths": ["b.txt"] }));
+    assert_eq!(send(&app, del).await.0, StatusCode::FORBIDDEN);
+    // the rest of the interface is closed to a visitor
+    for uri in ["/api/me", "/api/me/keys", "/api/settings", "/api/summary", "/api/me/archive-tools"] {
+        let (status, _, _) = send(&app, get(uri, Some(&visitor))).await;
+        assert!(status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN, "{uri}: {status}");
+    }
+
+    // a link that lets files be sent: they go in its folder, and still nothing can be removed
+    let (_, _, both) = send(&app, make("both")).await;
+    let visitor = format!("fx_link={}", both["token"].as_str().unwrap());
+    let up = Request::builder().method("PUT").uri(format!("/api/files/{name}/upload?path=sent.txt")).header("cookie", &visitor).body(Body::from("sent")).unwrap();
+    assert_eq!(body_text(&app, up).await.0, StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(folder.join("2024/sent.txt")).unwrap(), "sent");
+    let del = post_json(&format!("/api/files/{name}/delete"), &visitor, serde_json::json!({ "paths": ["sent.txt"] }));
+    assert_eq!(send(&app, del).await.0, StatusCode::FORBIDDEN);
+    assert!(folder.join("2024/sent.txt").exists());
+    // a link that is turned off stops at once
+    let off = request("PUT", &format!("/api/share-links/{}", both["token"].as_str().unwrap()), Some(&admin), Some(serde_json::json!({ "enabled": false })));
+    send(&app, off).await;
+    assert_ne!(send(&app, get(&format!("/api/files/{name}"), Some(&visitor))).await.0, StatusCode::OK);
+}

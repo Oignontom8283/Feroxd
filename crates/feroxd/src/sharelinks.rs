@@ -13,6 +13,9 @@ const MAX_PER_ACCOUNT: usize = 200;
 /// Distinct addresses counted for one link (the oldest are forgotten after that).
 const MAX_ADDRESSES: usize = 500;
 
+/// What the name of a visitor of a link starts with. No account can have a name with a colon.
+pub const VISITOR: &str = "link:";
+
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// What a link allows.
@@ -56,6 +59,16 @@ impl Mode {
     }
 }
 
+/// How a folder is shown to whoever opens the link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum View {
+    /// A plain page: the files to download, a place to send files.
+    Simple,
+    /// The file explorer of the interface, limited to the folder.
+    Explorer,
+}
+
 /// One link.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Link {
@@ -76,6 +89,7 @@ pub struct Link {
     /// Downloads allowed to one address, 0 for no limit.
     pub per_address: u64,
     pub enabled: bool,
+    pub view: View,
 }
 
 /// How a link stands.
@@ -145,7 +159,13 @@ pub fn validate(link: &Link) -> Result<(), String> {
     if link.owner.is_empty() || link.share.is_empty() {
         return Err("a link needs a share".to_owned());
     }
-    crate::files::split(&link.path).map_err(|e| e.to_string())?;
+    let names = crate::files::split(&link.path).map_err(|e| e.to_string())?;
+    if names.first() == Some(&crate::shares::RECYCLE_DIR) {
+        return Err("a recycle bin cannot be shared".to_owned());
+    }
+    if link.view == View::Explorer && link.mode == Mode::Upload {
+        return Err("the explorer needs a link that shows the folder".to_owned());
+    }
     Ok(())
 }
 
@@ -206,11 +226,28 @@ impl Store {
                     max_downloads: f.next()?.parse().ok()?,
                     per_address: f.next()?.parse().ok()?,
                     enabled: f.next()? == "1",
+                    view: if f.next() == Some("explorer") { View::Explorer } else { View::Simple },
                 })
             })
             .collect();
         links.sort_by_key(|l| l.created);
         links
+    }
+
+    /// The name a visitor of a link goes by in the interface (`link:` and the start of the token: the journal shows it,
+    /// and it is not enough to open the link).
+    #[must_use]
+    pub fn visitor_of(link: &Link) -> String {
+        format!("{VISITOR}{}", &link.token[..12])
+    }
+
+    /// The link a visitor name stands for, if there is exactly one.
+    #[must_use]
+    pub fn of_visitor(&self, name: &str) -> Option<Link> {
+        let start = name.strip_prefix(VISITOR).filter(|s| s.len() == 12)?;
+        let mut found = self.list().into_iter().filter(|l| l.token.starts_with(start));
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
     }
 
     /// One link by its token.
@@ -227,8 +264,8 @@ impl Store {
             .iter()
             .map(|l| {
                 format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                    l.token, l.owner, l.share, l.path, l.label, l.mode.word(), l.created, l.expires, l.max_downloads, l.per_address, u8::from(l.enabled)
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    l.token, l.owner, l.share, l.path, l.label, l.mode.word(), l.created, l.expires, l.max_downloads, l.per_address, u8::from(l.enabled), if l.view == View::Explorer { "explorer" } else { "simple" }
                 )
             })
             .collect();
@@ -408,6 +445,7 @@ mod tests {
             max_downloads: 0,
             per_address: 0,
             enabled: true,
+            view: View::Simple,
         }
     }
 
