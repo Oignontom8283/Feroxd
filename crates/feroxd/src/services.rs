@@ -115,6 +115,16 @@ pub const SERVICES: &[Service] = &[
         removable: false,
     },
     Service {
+        id: "iscsi",
+        tool: false,
+        label: "iSCSI (LIO, targetcli)",
+        programs: &["targetcli"],
+        // the unit that holds the targets comes with the library
+        packages: &["targetcli-fb", "python3-rtslib-fb"],
+        units: &["rtslib-fb-targetctl"],
+        removable: true,
+    },
+    Service {
         id: "archives",
         tool: true,
         label: "Archives (libarchive: zip, tar, 7z, rar)",
