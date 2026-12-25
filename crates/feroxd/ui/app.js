@@ -20,6 +20,7 @@ import * as account from "./pages/account.js";
 import * as terminal from "./pages/terminal.js";
 import * as backups from "./pages/backups.js";
 import * as schedule from "./pages/schedule.js";
+import * as devices from "./pages/devices.js";
 import * as links from "./pages/links.js";
 import * as files from "./pages/files.js";
 import { transfersButton } from "./explorer/transfers.js";
@@ -37,6 +38,7 @@ const ROUTES = {
   "/disks": { label: "nav.disks", icon: "disk", need: ["disks.view"], load: disks.load, render: disks.render, refresh: 5000 },
   "/shares": { label: "nav.shares", icon: "folder", need: ["shares.view"], load: shares.load, render: shares.render, refresh: 0 },
   "/users": { label: "nav.users", icon: "users", need: ["users.view"], load: users.load, render: users.render, refresh: 0 },
+  "/devices": { label: "nav.devices", icon: "router", need: ["devices.view"], load: devices.load, render: devices.render, refresh: 10000 },
   "/links": { label: "nav.links", icon: "network", need: ["links.use"], load: links.load, render: links.render, refresh: 0 },
   "/backups": { label: "nav.backups", icon: "disk", need: ["backups.view"], load: backups.load, render: backups.render, refresh: 0 },
   "/schedule": { label: "nav.schedule", icon: "clock", need: ["schedule.view"], load: schedule.load, render: schedule.render, refresh: 0 },

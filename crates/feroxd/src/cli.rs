@@ -172,6 +172,11 @@ pub enum Command {
         #[arg(long)]
         beside: bool,
     },
+    /// The devices of the local network: who is there, and what can be done with it
+    Devices {
+        #[command(subcommand)]
+        action: DevicesAction,
+    },
     /// The automatic updates of the packages
     Update {
         #[command(subcommand)]
@@ -591,6 +596,77 @@ pub enum ScheduleAction {
 pub enum NotifyAction {
     /// Send a test message everywhere the configuration says
     Test,
+}
+
+/// What to do with the devices of the network. DEVICE is a hardware address, an IP address, or a name.
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum DevicesAction {
+    /// The devices, the ones that are there first
+    List {
+        /// Only the ones nobody has accepted
+        #[arg(long)]
+        unknown: bool,
+        /// Only the ones that are there now
+        #[arg(long)]
+        online: bool,
+        /// As a table for a spreadsheet
+        #[arg(long, conflicts_with = "json")]
+        csv: bool,
+    },
+    /// Everything known of a device
+    Show { device: String },
+    /// Add a device the scans cannot see
+    Add {
+        name: String,
+        #[arg(long, default_value = "")]
+        ip: String,
+        /// Its hardware address, 00:1b:21:aa:bb:cc
+        #[arg(long, default_value = "")]
+        mac: String,
+    },
+    /// Change what is written about a device
+    Set {
+        device: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+        /// Its tags, separated by commas (they replace the ones it has)
+        #[arg(long, value_delimiter = ',')]
+        tags: Option<Vec<String>>,
+        /// Accept it, or not
+        #[arg(long, value_name = "true|false")]
+        known: Option<bool>,
+        /// Leave it out of the page
+        #[arg(long, value_name = "true|false")]
+        ignored: Option<bool>,
+    },
+    /// Remove a device from the list (it comes back if it is seen again)
+    Forget { device: String },
+    /// Accept every device of the list
+    Accept,
+    /// Look at the network now
+    Scan,
+    /// Wake a sleeping device (Wake-on-LAN)
+    Wake { device: String },
+    /// Does it answer, and how fast
+    Ping {
+        device: String,
+        #[arg(long, default_value_t = 4)]
+        count: u32,
+    },
+    /// Which ports are open
+    Ports {
+        device: String,
+        /// 22,80,8000-8010
+        #[arg(long, default_value = "1-1024")]
+        ports: String,
+        /// Look at more than 1024 ports
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// The way to a device
+    Trace { device: String },
 }
 
 /// What to do with the automatic updates.
@@ -1197,6 +1273,7 @@ pub fn main() -> ExitCode {
         Command::RestoreVersion { share, path, snapshot, beside } => {
             version_restore(&cli, share, path, snapshot, *beside)
         }
+        Command::Devices { action } => devices_command(&cli, action),
         Command::Update { action } => match action {
             UpdateAction::Status => update_status(&cli),
             UpdateAction::Run => update_run(&cli),
@@ -3362,6 +3439,220 @@ fn version_restore(cli: &Cli, share: &str, path: &str, snapshot: &str, beside: b
             ExitCode::SUCCESS
         }
         Err(e) => report_error(cli, &e),
+    }
+}
+
+fn devices_command(cli: &Cli, action: &DevicesAction) -> ExitCode {
+    let config = match load_config(&cli.config) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    match devices_do(cli, &config, action) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => report_error(cli, &e),
+    }
+}
+
+/// One line per device: there or not, address, hardware address, name, and what it is.
+fn device_line(d: &serde_json::Value) -> String {
+    let text = |k: &str| d.get(k).and_then(|v| v.as_str()).unwrap_or_default();
+    let is = |k: &str| d.get(k).and_then(serde_json::Value::as_bool) == Some(true);
+    let ip = d.pointer("/ips/0").and_then(|v| v.as_str()).unwrap_or("-");
+    let latency = d
+        .get("latency_ms")
+        .and_then(serde_json::Value::as_f64)
+        .map(|l| format!("{l:.1} ms"))
+        .unwrap_or_default();
+    let mac = if text("mac").is_empty() { "-" } else { text("mac") };
+    format!(
+        "{:<8} {ip:<16} {mac:<18} {:<28} {latency:>9}  {}{}",
+        if is("online") { "online" } else { "offline" },
+        text("title"),
+        text("vendor"),
+        if is("known") { "" } else { "  [unknown]" }
+    )
+}
+
+fn devices_do(cli: &Cli, config: &Config, action: &DevicesAction) -> Result<(), String> {
+    use crate::devices::{Action, Change, New, Registry, tools};
+    let state_dir = &config.state_dir;
+    // the service holds the list while it runs: it is asked; else the file is read and written here
+    let registry = (!crate::control::is_running(state_dir)).then(Registry::default);
+    let act = |action: &Action| match &registry {
+        Some(r) => r.act(state_dir, action),
+        None => crate::control::ask(state_dir, &serde_json::json!({ "op": "devices", "action": action })),
+    };
+    let runner = RealRunner::new();
+    let wait = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(4)
+            .build()
+            .map_err(|e| e.to_string())
+    };
+    let show = |device: &str| act(&Action::Show { device: device.to_owned() });
+    let address = |device: &str| -> Result<(String, std::net::IpAddr), String> {
+        let shown = show(device)?;
+        let id = shown.pointer("/device/id").and_then(|v| v.as_str()).unwrap_or(device);
+        let ip = shown
+            .pointer("/device/ips/0")
+            .and_then(|v| v.as_str())
+            .and_then(|t| t.parse().ok())
+            .ok_or("no address is known for this device")?;
+        Ok((id.to_owned(), ip))
+    };
+    let journal = |text: &str| serve::open_journal(config).info("devices", &format!("{text} (command line)"));
+    let say = |text: &str, value: serde_json::Value| {
+        print_applied(cli, text, None, value);
+        Ok(())
+    };
+    match action {
+        DevicesAction::List { unknown, online, csv } => {
+            let mut all = act(&Action::List)?;
+            let is = |d: &serde_json::Value, k: &str| d.get(k).and_then(serde_json::Value::as_bool) == Some(true);
+            if let Some(list) = all.get_mut("devices").and_then(|d| d.as_array_mut()) {
+                list.retain(|d| (!*unknown || !is(d, "known")) && (!*online || is(d, "online")));
+                list.sort_by_key(|d| (!is(d, "online"), d.pointer("/ips/0").and_then(|v| v.as_str()).and_then(|t| t.parse::<std::net::IpAddr>().ok())));
+            }
+            let list = all.get("devices").and_then(|d| d.as_array()).cloned().unwrap_or_default();
+            if *csv {
+                print!("{}", crate::devices::csv_of(&list));
+            } else if cli.json {
+                print_json(&all);
+            } else if list.is_empty() {
+                println!("no device (feroxd devices scan looks at the network)");
+            } else {
+                list.iter().for_each(|d| println!("{}", device_line(d)));
+            }
+            Ok(())
+        }
+        DevicesAction::Show { device } => {
+            let shown = show(device)?;
+            if cli.json {
+                print_json(&shown);
+                return Ok(());
+            }
+            let d = shown.get("device").cloned().unwrap_or_default();
+            println!("{}", device_line(&d));
+            for key in ["hostname", "label", "model", "kind", "ips", "ports", "services", "tags", "day", "week", "notes"] {
+                let value = match d.get(key) {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Array(l)) => l.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).collect::<Vec<_>>().join(", "),
+                    Some(serde_json::Value::Number(n)) => format!("{:.1} %", n.as_f64().unwrap_or(0.0) * 100.0),
+                    _ => String::new(),
+                };
+                if !value.is_empty() {
+                    println!("  {key:<10} {value}");
+                }
+            }
+            Ok(())
+        }
+        DevicesAction::Add { name, ip, mac } => {
+            let new = New { name: name.clone(), ip: ip.clone(), mac: mac.clone(), ..New::default() };
+            let view = act(&Action::Add { new })?;
+            journal(&format!("{name} was added"));
+            say(&format!("{name} added"), serde_json::json!({ "device": view }))
+        }
+        DevicesAction::Set { device, name, notes, tags, known, ignored } => {
+            let change = Change { name: name.clone(), notes: notes.clone(), tags: tags.clone(), known: *known, ignored: *ignored };
+            if change == Change::default() {
+                return Err("say what to change: --name, --notes, --tags, --known or --ignored".to_owned());
+            }
+            let view = act(&Action::Set { device: device.clone(), change })?;
+            say(&device_line(&view), serde_json::json!({ "device": view }))
+        }
+        DevicesAction::Forget { device } => {
+            act(&Action::Forget { device: device.clone() })?;
+            journal(&format!("{device} was removed from the list"));
+            say(&format!("{device} removed from the list"), serde_json::json!({}))
+        }
+        DevicesAction::Accept => {
+            let done = act(&Action::Accept)?;
+            journal("every device was accepted");
+            say("every device of the list is accepted", done)
+        }
+        DevicesAction::Scan => {
+            match &registry {
+                Some(r) => {
+                    let new = wait()?.block_on(r.scan_here(state_dir, std::sync::Arc::new(runner), config.device_ports()))?;
+                    if !cli.json {
+                        new.iter().for_each(|n| println!("new: {n}"));
+                    }
+                }
+                None => {
+                    act(&Action::Scan)?;
+                    let end = std::time::Instant::now() + Duration::from_secs(180);
+                    loop {
+                        std::thread::sleep(Duration::from_secs(1));
+                        let busy = act(&Action::List)?.get("scanning").and_then(serde_json::Value::as_bool) == Some(true);
+                        if !busy {
+                            break;
+                        }
+                        if std::time::Instant::now() > end {
+                            return Err("the scan is still under way".to_owned());
+                        }
+                    }
+                }
+            }
+            devices_do(cli, config, &DevicesAction::List { unknown: false, online: true, csv: false })
+        }
+        DevicesAction::Wake { device } => {
+            let shown = show(device)?;
+            let mac = shown
+                .pointer("/device/mac")
+                .and_then(|v| v.as_str())
+                .and_then(|t| t.parse().ok())
+                .ok_or("the hardware address of this device is not known")?;
+            let ips: Vec<std::net::IpAddr> = shown
+                .pointer("/device/ips")
+                .and_then(|v| v.as_array())
+                .map(|l| l.iter().filter_map(|v| v.as_str()?.parse().ok()).collect())
+                .unwrap_or_default();
+            let networks = tools::wake(&runner, mac, &ips)?;
+            journal(&format!("{device} was woken"));
+            say(&format!("the packet that wakes {device} was sent"), serde_json::json!({ "networks": networks }))
+        }
+        DevicesAction::Ping { device, count } => {
+            let (_, ip) = address(device)?;
+            let p = match tools::ping(&runner, ip, *count) {
+                Ok(p) => p,
+                Err(_) => wait()?.block_on(tools::ping_tcp(ip, *count, &[])),
+            };
+            if cli.json {
+                print_json(&p);
+            } else {
+                p.times.iter().for_each(|t| println!("{ip}: {t} ms"));
+                println!("{} sent, {} received", p.sent, p.received);
+            }
+            if p.received == 0 { Err(format!("{device} does not answer")) } else { Ok(()) }
+        }
+        DevicesAction::Ports { device, ports, confirm } => {
+            let list = tools::parse_ports(ports, tools::MAX_PORTS)?;
+            if list.len() > tools::WIDE && !*confirm {
+                return Err(format!("{} ports: add --confirm to look at them all", list.len()));
+            }
+            let (id, ip) = address(device)?;
+            let open = wait()?.block_on(tools::open_ports(ip, &list))?;
+            journal(&format!("{} ports of {device} were looked at", list.len()));
+            act(&Action::Ports { device: id, looked: ports.clone(), open: open.iter().copied().take(256).collect() })?;
+            let text = open.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ");
+            say(
+                &if open.is_empty() { "no port is open".to_owned() } else { format!("open: {text}") },
+                serde_json::json!({ "looked": list.len(), "open": open }),
+            )
+        }
+        DevicesAction::Trace { device } => {
+            let (_, ip) = address(device)?;
+            let hops = tools::trace(&runner, ip)?;
+            if cli.json {
+                print_json(&hops);
+            } else {
+                for h in &hops {
+                    println!("{:>2}  {:<40} {}", h.step, h.address.as_deref().unwrap_or("*"), h.time);
+                }
+            }
+            Ok(())
+        }
     }
 }
 

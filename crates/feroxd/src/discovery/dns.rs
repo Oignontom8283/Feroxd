@@ -134,6 +134,74 @@ pub fn parse(buf: &[u8]) -> Option<Message> {
     })
 }
 
+/// The records of a response (answers, authority and additional together). What cannot be read ends the list; the
+/// kinds that are not used here are left out.
+#[must_use]
+pub fn records(buf: &[u8]) -> Vec<Record> {
+    let mut out = Vec::new();
+    let _ = read_records(buf, &mut out);
+    out
+}
+
+fn read_records(buf: &[u8], out: &mut Vec<Record>) -> Option<()> {
+    let count = |at| u16_at(buf, at).map(usize::from);
+    let mut at = 12;
+    for _ in 0..count(4)?.min(64) {
+        at = read_name(buf, at)?.1 + 4;
+    }
+    for _ in 0..(count(6)? + count(8)? + count(10)?).min(256) {
+        let (name, next) = read_name(buf, at)?;
+        let (rtype, class) = (u16_at(buf, next)?, u16_at(buf, next + 2)?);
+        let ttl = u32::from_be_bytes(buf.get(next + 4..next + 8)?.try_into().ok()?);
+        let start = next + 10;
+        let end = start + usize::from(u16_at(buf, next + 8)?);
+        let raw = buf.get(start..end)?;
+        at = end;
+        let data = match rtype {
+            A => <[u8; 4]>::try_from(raw).ok().map(|ip| Data::A(ip.into())),
+            PTR => read_name(buf, start).map(|(to, _)| Data::Ptr(to)),
+            SRV => u16_at(buf, start + 4).and_then(|port| {
+                read_name(buf, start + 6).map(|(target, _)| Data::Srv { port, target })
+            }),
+            TXT => {
+                let (mut items, mut rest) = (Vec::new(), raw);
+                while let Some((len, tail)) = rest.split_first() {
+                    let len = usize::from(*len).min(tail.len());
+                    items.push(String::from_utf8_lossy(&tail[..len]).into_owned());
+                    rest = &tail[len..];
+                }
+                Some(Data::Txt(items))
+            }
+            _ => None,
+        };
+        if let Some(data) = data {
+            out.push(Record {
+                name,
+                data,
+                ttl,
+                unique: class & TOP_BIT != 0,
+            });
+        }
+    }
+    Some(())
+}
+
+/// A query for the records of `qtype` of each name. `recurse`: asked of an ordinary DNS server, not of the network.
+#[must_use]
+pub fn query(id: u16, names: &[String], qtype: u16, recurse: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&(if recurse { 0x0100u16 } else { 0 }).to_be_bytes());
+    out.extend_from_slice(&(names.len().min(64) as u16).to_be_bytes());
+    out.extend_from_slice(&[0; 6]);
+    for name in names.iter().take(64) {
+        write_name(&mut out, name);
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&IN.to_be_bytes());
+    }
+    out
+}
+
 fn write_name(out: &mut Vec<u8>, name: &str) {
     for label in name.split('.').filter(|l| !l.is_empty()) {
         let bytes = &label.as_bytes()[..label.len().min(63)];
@@ -222,6 +290,24 @@ mod tests {
         out.extend_from_slice(&qtype.to_be_bytes());
         out.extend_from_slice(&(if qu { 0x8001u16 } else { 1 }).to_be_bytes());
         out
+    }
+
+    #[test]
+    fn the_records_of_a_response_are_read_back() {
+        let list = vec![
+            Record { name: "nas.local".into(), data: Data::A(Ipv4Addr::new(192, 168, 1, 2)), ttl: 120, unique: true },
+            Record { name: "_smb._tcp.local".into(), data: Data::Ptr("nas._smb._tcp.local".into()), ttl: 120, unique: false },
+            Record { name: "nas._smb._tcp.local".into(), data: Data::Txt(vec!["model=X".into()]), ttl: 120, unique: true },
+            Record { name: "nas._smb._tcp.local".into(), data: Data::Srv { port: 445, target: "nas.local".into() }, ttl: 120, unique: true },
+        ];
+        let bytes = response(0, &[], &list, &[], false);
+        assert_eq!(records(&bytes), list);
+        // cut anywhere, it is never more than the records that are whole
+        for n in 0..bytes.len() {
+            assert!(records(&bytes[..n]).len() < list.len());
+        }
+        let asked = parse(&super::query(7, &["_http._tcp.local".into()], PTR, false)).unwrap();
+        assert_eq!((asked.id, asked.questions.len()), (7, 1));
     }
 
     #[test]

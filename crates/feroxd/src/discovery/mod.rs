@@ -361,7 +361,7 @@ fn multicast_socket(
 }
 
 /// Sends to the multicast `group` through the network of `iface`.
-async fn send_multicast(
+pub(crate) async fn send_multicast(
     socket: &tokio::net::UdpSocket,
     iface: Iface,
     group: Ipv4Addr,

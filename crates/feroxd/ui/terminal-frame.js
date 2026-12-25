@@ -6,6 +6,8 @@ import { h } from "./dom.js";
 import { t, initLanguage } from "./i18n.js";
 
 const KEPT = "feroxd.terminal";
+// a session opened by the window that holds this frame (an SSH connection): that window ends it too
+const GIVEN = (new URLSearchParams(location.search).get("session") || "").match(/^[0-9a-f]{32}$/)?.[0] || null;
 const XTERM = "/vendor/xterm.mjs.gz";
 const FIT = "/vendor/addon-fit.mjs";
 
@@ -61,6 +63,11 @@ function type(text) {
 }
 
 function forget() {
+  if (GIVEN) {
+    id = null;
+    window.frameElement?.dispatchEvent(new Event("feroxd:ended"));
+    return;
+  }
   try {
     sessionStorage.removeItem(KEPT);
   } catch {
@@ -124,7 +131,8 @@ async function start() {
   const mine = ++generation;
   from = 0;
   let kept = null;
-  try {
+  if (GIVEN) id = GIVEN;
+  else try {
     kept = sessionStorage.getItem(KEPT);
   } catch {
     // not kept
@@ -160,6 +168,7 @@ async function stop() {
   say(t("terminal.ended"));
 }
 
+if (GIVEN) bar.remove();
 bar.append(
   h("button", { type: "button", class: "btn", onclick: async () => { await stop(); term?.reset(); await start(); } }, t("terminal.new")),
   h("button", { type: "button", class: "btn", onclick: () => stop() }, t("terminal.close")),

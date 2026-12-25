@@ -214,6 +214,14 @@ pub struct Config {
     pub ftp_passive_ports: String,
     /// Let FTP clients in without encryption too (passwords and files go in clear).
     pub ftp_plain: bool,
+    /// Look at the local network by itself to list its devices.
+    pub devices_scan: bool,
+    /// Minutes between two looks.
+    pub devices_scan_minutes: u32,
+    /// The ports tried on each device: `22,80,8000-8010`.
+    pub devices_ports: String,
+    /// Tell (journal, notification) about a device never seen before.
+    pub devices_alert_new: bool,
 }
 
 impl Default for Config {
@@ -261,6 +269,10 @@ impl Default for Config {
             ftp_bind: "0.0.0.0:21".to_owned(),
             ftp_passive_ports: "30000-30099".to_owned(),
             ftp_plain: false,
+            devices_scan: true,
+            devices_scan_minutes: 5,
+            devices_ports: crate::devices::DEFAULT_PORTS.to_owned(),
+            devices_alert_new: true,
         }
     }
 }
@@ -472,6 +484,11 @@ impl Config {
         {
             return Err(invalid("updates.command must start with a program name"));
         }
+        if !(1..=1440).contains(&self.devices_scan_minutes) {
+            return Err(invalid("devices_scan_minutes must be from 1 to 1440"));
+        }
+        crate::devices::tools::parse_ports(&self.devices_ports, 64)
+            .map_err(|e| invalid(&format!("devices_ports: {e}")))?;
         crate::notify::check(&self.notify_url, &self.notify_format).map_err(|e| invalid(&e))?;
         crate::notify::check_events(&self.notify_events).map_err(|e| invalid(&e))?;
         crate::notify::check_mail(&self.notify().mail).map_err(|e| invalid(&e))?;
@@ -537,6 +554,12 @@ impl Config {
                 password: self.notify_mail_password.as_ref().map(|p| p.expose().to_owned()).unwrap_or_default(),
             },
         }
+    }
+
+    /// The ports tried on each device of the network.
+    #[must_use]
+    pub fn device_ports(&self) -> Vec<u16> {
+        crate::devices::tools::parse_ports(&self.devices_ports, 64).unwrap_or_default()
     }
 
     /// How long a password must be.
@@ -643,6 +666,11 @@ pub struct Settings {
     pub ftp_passive_ports: String,
     /// FTP without encryption is let in.
     pub ftp_plain: bool,
+    /// The local network is looked at.
+    pub devices_scan: bool,
+    pub devices_scan_minutes: u32,
+    pub devices_ports: String,
+    pub devices_alert_new: bool,
     /// Certificate for HTTPS, if one is set.
     pub cert: Option<String>,
     /// Key of the certificate.
@@ -694,6 +722,10 @@ impl Config {
             ftp_bind: self.ftp_bind.clone(),
             ftp_passive_ports: self.ftp_passive_ports.clone(),
             ftp_plain: self.ftp_plain,
+            devices_scan: self.devices_scan,
+            devices_scan_minutes: self.devices_scan_minutes,
+            devices_ports: self.devices_ports.clone(),
+            devices_alert_new: self.devices_alert_new,
             cert: self.cert.as_ref().map(|p| p.display().to_string()),
             cert_key: self.cert_key.as_ref().map(|p| p.display().to_string()),
             certificate: self.certificate.clone(),
@@ -806,8 +838,15 @@ password = \"{password}\"
 # notify_mail_to = [\"me@example.org\"]
 # notify_mail_username = \"nas@example.org\"
 # notify_mail_password = \"...\"
-# Which events are sent: backup-failed, backup-ok, smart-warning, task-failed, update-failed, login-new-address.
-# notify_events = [\"backup-failed\", \"smart-warning\", \"task-failed\", \"update-failed\"]
+# Which events are sent: backup-failed, backup-ok, smart-warning, task-failed, update-failed, login-new-address, new-device.
+# notify_events = [\"backup-failed\", \"smart-warning\", \"task-failed\", \"update-failed\", \"new-device\"]
+
+# The Devices page: the local network is looked at every few minutes, a few ports are tried on each device, and a
+# device never seen before is told (journal, notifications).
+# devices_scan = true
+# devices_scan_minutes = 5
+# devices_ports = \"22,53,80,139,443,445,554,631,1883,3389,5900,8006,8080,8123,8443,32400\"
+# devices_alert_new = true
 "
     )
 }
@@ -879,6 +918,10 @@ pub const EDITABLE: &[(&str, bool)] = &[
     ("ftp_bind", true),
     ("ftp_passive_ports", true),
     ("ftp_plain", true),
+    ("devices_scan", true),
+    ("devices_scan_minutes", true),
+    ("devices_ports", true),
+    ("devices_alert_new", true),
     // the certificate is replaced at once while HTTPS runs; starting or stopping HTTPS needs a restart
     ("certificate", true),
     ("https_bind", false),

@@ -32,6 +32,8 @@ struct Output {
 /// One open terminal.
 pub struct Term {
     owner: String,
+    /// It runs `ssh`, not a shell of this machine.
+    ssh: bool,
     pid: u32,
     master: Mutex<std::fs::File>,
     out: Mutex<Output>,
@@ -62,6 +64,15 @@ pub struct Account {
     pub name: String,
     pub home: String,
     pub shell: String,
+}
+
+/// What runs in a terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Program {
+    /// The login shell of the account.
+    Shell,
+    /// `ssh` with these arguments (see `devices::ssh`, which checks them).
+    Ssh(Vec<String>),
 }
 
 /// The account `user` in a `passwd` file.
@@ -103,11 +114,11 @@ fn size(cols: u16, rows: u16) -> rustix::termios::Winsize {
     }
 }
 
-/// Opens a terminal for `owner`, whose shell runs as `account`. Gives its identifier.
+/// Opens a terminal for `owner`, whose program runs as `account`. Gives its identifier.
 ///
 /// # Errors
 /// If the person or the machine has too many terminals, or the shell cannot be started.
-pub fn open(owner: &str, account: &Account, cols: u16, rows: u16) -> Result<String, OpenError> {
+pub fn open(owner: &str, account: &Account, program: &Program, cols: u16, rows: u16) -> Result<String, OpenError> {
     sweep();
     let (mine, all) = terms(|t| (t.values().filter(|x| x.owner == owner).count(), t.len()));
     if mine >= MAX_PER_USER {
@@ -120,7 +131,7 @@ pub fn open(owner: &str, account: &Account, cols: u16, rows: u16) -> Result<Stri
             "too many terminals are open on this machine".to_owned(),
         ));
     }
-    open_shell(owner, account, cols, rows).map_err(OpenError::Failed)
+    start(owner, account, program, cols, rows).map_err(OpenError::Failed)
 }
 
 /// Why a terminal was not opened.
@@ -131,7 +142,7 @@ pub enum OpenError {
     Failed(String),
 }
 
-fn open_shell(owner: &str, account: &Account, cols: u16, rows: u16) -> Result<String, String> {
+fn start(owner: &str, account: &Account, program: &Program, cols: u16, rows: u16) -> Result<String, String> {
     let (master, slave) = crate::archives::terminal(account.uid).map_err(|e| e.to_string())?;
     rustix::termios::tcsetwinsize(&master, size(cols, rows)).map_err(|e| e.to_string())?;
     let shell = shell_for(account);
@@ -144,8 +155,11 @@ fn open_shell(owner: &str, account: &Account, cols: u16, rows: u16) -> Result<St
             .arg("--init-groups")
             .arg("--");
     }
-    // a login shell, so that the profile of the account is read
-    c.arg(&shell).arg("-l");
+    match program {
+        // a login shell, so that the profile of the account is read
+        Program::Shell => c.arg(&shell).arg("-l"),
+        Program::Ssh(args) => c.arg("ssh").args(args),
+    };
     // a folder the account cannot enter would make the start fail
     let home = if std::fs::read_dir(&account.home).is_ok() {
         account.home.clone()
@@ -172,6 +186,7 @@ fn open_shell(owner: &str, account: &Account, cols: u16, rows: u16) -> Result<St
     let id: String = raw.iter().map(|b| format!("{b:02x}")).collect();
     let term = Arc::new(Term {
         owner: owner.to_owned(),
+        ssh: matches!(program, Program::Ssh(_)),
         pid: child.id(),
         master: Mutex::new(master.try_clone().map_err(|e| e.to_string())?),
         out: Mutex::new(Output {
@@ -324,10 +339,19 @@ pub fn close(id: &str, owner: &str) -> bool {
 
 /// Closes every terminal of an account (it was removed, or lost its permission).
 pub fn close_all_of(owner: &str) {
+    close_those(|x| x.owner == owner);
+}
+
+/// Closes the SSH connections of an account (it lost that permission).
+pub fn close_ssh_of(owner: &str) {
+    close_those(|x| x.ssh && x.owner == owner);
+}
+
+fn close_those(which: impl Fn(&Term) -> bool) {
     let gone: Vec<Arc<Term>> = terms(|t| {
         let ids: Vec<String> = t
             .iter()
-            .filter(|(_, x)| x.owner == owner)
+            .filter(|(_, x)| which(x))
             .map(|(i, _)| i.clone())
             .collect();
         ids.iter().filter_map(|i| t.remove(i)).collect()
@@ -336,23 +360,12 @@ pub fn close_all_of(owner: &str) {
 }
 
 /// Closes the terminals nobody asks about, and forgets the ones that ended.
-fn sweep() {
+pub fn sweep() {
     let now = Instant::now();
-    let gone: Vec<Arc<Term>> = terms(|t| {
-        let ids: Vec<String> = t
-            .iter()
-            .filter(|(_, x)| {
-                now.duration_since(
-                    *x.seen
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                ) > IDLE
-            })
-            .map(|(i, _)| i.clone())
-            .collect();
-        ids.iter().filter_map(|i| t.remove(i)).collect()
+    close_those(|x| {
+        let seen = *x.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        now.duration_since(seen) > IDLE
     });
-    gone.iter().for_each(|t| stop(t));
 }
 
 #[cfg(test)]
@@ -392,7 +405,7 @@ mod tests {
             home: "/".to_owned(),
             shell: "/bin/sh".to_owned(),
         };
-        let id = match open("tester", &me, 80, 24) {
+        let id = match open("tester", &me, &Program::Shell, 80, 24) {
             Ok(id) => id,
             // a sandbox with no setsid or no pseudo-terminals
             Err(_) => return,

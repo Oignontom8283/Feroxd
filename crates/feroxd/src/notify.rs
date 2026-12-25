@@ -21,17 +21,20 @@ pub enum Event {
     UpdateFailed,
     /// An account logged in to the interface from an address it never used.
     LoginNewAddress,
+    /// A device never seen before is on the local network.
+    NewDevice,
 }
 
 impl Event {
     /// All of them, in the order they are shown.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::BackupFailed,
         Self::BackupOk,
         Self::SmartWarning,
         Self::TaskFailed,
         Self::UpdateFailed,
         Self::LoginNewAddress,
+        Self::NewDevice,
     ];
 
     /// The word of the configuration file.
@@ -44,6 +47,7 @@ impl Event {
             Self::TaskFailed => "task-failed",
             Self::UpdateFailed => "update-failed",
             Self::LoginNewAddress => "login-new-address",
+            Self::NewDevice => "new-device",
         }
     }
 }
@@ -51,7 +55,7 @@ impl Event {
 /// What is told when the configuration does not say: what goes wrong.
 #[must_use]
 pub fn default_events() -> Vec<String> {
-    [Event::BackupFailed, Event::SmartWarning, Event::TaskFailed, Event::UpdateFailed]
+    [Event::BackupFailed, Event::SmartWarning, Event::TaskFailed, Event::UpdateFailed, Event::NewDevice]
         .iter()
         .map(|e| e.word().to_owned())
         .collect()

@@ -110,6 +110,9 @@ const ASSETS: &[Asset] = &[
     asset!("/pages/storage-actions.js", JS, "pages/storage-actions.js"),
     asset!("/pages/backups.js", JS, "pages/backups.js"),
     asset!("/pages/schedule.js", JS, "pages/schedule.js"),
+    asset!("/pages/devices.js", JS, "pages/devices.js"),
+    asset!("/pages/device-tools.js", JS, "pages/device-tools.js"),
+    asset!("/ssh-window.js", JS, "ssh-window.js"),
     asset!("/pages/smart-dialog.js", JS, "pages/smart-dialog.js"),
     asset!("/pages/storage-wizards.js", JS, "pages/storage-wizards.js"),
     asset!(

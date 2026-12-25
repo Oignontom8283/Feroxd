@@ -326,6 +326,8 @@ pub fn run(config_path: &Path) -> ExitCode {
         ));
         // FTP, while a share uses it: with or without the web interface
         tokio::spawn(crate::ftp::run(state.clone(), config_path.to_owned()));
+        // the devices of the local network
+        tokio::spawn(crate::devices::run(state.clone(), config_path.to_owned()));
         if !web {
             journal.info(
                 "web",

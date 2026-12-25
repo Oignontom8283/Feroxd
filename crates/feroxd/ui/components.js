@@ -63,6 +63,22 @@ export function toast(message, kind = "ok") {
   setTimeout(() => el.remove(), kind === "error" ? 9000 : 4000);
 }
 
+/** Puts text on the clipboard; over plain HTTP (no secure context) through a hidden field, as browsers allow. */
+export async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const area = h("textarea", { class: "offscreen" });
+    area.value = text;
+    document.body.append(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
+
 /** A framed message: kind is info, warn or error. */
 export function notice(kind, title, ...body) {
   return h(

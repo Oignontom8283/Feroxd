@@ -27,6 +27,7 @@ feroxd [--config FILE] [--json] COMMAND
 | `link list\|create\|remove` | The [links to share](share-links.md). |
 | `backup list\|add\|remove\|run\|snapshots` | The scheduled [backups](backups.md). |
 | `schedule list\|add\|enable\|disable\|remove\|run` | The [scheduled tasks](schedule.md). |
+| `devices list\|show\|add\|set\|forget\|accept\|scan\|wake\|ping\|ports\|trace` | The [devices](devices.md) of the local network. |
 | `notify test` | Sends a test message to the address and the e-mails of the [notifications](configuration.md#notifications). |
 | `versions SHARE PATH`, `restore-version SHARE PATH VERSION [--beside]` | The [previous versions](backups.md#previous-versions) of a file or a folder of a share, and putting one back. |
 | `check-path PATH` | Says whether Feroxd would accept to delete, replace or share `PATH`, and why not when it refuses. Exit code `1` when refused. |
