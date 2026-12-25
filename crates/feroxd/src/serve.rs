@@ -239,6 +239,26 @@ pub fn run(config_path: &Path) -> ExitCode {
                 .await;
             }
         });
+        // every six hours: does a disk report a problem? It is told once, to the notification address
+        let watching = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                let shared = watching.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mut send = |title: &str, text: &str| {
+                        shared.journal.warn("disks", &format!("{title}: {text}"));
+                        let (url, format) = &shared.notify;
+                        if let Err(e) = crate::notify::send(shared.runner.as_ref(), url, format, title, text) {
+                            shared.journal.warn("disks", &e);
+                        }
+                    };
+                    crate::smart::check_and_tell(shared.runner.as_ref(), &shared.state_dir, &crate::smart::disks_present(), &mut send);
+                })
+                .await;
+                tokio::time::sleep(Duration::from_secs(6 * 3600 - 600)).await;
+            }
+        });
         let warming = state.clone();
         tokio::task::spawn_blocking(move || crate::api::warm_up(&warming));
         // every hour: the uploads nobody went on with for a day are given up, the recycle bins are emptied of what is old

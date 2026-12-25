@@ -138,6 +138,9 @@ reallocated, pending or uncorrectable sectors, a temperature of 55 °C or more, 
 **Long test** buttons (or `feroxd smart sda --test short|long`) start a self-test that the disk runs by itself; read the
 result later on the same window. It needs the `smartmontools` package (`smartctl`).
 
+Every six hours Feroxd reads every disk and, when one has warnings it did not report yet, writes it in the journal and
+sends a message to `notify_url` (see [configuration.md](configuration.md)). A problem is told once, and again if it changes.
+
 ## Permissions
 
 `disks.manage` (partition, format and start a SMART self-test), `raid.manage` and `volumes.manage`. Each one includes seeing the disks.

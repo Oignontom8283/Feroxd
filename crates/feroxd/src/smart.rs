@@ -217,10 +217,77 @@ pub fn start_test(runner: &dyn Runner, device: &str, kind: &str) -> Result<(), S
     }
 }
 
+/// The whole disks of the machine that SMART can be read from.
+#[must_use]
+pub fn disks_present() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir("/sys/block")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_disk_name(n))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Reads the health of `disks` and tells (with `send`, called with a title and a text) the ones whose warnings are not
+/// what was told last time. What was told is kept in `state_dir`, so a problem is said once, and again if it changes.
+/// Returns the disks that were told about.
+pub fn check_and_tell(
+    runner: &dyn Runner,
+    state_dir: &std::path::Path,
+    disks: &[String],
+    send: &mut dyn FnMut(&str, &str),
+) -> Vec<String> {
+    let file = state_dir.join("smart-alerts");
+    let mut known: std::collections::BTreeMap<String, String> = std::fs::read_to_string(&file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(d, w)| (d.to_owned(), w.to_owned()))
+        .collect();
+    let mut told = Vec::new();
+    for disk in disks {
+        let Ok(report) = read(runner, disk) else { continue };
+        let now = report.warnings.join(" | ").replace(['\t', '\n'], " ");
+        if known.get(disk).map_or("", String::as_str) == now {
+            continue;
+        }
+        if now.is_empty() {
+            known.remove(disk);
+        } else {
+            send(&format!("Disk {disk} ({}) needs attention", report.model), &now);
+            known.insert(disk.clone(), now);
+            told.push(disk.clone());
+        }
+    }
+    let text: String = known.iter().map(|(d, w)| format!("{d}\t{w}\n")).collect();
+    let _ = crate::fsutil::write_private(&file, &text);
+    told
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_problem_is_told_once_and_again_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let hot = r#"{"model_name":"M","smart_status":{"passed":false}}"#;
+        let fine = r#"{"model_name":"M","smart_status":{"passed":true}}"#;
+        let disks = vec!["sda".to_owned()];
+        let mut sent = Vec::new();
+        let mut tell = |t: &str, _: &str| sent.push(t.to_owned());
+        let bad = feroxd_sys::exec::fake::FakeRunner::new().on("smartctl", 0, hot, "");
+        assert_eq!(check_and_tell(&bad, dir.path(), &disks, &mut tell), ["sda"]);
+        assert!(check_and_tell(&bad, dir.path(), &disks, &mut tell).is_empty());
+        let good = feroxd_sys::exec::fake::FakeRunner::new().on("smartctl", 0, fine, "");
+        assert!(check_and_tell(&good, dir.path(), &disks, &mut tell).is_empty());
+        assert_eq!(check_and_tell(&bad, dir.path(), &disks, &mut tell), ["sda"]);
+        assert_eq!(sent.len(), 2);
+    }
 
     const GOOD: &str = r#"{"model_name":"SAMSUNG HD502HJ","serial_number":"S2","firmware_version":"1AJ","user_capacity":{"bytes":500107862016},
       "smart_status":{"passed":true},"temperature":{"current":28},"power_on_time":{"hours":16896},
