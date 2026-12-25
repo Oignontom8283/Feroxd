@@ -8,14 +8,15 @@ import { panel, properties, notice, pageBar, button, toast, field, openDialog, c
 import { can } from "../perm.js";
 
 export async function load() {
-  const [settings, samba, updates, services, sftp] = await Promise.all([
+  const [settings, samba, updates, services, sftp, rsync] = await Promise.all([
     api.settings(),
     api.samba(),
     can("updates.view") ? api.updates().catch(() => null) : Promise.resolve(null),
     api.services().catch(() => []),
     api.sftp().catch(() => null),
+    api.rsync().catch(() => null),
   ]);
-  return { settings, samba, updates, services, sftp };
+  return { settings, samba, updates, services, sftp, rsync };
 }
 
 /** The settings that can be changed, as the form shows them: [key, kind, label, help]. */
@@ -276,6 +277,37 @@ function sftpPanel(sftp, reload) {
   );
 }
 
+/** rsync: the networks that may connect to the daemon, one a line. */
+function rsyncPanel(rsync, reload) {
+  if (!rsync || !rsync.installed) return null;
+  const networks = h("textarea", { id: "rsync-networks", rows: "4", spellcheck: "false" });
+  networks.value = rsync.networks.join("\n");
+  networks.disabled = !can("shares.manage");
+  const store = (list) => async () => {
+    try {
+      const answer = await api.setRsyncSettings({ networks: list() });
+      if (answer && answer.warning) toast(answer.warning, "error");
+      else toast(t("settings.rsync.saved"));
+      reload();
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  };
+  return panel(
+    "rsync",
+    h("div", { class: "settings-form" }, field("rsync-networks", t("settings.rsync.networks"), networks)),
+    can("shares.manage")
+      ? h(
+          "p",
+          {},
+          button(t("shares.save"), { kind: "primary", onClick: store(() => networks.value.split(/\s+/).filter(Boolean)) }),
+          " ",
+          rsync.default ? null : button(t("settings.rsync.default"), { onClick: store(() => []) }),
+        )
+      : null,
+  );
+}
+
 function updatesPanel(updates, reload) {
   if (!updates) return null;
   const last = updates.last;
@@ -315,7 +347,7 @@ export function render(data, { reload }) {
       "div",
       { class: "cols" },
       h("div", { class: "col" }, configPanel(data.settings, reload)),
-      h("div", { class: "col" }, servicesPanel(data.services, reload), sambaPanel(data.samba, reload), sftpPanel(data.sftp, reload), updatesPanel(data.updates, reload)),
+      h("div", { class: "col" }, servicesPanel(data.services, reload), sambaPanel(data.samba, reload), sftpPanel(data.sftp, reload), rsyncPanel(data.rsync, reload), updatesPanel(data.updates, reload)),
     ),
   );
   return root;

@@ -1,9 +1,10 @@
-// The WebDAV keys of my account: a long secret per program (a drive of Windows, a phone), taken back one by one.
+// The keys of my account: for WebDAV, a long secret per program (a drive of Windows, a phone), taken back one by one;
+// for rsync, a single one.
 
 import { h } from "./dom.js";
 import { t } from "./i18n.js";
 import { api } from "./api.js";
-import { button, openDialog, panel, toast, field } from "./components.js";
+import { button, openDialog, panel, properties, toast, field } from "./components.js";
 
 function shownOnce(key) {
   const secret = h("code", { class: "app-key-secret" }, key.secret);
@@ -72,4 +73,29 @@ export function appKeysPanel() {
   });
   fill();
   return panel(t("appkeys.title"), list, h("div", { class: "inline-form" }, field("app-key-label", t("appkeys.label"), label), h("div", { class: "form-actions" }, make)));
+}
+
+/** The rsync key of the account; `state` is null when it cannot be known. Nothing is shown to who has no use for it. */
+export function rsyncKeyPanel(state, reload) {
+  if (!state || !(state.available || state.created)) return null;
+  const act = (run) => async () => {
+    try {
+      await run();
+    } catch (e) {
+      toast(e.message, "error");
+    }
+    reload();
+  };
+  const make = button(t(state.created ? "rsynckey.replace" : "appkeys.make"), {
+    kind: state.created ? "" : "primary",
+    onClick: act(async () => {
+      const made = await api.rsyncKeyMake();
+      shownOnce({ label: t("rsynckey.title"), secret: made.secret });
+    }),
+  });
+  return panel(
+    t("rsynckey.title"),
+    state.created ? properties([[t("rsynckey.created"), new Date(state.created * 1000).toLocaleDateString()]]) : null,
+    h("p", {}, state.available ? make : null, " ", state.created ? button(t("appkeys.revoke"), { onClick: act(() => api.rsyncKeyRevoke()) }) : null),
+  );
 }

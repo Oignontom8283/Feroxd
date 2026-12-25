@@ -28,6 +28,7 @@ const SERVICES = [
   { id: "webdav", label: "WebDAV", icon: "network", byDefault: false },
   { id: "nfs", label: "NFS", icon: "network", byDefault: false },
   { id: "dlna", label: "DLNA", icon: "network", byDefault: false },
+  { id: "rsync", label: "rsync", icon: "network", byDefault: false },
 ];
 
 export async function load() {
@@ -35,6 +36,7 @@ export async function load() {
   const [samba, summary, accounts, sftp, services] = await Promise.all([api.samba(), api.summary().catch(() => null), api.accounts().catch(() => null), api.sftp().catch(() => null), api.services().catch(() => null)]);
   samba.status.sftp_installed = Boolean(sftp && sftp.installed);
   samba.status.dlna_installed = Boolean(services && services.some((s) => s.id === "dlna" && s.installed));
+  samba.status.rsync_installed = Boolean(services && services.some((s) => s.id === "rsync" && s.installed && s.enabled));
   samba.status.nfs_installed = Boolean(services && services.some((s) => s.id === "nfs" && s.installed));
   return { samba, summary, accounts };
 }
@@ -58,6 +60,7 @@ function serviceReady(status, id) {
   if (id === "webdav") return true;
   if (id === "nfs") return status.nfs_installed;
   if (id === "dlna") return status.dlna_installed;
+  if (id === "rsync") return status.rsync_installed;
   return false;
 }
 
@@ -190,6 +193,16 @@ function shareDialog(data, share, reload, volumes = []) {
   guest.input.addEventListener("change", fitEncrypt);
   fitEncrypt();
   const prepare = isNew ? checkbox("f-prepare", t("shares.f.prepare"), true) : null;
+  // rsync: what is typed after the files to copy
+  const rsyncAddress = h("code", {});
+  const showRsync = () => (rsyncAddress.textContent = `${t("shares.f.rsync_user")}@${location.hostname}::${name.value.trim() || "…"}/`);
+  name.addEventListener("input", showRsync);
+  showRsync();
+  const rsyncPart = h("div", {}, h("h4", { class: "form-h" }, "rsync"), field("f-rsync-address", t("shares.f.rsync_address"), rsyncAddress));
+  const rsyncBox = services.find((s) => s.id === "rsync").box.input;
+  const fitRsync = () => (rsyncPart.hidden = !rsyncBox.checked);
+  rsyncBox.addEventListener("change", fitRsync);
+  fitRsync();
   // WebDAV: the address of the drive, and what it needs to work from Windows
   const davAddress = h("code", {});
   const davPort = h("input", { id: "f-dav-port", type: "number", min: "1", max: "65535", step: "1", class: "num-input", placeholder: "/dav/", autocomplete: "off" });
@@ -274,6 +287,7 @@ function shareDialog(data, share, reload, volumes = []) {
     confirm ? confirm.row : null,
     webdavPart,
     nfsPart,
+    rsyncPart,
   );
 
   openDialog({

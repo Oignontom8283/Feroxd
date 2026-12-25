@@ -7,13 +7,14 @@ import { panel, properties, field, button, toast, pageBar, openDialog } from "..
 import { totpSetup, recoveryCodes } from "../totp.js";
 import { passwordLimits, permissionCatalog } from "../perm.js";
 import { keysEditor } from "../sshkeys.js";
-import { appKeysPanel } from "../appkeys.js";
+import { appKeysPanel, rsyncKeyPanel } from "../appkeys.js";
 import { passwordGenerator } from "../passgen.js";
 
 export async function load() {
   const [me, health] = await Promise.all([api.me(), api.health()]);
   const totp = health.auth === "password" ? await api.totpStatus().catch(() => null) : null;
-  return { me, health, totp };
+  const rsync = health.auth === "none" ? null : await api.rsyncKey().catch(() => null);
+  return { me, health, totp, rsync };
 }
 
 /** The one-time code of the account: set up, turned off, new recovery codes. */
@@ -112,7 +113,7 @@ function passwordPanel() {
   return panel(t("account.password"), form);
 }
 
-export function render({ me, health, totp }, { reload }) {
+export function render({ me, health, totp, rsync }, { reload }) {
   const root = h("div", { class: "page" }, pageBar(t("account.title")));
   const perms = me.permissions.length
     ? h("ul", { class: "plain" }, me.permissions.map((p) => h("li", {}, describe(p))))
@@ -139,6 +140,7 @@ export function render({ me, health, totp }, { reload }) {
         health.auth === "none" ? panel(t("account.password"), h("p", { class: "muted" }, t("account.password.none"))) : passwordPanel(),
         totp ? totpPanel(totp, reload) : null,
         health.auth === "none" ? null : appKeysPanel(),
+        rsyncKeyPanel(rsync, reload),
         me.sftp ? panel(t("keys.title"), keysEditor({ load: api.ownKeys, save: api.setOwnKeys })) : null,
       ),
     ),
