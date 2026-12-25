@@ -6,6 +6,7 @@ import { api } from "../api.js";
 import { can } from "../perm.js";
 import { notice, pageBar, button, toast, dropdown } from "../components.js";
 import * as w from "../widgets.js";
+import { problems } from "../problems.js";
 
 const NO_METRICS = { interval_seconds: 5, cpu: [], memory: [], temperatures: [], fans: [], last_alert: null };
 
@@ -97,8 +98,9 @@ export function render(data, { reload }) {
   }
 
   const root = h("div", { class: `page${editing ? " home-editing" : ""}` }, pageBar(t("nav.home"), toggle, editing ? addMenu() : null));
-  if (data.summary && data.summary.warnings.length) {
-    root.append(notice("warn", t("dash.warnings"), h("ul", {}, data.summary.warnings.map((x) => h("li", {}, x)))));
+  const wrong = data.summary ? [...problems(data.summary).map((p) => t(`dash.${p.kind}`, p)), ...data.summary.warnings] : [];
+  if (wrong.length) {
+    root.append(notice("warn", t("dash.warnings"), h("ul", {}, wrong.map((x) => h("li", {}, x)))));
   }
   const box = h("div", { class: "widgets" });
   root.append(box);
