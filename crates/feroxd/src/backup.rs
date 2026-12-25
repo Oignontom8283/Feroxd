@@ -237,6 +237,12 @@ fn is_snapshot_name(name: &str) -> bool {
         })
 }
 
+/// Is this folder marked as the one of the snapshots of the job?
+#[must_use]
+pub fn holds(dest: &Path, job: &Job) -> bool {
+    dest.join(format!("{MARKER}-{}", job.name)).exists()
+}
+
 /// The snapshots of a job, oldest first.
 #[must_use]
 pub fn snapshots(job: &Job) -> Vec<String> {
@@ -359,7 +365,7 @@ pub fn run(job: &Job, task: &TaskHandle, now: i64) -> Result<String, String> {
     run_in(Path::new(ROOT), job, task, now)
 }
 
-fn run_in(root: &Path, job: &Job, task: &TaskHandle, now: i64) -> Result<String, String> {
+pub(crate) fn run_in(root: &Path, job: &Job, task: &TaskHandle, now: i64) -> Result<String, String> {
     validate_in(root, job)?;
     let source = fs::canonicalize(&job.source).map_err(|e| format!("{}: {e}", job.source))?;
     if !fs::metadata(&source).is_ok_and(|m| m.is_dir()) {

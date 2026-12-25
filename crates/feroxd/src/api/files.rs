@@ -239,6 +239,19 @@ struct Listing {
     /// `r` or `rw`.
     right: Right,
     entries: Vec<crate::files::Entry>,
+    /// The paths of the share that have previous versions, with all they hold (`""`: the whole share).
+    backed_up: Vec<String>,
+}
+
+/// The paths of a share the snapshots of a backup hold.
+fn backed_up(state: &Shared, who: &Authed, name: &str) -> Vec<String> {
+    let jobs = crate::backup::Store::in_dir(&state.state_dir).list();
+    if jobs.is_empty() || who.is_visitor() {
+        return Vec::new();
+    }
+    def_of(state, &who.user, name).map_or_else(Vec::new, |def| {
+        crate::versions::Versions { volumes: &state.volumes_dir, jobs: &jobs, folder: &def.path }.covered()
+    })
 }
 
 async fn list(
@@ -256,6 +269,7 @@ async fn list(
             entries.retain(|e| e.name != crate::shares::RECYCLE_DIR);
         }
         Ok(Json(Listing {
+            backed_up: backed_up(&state, &who, &name),
             share: name,
             path: q.path.trim_matches('/').to_owned(),
             right,
@@ -287,7 +301,7 @@ impl http_body::Body for ChannelBody {
 }
 
 /// What a thread writes into, sent to the body in chunks of 64 KiB.
-struct ChannelWriter {
+pub(super) struct ChannelWriter {
     tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     buf: Vec<u8>,
 }
@@ -321,7 +335,7 @@ impl Write for ChannelWriter {
 }
 
 /// Starts a thread that writes with `work`, and gives the body that sends what it writes.
-fn stream(work: impl FnOnce(&mut ChannelWriter) -> std::io::Result<()> + Send + 'static) -> Body {
+pub(super) fn stream(work: impl FnOnce(&mut ChannelWriter) -> std::io::Result<()> + Send + 'static) -> Body {
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     std::thread::spawn(move || {
         let mut w = ChannelWriter {
@@ -458,7 +472,7 @@ fn byte_range(value: Option<&HeaderValue>, size: u64) -> Result<Option<(u64, u64
     Ok(Some((start, end - start + 1)))
 }
 
-fn disposition(kind: &str, name: &str) -> HeaderValue {
+pub(super) fn disposition(kind: &str, name: &str) -> HeaderValue {
     // the name as UTF-8 (RFC 6266), and a plain one for old browsers
     let plain: String = name
         .chars()
@@ -607,20 +621,18 @@ struct ArchiveQuery {
     format: Option<String>,
 }
 
-fn add_tree<W: Write>(
+pub(super) fn add_tree<W: Write>(
     share: &Share,
     tar: &mut crate::tar::TarWriter<W>,
     path: &str,
     inside: &str,
 ) -> std::io::Result<()> {
     let err = |e: FileError| std::io::Error::other(e.to_string());
-    let parent = path.rsplit_once('/').map_or("", |(p, _)| p);
-    let entry = share
-        .list(parent)
-        .map_err(err)?
-        .into_iter()
-        .find(|e| e.name == path.rsplit('/').next().unwrap_or(path));
-    let Some(entry) = entry else { return Ok(()) };
+    let entry = match share.entry(path) {
+        Ok(e) => e,
+        Err(FileError::NotFound(_)) => return Ok(()),
+        Err(e) => return Err(err(e)),
+    };
     let mtime = u64::try_from(entry.modified).unwrap_or(0);
     match entry.kind {
         "dir" => {
@@ -1689,7 +1701,7 @@ const NOBODY: u32 = 65534;
 /// process: on a small machine a hundred of them would be the end of it).
 const MAX_RUNNING_PER_USER: usize = 6;
 
-fn too_many_running(state: &Shared, user: &str) -> Result<(), ApiError> {
+pub(super) fn too_many_running(state: &Shared, user: &str) -> Result<(), ApiError> {
     let running = state
         .tasks
         .list()
@@ -2293,7 +2305,7 @@ async fn size_of(
     .await
 }
 
-fn def_of(state: &Shared, user: &str, name: &str) -> Option<crate::shares::ShareDef> {
+pub(super) fn def_of(state: &Shared, user: &str, name: &str) -> Option<crate::shares::ShareDef> {
     shares_of_user(state, user)
         .into_iter()
         .find(|(s, _)| s.name.eq_ignore_ascii_case(name))
@@ -2568,7 +2580,7 @@ struct Pasted {
 }
 
 /// How long the answer of a paste waits for it to end before it hands over a task to follow.
-const PASTE_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
+pub(super) const PASTE_WAIT: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// Copies (or moves) things into a folder, from this share or another. Nothing is replaced unless asked for, path by
 /// path (`replace`); a thing can take another name there (`names`). What takes long goes on as a task.

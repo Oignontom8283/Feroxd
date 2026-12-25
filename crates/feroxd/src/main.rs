@@ -51,6 +51,7 @@ mod ui;
 mod updates;
 mod uploads;
 mod usage;
+mod versions;
 mod webdav;
 mod webusers;
 mod zipdir;

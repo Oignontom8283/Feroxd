@@ -121,6 +121,8 @@ above 8 MiB are not opened in the editor; download them.
   The right-click menu of the empty part of the list has them too ("Undo Move"). A copy undone goes to the recycle
   bin; a new folder is undone only while it is empty. When the things changed in the meantime (moved or deleted by
   someone else), nothing is done and a message says why. A deletion for good cannot be undone.
+- **Previous versions…** (files and folders that a [backup](backups.md) copies): what they were in each snapshot, to
+  open, download or restore. See [backups.md](backups.md#previous-versions).
 - **Properties**: type, place, size (folders counted with all they hold), date.
 - **Copy the network path** (shares served by Samba): `\\NAS\Docs\Invoices\january.pdf`, to open the file from the
   applications of your computer through the network drive.

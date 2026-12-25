@@ -4480,3 +4480,127 @@ async fn tasks_are_scheduled_run_and_removed_with_the_permission_of_what_they_do
     assert_eq!(send(&app, request("DELETE", "/api/schedule/links", Some(&admin), None)).await.0, StatusCode::OK);
     assert_eq!(send(&app, request("DELETE", "/api/schedule/links", Some(&admin), None)).await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn previous_versions_are_listed_read_and_restored_with_the_rights_of_the_share() {
+    let (app, mut state, dir) = accounts_app();
+    drop(app);
+    let root = std::fs::canonicalize(dir.path()).unwrap().join("volumes");
+    Arc::get_mut(&mut state).unwrap().volumes_dir = root.clone();
+    let app = router(state.clone());
+    let docs = root.join("data/docs");
+    std::fs::create_dir_all(docs.join("sub")).unwrap();
+    std::fs::create_dir_all(docs.join(".recycle/bob")).unwrap();
+    std::fs::write(docs.join(".recycle/bob/secret"), "s").unwrap();
+    std::fs::write(docs.join("a.txt"), "old").unwrap();
+    std::fs::write(docs.join("sub/b.txt"), "bee").unwrap();
+    let job = crate::backup::Job {
+        name: "all".to_owned(),
+        source: root.join("data").display().to_string(),
+        dest: root.join("backup/all").display().to_string(),
+        days: 1,
+        hour: 3,
+        keep: 5,
+        enabled: true,
+    };
+    std::fs::create_dir_all(&state.state_dir).unwrap();
+    std::fs::write(state.state_dir.join("backups"), format!("all\t{}\t{}\t1\t3\t5\t1\n", job.source, job.dest)).unwrap();
+    let share = |name: &str, path: &Path, anna: crate::shares::Right| crate::shares::ShareDef {
+        name: name.to_owned(),
+        path: path.display().to_string(),
+        description: String::new(),
+        services: vec!["smb".to_owned()],
+        guest: false,
+        access: [("anna".to_owned(), anna)].into_iter().collect(),
+        recycle: true,
+        smb_encrypt: true,
+        time_machine: false,
+        nfs_clients: std::collections::BTreeMap::new(),
+        nfs_squash: crate::nfs::Squash::Root,
+        webdav_port: None,
+        enabled: true,
+        quota: None,
+    };
+    let admin = logged_in(&app).await;
+    let user = serde_json::json!({ "name": "anna", "password": "anna password 1" });
+    assert_eq!(send(&app, post_json("/api/users", &admin, user)).await.0, StatusCode::OK);
+    assert_eq!(give(&app, &admin, "anna", &["files.browse"]).await, StatusCode::OK);
+    let anna = cookie_of(&app, "anna", "anna password 1").await;
+    use crate::shares::Right::{Read, Write};
+    std::fs::create_dir_all(root.join("backup")).unwrap();
+    state.shares.save(&[share("Docs", &docs, Read)]).unwrap();
+
+    // no snapshot yet: nothing to offer
+    let (status, _, listing) = send(&app, get("/api/files/Docs", Some(&anna))).await;
+    assert_eq!((status, &listing["backed_up"]), (StatusCode::OK, &serde_json::json!([])));
+    let task = state.tasks.start("backup");
+    crate::backup::run_in(&root, &job, &task, 1_800_000_000).unwrap();
+    std::fs::write(docs.join("a.txt"), "newer").unwrap();
+
+    // no permission about the backups is needed, only the share
+    let (_, _, listing) = send(&app, get("/api/files/Docs", Some(&anna))).await;
+    assert_eq!(listing["backed_up"], serde_json::json!([""]));
+    let (status, _, found) = send(&app, get("/api/files/Docs/versions?path=a.txt", Some(&anna))).await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let version = &found["versions"][0];
+    assert_eq!((version["size"].as_u64(), version["same"].as_bool()), (Some(3), Some(false)));
+    assert_eq!((version["time"].as_i64(), &version["place"]), (Some(1_800_000_000), &Value::Null));
+    let id = version["id"].as_str().unwrap().to_owned();
+    let at = |what: &str, path: &str| format!("/api/files/Docs/versions/{id}/{what}?path={path}");
+    let (status, _, bytes) = body_text(&app, get(&at("raw", "a.txt"), Some(&anna))).await;
+    assert_eq!((status, bytes.as_slice()), (StatusCode::OK, b"old".as_slice()));
+    let (_, _, top) = send(&app, get(&at("list", ""), Some(&anna))).await;
+    let names: Vec<_> = top["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["sub", "a.txt"], "the recycle bins are not shown");
+    let (status, headers, tar) = body_text(&app, get(&at("raw", ""), Some(&anna))).await;
+    assert_eq!((status, &headers[header::CONTENT_TYPE]), (StatusCode::OK, &HeaderValue::from_static("application/x-tar")));
+    let tar = String::from_utf8_lossy(&tar);
+    assert!(tar.contains("Docs/sub/b.txt") && !tar.contains("secret"));
+
+    // nothing out of the share, of its snapshot, or of the bins of the others
+    for bad in ["..%2F..%2Fdocs", "..", ".recycle%2Fbob%2Fsecret", ".recycle"] {
+        for what in ["raw", "list"] {
+            let status = body_text(&app, get(&at(what, bad), Some(&anna))).await.0;
+            assert!(status == StatusCode::BAD_REQUEST || status == StatusCode::NOT_FOUND, "{what} {bad}: {status}");
+        }
+    }
+    let other = body_text(&app, get("/api/files/Docs/versions/all@..%2F..%2Fdata/list", Some(&anna))).await.0;
+    assert_eq!(other, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, get("/api/files/Docs/versions?path=a.txt", None)).await.0, StatusCode::UNAUTHORIZED);
+
+    // reading the share is not enough to restore
+    let back = |beside: bool| {
+        let body = serde_json::json!({ "path": "a.txt", "beside": beside });
+        post_json(&format!("/api/files/Docs/versions/{id}/restore"), &anna, body)
+    };
+    assert_eq!(send(&app, back(false)).await.0, StatusCode::FORBIDDEN);
+    // the snapshots are in a share she may only read: the explorer can go there
+    let backups = root.join("backup");
+    state.shares.save(&[share("Docs", &docs, Write), share("Backups", &backups, Read)]).unwrap();
+    let (_, _, found) = send(&app, get("/api/files/Docs/versions?path=sub", Some(&anna))).await;
+    assert_eq!(found["versions"][0]["place"]["share"], "Backups");
+    assert_eq!(found["versions"][0]["place"]["path"], "all/2027-01-15_080000/docs/sub");
+    let (status, _, done) = send(&app, back(true)).await;
+    assert_eq!((status, done["path"].as_str()), (StatusCode::OK, Some("a (restored 2027-01-15 08.00).txt")), "{done}");
+    assert_eq!(std::fs::read_to_string(docs.join("a.txt")).unwrap(), "newer");
+    assert_eq!(send(&app, back(false)).await.0, StatusCode::OK);
+    assert_eq!(std::fs::read_to_string(docs.join("a.txt")).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(docs.join(".recycle/anna/a.txt")).unwrap(), "newer");
+    // a share she has no right on has no versions for her
+    state.shares.save(&[crate::shares::ShareDef { access: Default::default(), ..share("Docs", &docs, Read) }]).unwrap();
+    assert_eq!(send(&app, get("/api/files/Docs/versions?path=a.txt", Some(&anna))).await.0, StatusCode::NOT_FOUND);
+
+    // the visitor of a link sees the folder as it is now, nothing else
+    let link = serde_json::json!({ "share": "Docs", "path": "sub", "mode": "both", "view": "explorer" });
+    let (_, _, made) = send(&app, post_json("/api/share-links", &admin, link)).await;
+    let visitor = format!("fx_link={}", made["token"].as_str().unwrap());
+    let (status, _, listing) = send(&app, get("/api/files/sub", Some(&visitor))).await;
+    assert_eq!((status, &listing["backed_up"]), (StatusCode::OK, &serde_json::json!([])), "{listing}");
+    for uri in ["versions?path=b.txt".to_owned(), format!("versions/{id}/raw?path=b.txt"), format!("versions/{id}/list")] {
+        let status = body_text(&app, get(&format!("/api/files/sub/{uri}"), Some(&visitor))).await.0;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+    }
+    let body = serde_json::json!({ "path": "b.txt", "beside": true });
+    let restore = post_json(&format!("/api/files/sub/versions/{id}/restore"), &visitor, body);
+    assert_eq!(send(&app, restore).await.0, StatusCode::FORBIDDEN);
+}

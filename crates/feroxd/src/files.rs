@@ -184,8 +184,18 @@ impl Share {
         Ok(share)
     }
 
+    /// The same folder, with the recycle bins `other` may reach.
+    #[must_use]
+    pub fn limited_as(mut self, other: &Self) -> Self {
+        self.bin_of.clone_from(&other.bin_of);
+        self
+    }
+
     /// The names of a path, checked; a path into the recycle bin of another account is refused.
-    fn names<'p>(&self, path: &'p str) -> Result<Vec<&'p str>, FileError> {
+    ///
+    /// # Errors
+    /// If a name of it is not acceptable, or it is in the recycle bin of another account.
+    pub fn names<'p>(&self, path: &'p str) -> Result<Vec<&'p str>, FileError> {
         let names = split(path)?;
         if let (Some(me), Some(first)) = (&self.bin_of, names.first())
             && *first == crate::shares::RECYCLE_DIR
